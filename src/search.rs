@@ -26,6 +26,8 @@ pub struct Query {
     pub subdirs: bool,
     pub include_dirs: bool,
     pub include_hidden: bool,
+    /// Raw search string; when set, names are looked up through Everything (es.exe).
+    pub everything: Option<String>,
 }
 
 struct Running {
@@ -33,7 +35,12 @@ struct Running {
     cancel: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     scanned: Arc<AtomicU64>,
+    error: Arc<Mutex<Option<String>>>,
 }
+
+/// The most results asked of Everything when no file contents are searched.
+/// One typed letter can match millions of names on a big disk.
+const ES_MAX_RESULTS: usize = 100_000;
 
 /// The Find Files window; its state is shared with a deferred viewport.
 pub struct SearchHandle {
@@ -82,7 +89,11 @@ impl SearchHandle {
     pub fn reveal(&self, ctx: &egui::Context, start: PathBuf) {
         let mut w = self.state.lock().unwrap();
         if w.hidden {
-            w.start = start.to_string_lossy().into_owned();
+            if w.use_everything {
+                w.saved_start = start.to_string_lossy().into_owned();
+            } else {
+                w.start = start.to_string_lossy().into_owned();
+            }
             w.focus_pattern = true;
         }
         w.hidden = false;
@@ -105,6 +116,8 @@ pub struct SearchWindow {
     subdirs: bool,
     include_dirs: bool,
     include_hidden: bool,
+    use_everything: bool,
+    saved_start: String,
     running: Option<Running>,
     results: Vec<PathBuf>,
     selected: usize,
@@ -130,6 +143,8 @@ impl SearchWindow {
             subdirs: true,
             include_dirs: true,
             include_hidden: false,
+            use_everything: false,
+            saved_start: String::new(),
             running: None,
             results: Vec::new(),
             selected: 0,
@@ -143,8 +158,20 @@ impl SearchWindow {
 
     fn start_search(&mut self, ctx: &egui::Context) {
         crate::config::Config::push_history(&mut self.history, &self.pattern);
+        self.launch_search(ctx);
+    }
+
+    fn launch_search(&mut self, ctx: &egui::Context) {
+        // Forget the old search so that none of its results reach the new list.
+        if let Some(r) = self.running.take() {
+            r.cancel.store(true, Ordering::Relaxed);
+        }
         self.results.clear();
         self.selected = 0;
+        if self.use_everything && self.pattern.trim().is_empty() {
+            self.status = "Type something to search for.".into();
+            return;
+        }
         let query = Query {
             mask: MaskSet::parse_loose(&self.pattern),
             text: (self.use_text && !self.text.is_empty()).then(|| self.text.clone()),
@@ -153,8 +180,13 @@ impl SearchWindow {
             subdirs: self.subdirs,
             include_dirs: self.include_dirs && !(self.use_text && !self.text.is_empty()),
             include_hidden: self.include_hidden,
+            everything: self.use_everything.then(|| self.pattern.clone()),
         };
-        let roots: Vec<PathBuf> = self.start.split(';').map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir()).collect();
+        let roots: Vec<PathBuf> = if self.use_everything && self.start.trim().is_empty() {
+            vec![PathBuf::new()]
+        } else {
+            self.start.split(';').map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir()).collect()
+        };
         if roots.is_empty() {
             self.status = "The start directory does not exist.".into();
             return;
@@ -163,33 +195,44 @@ impl SearchWindow {
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let scanned = Arc::new(AtomicU64::new(0));
-        let (c2, d2, s2, ctx2, id) = (cancel.clone(), done.clone(), scanned.clone(), ctx.clone(), self.id);
+        let error = Arc::new(Mutex::new(None));
+        let (c2, d2, s2, e2, ctx2, id) = (cancel.clone(), done.clone(), scanned.clone(), error.clone(), ctx.clone(), self.id);
         std::thread::spawn(move || {
-            run_search(&roots, &query, &c2, &s2, |batch| {
+            let result = run_search(&roots, &query, &c2, &s2, |batch| {
                 let _ = tx.send(batch);
                 ctx2.request_repaint_of(id);
             });
-            d2.store(true, Ordering::Relaxed);
+            *e2.lock().unwrap() = result.err();
+            d2.store(true, Ordering::Release);
             ctx2.request_repaint_of(id);
         });
-        self.running = Some(Running { rx, cancel, done, scanned });
+        self.running = Some(Running { rx, cancel, done, scanned, error });
         self.status = "Searching...".into();
     }
 
     fn poll(&mut self) {
         let Some(r) = &self.running else { return };
+        // Read `done` first: a batch sent just after the channel was drained
+        // would be lost if this were checked afterwards.
+        let done = r.done.load(Ordering::Acquire);
         while let Ok(batch) = r.rx.try_recv() {
             self.results.extend(batch);
         }
         let scanned = r.scanned.load(Ordering::Relaxed);
-        if r.done.load(Ordering::Relaxed) {
+        if done {
             let cancelled = r.cancel.load(Ordering::Relaxed);
-            self.status = format!(
-                "{}: {} found, {} items checked",
-                if cancelled { "Cancelled" } else { "Done" },
-                self.results.len(),
-                scanned
-            );
+            let error = r.error.lock().unwrap().take();
+            let capped = self.use_everything && !(self.use_text && !self.text.is_empty()) && self.results.len() >= ES_MAX_RESULTS;
+            self.status = match error {
+                Some(e) if !cancelled => e,
+                _ => format!(
+                    "{}: {} found, {} items checked{}",
+                    if cancelled { "Cancelled" } else { "Done" },
+                    self.results.len(),
+                    scanned,
+                    if capped { " (Everything's list was cut off here: refine the search)" } else { "" }
+                ),
+            };
             self.running = None;
         } else {
             self.status = format!("Searching... {} found, {} items checked", self.results.len(), scanned);
@@ -208,6 +251,7 @@ impl SearchWindow {
         self.poll();
         let pal = &self.pal.clone();
         let mut action = SearchAction::None;
+        let mut enter_in_pattern = false;
         {
             let ctx = ui.ctx().clone();
             let dark = pal.dark;
@@ -233,23 +277,46 @@ impl SearchWindow {
             egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.face).inner_margin(12.0)).show(ui, |ui| {
                 egui::Grid::new("findgrid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("Search for:");
-                    let resp = ui.add(egui::TextEdit::singleline(&mut self.pattern).desired_width(f32::INFINITY).hint_text("*.txt *.md | *.bak   (no wildcards = part of name)"));
+                    let hint = if self.use_everything { "foo bar   *.txt   ext:rs   case:Foo   (Everything's search syntax)" } else { "*.txt *.md | *.bak   (no wildcards = part of name)" };
+                    let resp = ui.add(egui::TextEdit::singleline(&mut self.pattern).desired_width(f32::INFINITY).hint_text(hint));
+                    if resp.changed() && self.use_everything {
+                        self.launch_search(&ctx);
+                    }
                     if self.focus_pattern {
                         resp.request_focus();
                         self.focus_pattern = false;
                     }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && self.running.is_none() {
-                        self.start_search(&ctx);
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        enter_in_pattern = true;
+                        if self.running.is_none() {
+                            self.start_search(&ctx);
+                        } else if self.use_everything {
+                            crate::config::Config::push_history(&mut self.history, &self.pattern);
+                        }
                     }
                     ui.end_row();
                     ui.label("Search in:");
-                    ui.add(egui::TextEdit::singleline(&mut self.start).desired_width(f32::INFINITY));
+                    ui.add(egui::TextEdit::singleline(&mut self.start).desired_width(f32::INFINITY).hint_text(if self.use_everything { "(empty = everywhere)" } else { "" }));
                     ui.end_row();
                     ui.label("");
                     ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut self.subdirs, "Search subdirectories");
                         ui.checkbox(&mut self.include_dirs, "Find directories too");
-                        ui.checkbox(&mut self.include_hidden, "Include hidden/system");
+                        ui.add_enabled(!self.use_everything, egui::Checkbox::new(&mut self.include_hidden, "Include hidden/system"));
+                        let toggled = ui
+                            .checkbox(&mut self.use_everything, "'Everything'")
+                            .on_hover_text("Instant name search through Everything (es.exe). Uses Everything's search syntax instead of masks; its own settings decide whether hidden files are found.")
+                            .changed();
+                        if toggled {
+                            if self.use_everything {
+                                self.saved_start = std::mem::take(&mut self.start);
+                                self.focus_pattern = true;
+                                self.launch_search(&ctx);
+                            } else {
+                                self.cancel();
+                                self.start = std::mem::take(&mut self.saved_start);
+                            }
+                        }
                     });
                     ui.end_row();
                     ui.checkbox(&mut self.use_text, "Find text:");
@@ -270,6 +337,9 @@ impl SearchWindow {
                         for h in self.history.clone().iter().take(8) {
                             if ui.small_button(h).clicked() {
                                 self.pattern = h.clone();
+                                if self.use_everything {
+                                    self.launch_search(&ctx);
+                                }
                             }
                         }
                     });
@@ -331,8 +401,9 @@ impl SearchWindow {
                     });
                 });
             });
-            // Keyboard in the result list.
-            if !ctx.text_edit_focused() && !self.results.is_empty() {
+            // Keyboard in the result list. The Enter that ends typing a search
+            // must not also open the first result.
+            if !ctx.text_edit_focused() && !self.results.is_empty() && !enter_in_pattern {
                 ctx.input(|i| {
                     if i.key_pressed(Key::ArrowDown) {
                         self.selected = (self.selected + 1).min(self.results.len() - 1);
@@ -365,15 +436,169 @@ impl SearchWindow {
     }
 }
 
-/// Walks the roots and reports matches in batches.
-pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>)) {
-    use std::os::windows::fs::MetadataExt;
-    let matcher = q.text.as_ref().map(|t| TextMatcher::new(t, q.case_sensitive, q.regex));
-    if let Some(Err(e)) = &matcher {
-        let _ = e;
-        return;
+/// Locates Everything's command-line client, which its installer does not
+/// include: people put the downloaded es.exe in PATH or beside a program.
+fn find_es() -> Option<PathBuf> {
+    let from_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("es.exe")).find(|f| f.is_file()));
+    from_path
+        .or_else(|| std::env::current_exe().ok()?.parent().map(|d| d.join("es.exe")).filter(|f| f.is_file()))
+        .or_else(|| {
+            ["C:\\Program Files\\Everything\\es.exe", "C:\\Program Files (x86)\\Everything\\es.exe", "C:\\Program Files\\Everything 1.5a\\es.exe"]
+                .iter()
+                .map(PathBuf::from)
+                .find(|f| f.is_file())
+        })
+}
+
+/// A folder as es.exe reads it. Its parser does not treat a backslash as an
+/// escape, but one before the closing quote breaks if es.ini asks for Windows
+/// argument rules, so none is left there. es.exe adds the final backslash itself.
+fn es_path_arg(root: &Path) -> String {
+    let path = root.to_string_lossy();
+    let path = path.trim_end_matches(['\\', '/']);
+    if path.ends_with(':') {
+        format!("{path}\\")
+    } else {
+        format!("\"{path}\"")
     }
-    let matcher = matcher.map(|m| m.unwrap());
+}
+
+/// The es.exe command line, written as raw text because es.exe has parsing
+/// rules of its own. Two details matter:
+/// - `-cp 65001` makes it print UTF-8. Otherwise it uses the console's code
+///   page and names like åäö arrive damaged (`-utf8-bom` only adds a BOM).
+/// - `-s*` hands the rest of the line to Everything untouched. Passed as a
+///   normal argument, `foo bar` would become the quoted phrase "foo bar", and
+///   text starting with `-` would be taken as a switch of es.exe.
+fn es_args(root: &Path, q: &Query, search: &str, instance: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["-cp", "65001", "-txt", "-no-header", "-no-double-quote"].map(String::from).into();
+    if let Some(name) = instance {
+        args.extend(["-instance".to_string(), name.to_string()]);
+    }
+    // With a text filter a cut-off list would silently hide matches.
+    if q.text.is_none() {
+        args.extend(["-n".to_string(), ES_MAX_RESULTS.to_string()]);
+    }
+    if !root.as_os_str().is_empty() {
+        args.extend([if q.subdirs { "-path" } else { "-parent" }.to_string(), es_path_arg(root)]);
+    }
+    if !q.include_dirs {
+        args.push("/a-d".to_string());
+    }
+    args.extend(["-s*".to_string(), search.trim().to_string()]);
+    args
+}
+
+/// Runs es.exe once, passes it each printed line and returns its exit code.
+fn run_es(es: &Path, args: &[String], cancel: &AtomicBool, on_line: &mut impl FnMut(&str)) -> Result<i32, String> {
+    use std::io::{BufRead, BufReader};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new(es);
+    for arg in args {
+        cmd.raw_arg(arg);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Could not start {}: {e}", es.display()))?;
+    let stdout = child.stdout.take().unwrap();
+    let child = Mutex::new(child);
+    let finished = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // es.exe prints nothing until Everything answers, so a blocking read
+        // can't notice Cancel: a watcher ends the process, which ends the read.
+        scope.spawn(|| {
+            while !finished.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = child.lock().unwrap().kill();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let mut reader = BufReader::new(stdout);
+        let mut line = Vec::new();
+        let mut first = true;
+        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+            // A BOM only comes from a setting saved in es.ini.
+            let bytes = if first { line.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&line) } else { &line };
+            let text = String::from_utf8_lossy(bytes);
+            let text = text.trim_end_matches(['\r', '\n']);
+            if !text.is_empty() {
+                on_line(text);
+            }
+            line.clear();
+            first = false;
+        }
+        finished.store(true, Ordering::Relaxed);
+    });
+    let status = child.into_inner().unwrap().wait().map_err(|e| format!("es.exe failed: {e}"))?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+/// Name search through Everything; results stream in as es.exe prints them.
+fn run_everything(es: &Path, roots: &[PathBuf], q: &Query, search: &str, matcher: Option<&TextMatcher>, cancel: &AtomicBool, scanned: &AtomicU64, emit: &mut impl FnMut(Vec<PathBuf>)) -> Result<(), String> {
+    const ES_UNKNOWN_SWITCH: i32 = 6;
+    const ES_NO_EVERYTHING: i32 = 8;
+    const ES_NO_RESULTS: i32 = 9; // only with -no-result-error saved in es.ini
+    let mut batch = Vec::new();
+    let mut last_emit = std::time::Instant::now();
+    let mut result = Ok(());
+    {
+        let mut on_line = |text: &str| {
+            scanned.fetch_add(1, Ordering::Relaxed);
+            let p = PathBuf::from(text);
+            if let Some(m) = matcher {
+                if p.is_dir() || !m.file_contains(&p, cancel) {
+                    return;
+                }
+            }
+            batch.push(p);
+            if batch.len() >= 200 || last_emit.elapsed().as_millis() > 200 {
+                emit(std::mem::take(&mut batch));
+                last_emit = std::time::Instant::now();
+            }
+        };
+        for root in roots {
+            let mut code = run_es(es, &es_args(root, q, search, None), cancel, &mut on_line)?;
+            // Everything 1.5 alpha runs as an instance of its own.
+            if code == ES_NO_EVERYTHING && !cancel.load(Ordering::Relaxed) {
+                code = run_es(es, &es_args(root, q, search, Some("1.5a")), cancel, &mut on_line)?;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            match code {
+                0 | ES_NO_RESULTS => {}
+                ES_NO_EVERYTHING => result = Err("Everything is not running.".to_string()),
+                ES_UNKNOWN_SWITCH => result = Err("This es.exe is too old: version 1.1.0.35 or newer is needed (voidtools.com/downloads).".to_string()),
+                other => result = Err(format!("es.exe failed with error {other}.")),
+            }
+            if result.is_err() {
+                break;
+            }
+        }
+    }
+    if !batch.is_empty() {
+        emit(batch);
+    }
+    result
+}
+
+/// Finds files and reports them in batches: by walking the roots, or through
+/// Everything if the query asks for it. An error is for the user to read.
+pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>)) -> Result<(), String> {
+    use std::os::windows::fs::MetadataExt;
+    let matcher = q.text.as_ref().map(|t| TextMatcher::new(t, q.case_sensitive, q.regex)).transpose().map_err(|e| format!("Invalid regular expression: {e}"))?;
+    if let Some(search) = &q.everything {
+        let es = find_es().ok_or("Everything's es.exe was not found: put it in PATH or next to MCommander (voidtools.com/downloads).")?;
+        return run_everything(&es, roots, q, search, matcher.as_ref(), cancel, scanned, &mut emit);
+    }
     let mut batch = Vec::new();
     let mut last_emit = std::time::Instant::now();
     let mut stack: Vec<PathBuf> = roots.to_vec();
@@ -418,6 +643,7 @@ pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &A
     if !batch.is_empty() {
         emit(batch);
     }
+    Ok(())
 }
 
 pub enum TextMatcher {
@@ -500,7 +726,7 @@ mod tests {
 
         let run = |q: Query| {
             let mut out = Vec::new();
-            run_search(&[d.to_path_buf()], &q, &AtomicBool::new(false), &AtomicU64::new(0), |b| out.extend(b));
+            run_search(&[d.to_path_buf()], &q, &AtomicBool::new(false), &AtomicU64::new(0), |b| out.extend(b)).unwrap();
             let mut names: Vec<String> = out.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
             names.sort();
             names
@@ -513,6 +739,7 @@ mod tests {
             subdirs: true,
             include_dirs: false,
             include_hidden: true,
+            everything: None,
         };
         assert_eq!(run(base.clone()), ["notes.txt", "other.txt", "wide.txt"]);
         assert_eq!(run(Query { text: Some("hello".into()), ..base.clone() }), ["notes.txt", "wide.txt"]);
@@ -520,5 +747,138 @@ mod tests {
         assert_eq!(run(Query { text: Some(r"W\w+d".into()), regex: true, ..base.clone() }), ["notes.txt"]);
         assert_eq!(run(Query { subdirs: false, mask: MaskSet::parse_loose("read"), ..base.clone() }), ["readme.md"]);
         assert_eq!(run(Query { mask: MaskSet::parse_loose("b"), include_dirs: true, ..base }), ["b"]);
+    }
+
+    #[test]
+    fn a_bad_regex_is_reported() {
+        let q = Query { text: Some("(".into()), regex: true, ..everything_query() };
+        let err = run_search(&[], &q, &AtomicBool::new(false), &AtomicU64::new(0), |_| {}).unwrap_err();
+        assert!(err.starts_with("Invalid regular expression"), "{err}");
+    }
+
+    fn everything_query() -> Query {
+        Query {
+            mask: MaskSet::parse_loose("*"),
+            text: None,
+            case_sensitive: false,
+            regex: false,
+            subdirs: true,
+            include_dirs: true,
+            include_hidden: false,
+            everything: None,
+        }
+    }
+
+    #[test]
+    fn es_command_line() {
+        let q = everything_query();
+        let base = ["-cp", "65001", "-txt", "-no-header", "-no-double-quote"];
+        let tail = |extra: &[&str]| -> Vec<String> { base.iter().chain(extra).map(|s| s.to_string()).collect() };
+        // Everywhere: no folder at all, and the text is passed on as typed.
+        assert_eq!(es_args(Path::new(""), &q, "  foo bar  ", None), tail(&["-n", "100000", "-s*", "foo bar"]));
+        // A folder, with and without its subfolders.
+        assert_eq!(es_args(Path::new(r"D:\AI stuff"), &q, "x", None), tail(&["-n", "100000", "-path", r#""D:\AI stuff""#, "-s*", "x"]));
+        let flat = Query { subdirs: false, ..q.clone() };
+        assert_eq!(es_args(Path::new(r"D:\AI stuff"), &flat, "x", None), tail(&["-n", "100000", "-parent", r#""D:\AI stuff""#, "-s*", "x"]));
+        // Files only; no cut-off when file contents are searched.
+        let files = Query { include_dirs: false, text: Some("needle".into()), ..q.clone() };
+        assert_eq!(es_args(Path::new(""), &files, "x", None), tail(&["/a-d", "-s*", "x"]));
+        // Another instance of Everything.
+        assert_eq!(es_args(Path::new(""), &q, "x", Some("1.5a")), tail(&["-instance", "1.5a", "-n", "100000", "-s*", "x"]));
+    }
+
+    #[test]
+    fn es_folder_arguments() {
+        assert_eq!(es_path_arg(Path::new(r"D:\AI stuff\")), r#""D:\AI stuff""#);
+        assert_eq!(es_path_arg(Path::new(r"D:\AI stuff")), r#""D:\AI stuff""#);
+        assert_eq!(es_path_arg(Path::new(r"\\nas\share\")), r#""\\nas\share""#);
+        // A drive stays a root: "D:" alone would mean D:'s current folder.
+        assert_eq!(es_path_arg(Path::new(r"D:\")), r"D:\");
+    }
+
+    /// examples/fake_es.rs stands in for es.exe, since Everything can't be
+    /// assumed on the machine. It does not prove what the real es.exe accepts.
+    fn fake_es() -> PathBuf {
+        let exe = std::env::current_exe().unwrap();
+        let fake = exe.parent().unwrap().parent().unwrap().join("examples").join("fake_es.exe");
+        assert!(fake.is_file(), "{} is missing: cargo test builds it", fake.display());
+        fake
+    }
+
+    /// Runs a search through the stand-in; lines are the paths it printed.
+    fn through_es(q: &Query, roots: &[PathBuf], search: &str) -> (Vec<String>, Result<(), String>) {
+        let mut out = Vec::new();
+        let result = run_everything(&fake_es(), roots, q, search, None, &AtomicBool::new(false), &AtomicU64::new(0), &mut |b| out.extend(b));
+        (out.iter().map(|p| p.to_string_lossy().into_owned()).collect(), result)
+    }
+
+    #[test]
+    fn es_output_is_read_as_utf8() {
+        let (lines, result) = through_es(&everything_query(), &[PathBuf::new()], "unicode");
+        result.unwrap();
+        assert_eq!(lines, [r"C:\fake\åäö fil.txt", r"C:\fake\Привет.txt", r"C:\fake\日本語😀.txt"]);
+    }
+
+    #[test]
+    fn es_gets_the_search_text_unchanged() {
+        for text in [r#""foo bar" baz"#, "foo bar", "-exit", "/a-d", "a|b !c", "unbalanced \"quote"] {
+            let (lines, result) = through_es(&everything_query(), &[PathBuf::new()], &format!("echo:{text}"));
+            result.unwrap();
+            assert_eq!(lines, [format!("echo:{text}")]);
+        }
+    }
+
+    #[test]
+    fn es_errors_become_messages() {
+        let q = everything_query();
+        let roots = [PathBuf::new()];
+        assert_eq!(through_es(&q, &roots, "exit:7").1.unwrap_err(), "es.exe failed with error 7.");
+        assert!(through_es(&q, &roots, "exit:6").1.unwrap_err().contains("too old"));
+        assert_eq!(through_es(&q, &roots, "exit:8").1.unwrap_err(), "Everything is not running.");
+        // An empty result under -no-result-error is no failure.
+        through_es(&q, &roots, "exit:9").1.unwrap();
+    }
+
+    #[test]
+    fn es_falls_back_to_the_alpha_instance() {
+        let (lines, result) = through_es(&everything_query(), &[PathBuf::new()], "alpha-only");
+        result.unwrap();
+        assert_eq!(lines, [r"C:\fake\from 1.5a.txt"]);
+    }
+
+    #[test]
+    fn es_results_arrive_before_a_failure_is_reported() {
+        let (lines, result) = through_es(&everything_query(), &[PathBuf::new()], "partial");
+        assert_eq!(lines, [r"C:\fake\before the failure.txt"]);
+        assert_eq!(result.unwrap_err(), "es.exe failed with error 7.");
+    }
+
+    #[test]
+    fn cancel_ends_an_es_that_stays_silent() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let c2 = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            c2.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let q = everything_query();
+        let result = run_everything(&fake_es(), &[PathBuf::new()], &q, "hang", None, &cancel, &AtomicU64::new(0), &mut |_| {});
+        result.unwrap();
+        assert!(started.elapsed().as_secs() < 20, "es.exe was not stopped");
+    }
+
+    #[test]
+    fn es_results_can_be_filtered_by_file_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hit, miss) = (dir.path().join("hit.txt"), dir.path().join("miss.txt"));
+        std::fs::write(&hit, "a needle here").unwrap();
+        std::fs::write(&miss, "nothing").unwrap();
+        let matcher = TextMatcher::new("needle", false, false).unwrap();
+        let q = Query { text: Some("needle".into()), ..everything_query() };
+        let search = format!("list:{};{}", hit.display(), miss.display());
+        let mut out = Vec::new();
+        run_everything(&fake_es(), &[PathBuf::new()], &q, &search, Some(&matcher), &AtomicBool::new(false), &AtomicU64::new(0), &mut |b| out.extend(b)).unwrap();
+        assert_eq!(out, [hit]);
     }
 }
