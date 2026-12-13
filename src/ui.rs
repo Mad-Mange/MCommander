@@ -269,19 +269,26 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
         ui.painter().galley(pos2(r.right() - galley.size().x - 2.0, r.center().y - galley.size().y / 2.0), galley, app.pal.text);
         let keys_free = app.panel_keys_active();
-        let pointer_action = keys_free && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
+        let drive_menu = app.dialog.is_none() && app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_)));
+        let pointer_action = (keys_free || drive_menu) && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
         let id = egui::Id::unique("cmdline");
         let fnt = font(app);
         let edit = egui::TextEdit::singleline(&mut app.cmdline)
             .id(id)
             .desired_width(ui.available_width() - 22.0)
             .font(fnt)
+            .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
             .margin(egui::Margin::symmetric(4, 2));
         // Panel navigation keeps the command line ready for typing.
         let previous_focus_policy = pointer_action.then(|| {
             ui.ctx().options_mut(|options| std::mem::replace(&mut options.input_options.surrender_focus_on, egui::SurrenderFocusOn::Never))
         });
+        // The drive menu handles its keys after the command line has been drawn.
+        let menu_events = drive_menu.then(|| ui.input_mut(|input| std::mem::take(&mut input.events)));
         let resp = ui.add(edit);
+        if let Some(events) = menu_events {
+            ui.input_mut(|input| input.events = events);
+        }
         if let Some(policy) = previous_focus_policy {
             ui.ctx().options_mut(|options| options.input_options.surrender_focus_on = policy);
         }
@@ -2342,6 +2349,79 @@ mod tests {
         draw_frame(&mut app, &ctx, vec![egui::Event::Text("echo".into())]);
         assert_eq!(app.cmdline, "echo");
         assert_eq!(ctx.options(|options| options.input_options.surrender_focus_on), focus_option);
+    }
+
+    #[test]
+    fn command_line_stays_focused_when_tab_switches_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, Vec::new());
+        let cursor = draw_frame(&mut app, &ctx, Vec::new()).platform_output.ime.unwrap().cursor_rect;
+
+        for side in [Side::Left, Side::Right] {
+            let events = [true, false].map(|pressed| egui::Event::Key {
+                key: Key::Tab, physical_key: Some(Key::Tab), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            });
+            let frame = draw_frame(&mut app, &ctx, events.into());
+            assert_eq!(app.active, side);
+            assert_eq!(frame.platform_output.ime.map(|ime| ime.cursor_rect), Some(cursor));
+            assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))), "Tab moved focus away from the command line");
+        }
+    }
+
+    #[test]
+    fn command_line_stays_focused_when_the_drive_menu_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("drive-target");
+        std::fs::create_dir(&target).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.drives = ['C', 'E'].into_iter().map(|letter| crate::win::DriveInfo { letter, kind: crate::win::DriveKind::Fixed }).collect();
+        for side in [Side::Left, Side::Right] {
+            for letter in ['C', 'E'] {
+                app.panels[side.index()].drive_dirs.insert(letter, target.clone());
+            }
+        }
+
+        draw_frame(&mut app, &ctx, Vec::new());
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("echo".into())]);
+        let press = |key, modifiers| [true, false].into_iter().map(|pressed| egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        }).collect();
+        let render = |app: &mut App, events| {
+            let frame = draw_frame(app, &ctx, events);
+            assert!(frame.platform_output.ime.is_some(), "The drive menu interrupted the command line caret");
+            assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+            frame
+        };
+
+        for (shortcut, side) in [(Key::F1, Side::Left), (Key::F2, Side::Right)] {
+            render(&mut app, press(shortcut, egui::Modifiers::ALT));
+            render(&mut app, Vec::new());
+            let frame = render(&mut app, Vec::new());
+            assert!(matches!(app.popup.as_ref().map(|p| p.placement), Some(PopupPlacement::Drive(s)) if s == side));
+            render(&mut app, vec![egui::Event::Text("ignored while the menu is open".into())]);
+            assert_eq!(app.cmdline, "echo");
+            if side == Side::Left {
+                render(&mut app, press(Key::ArrowDown, egui::Modifiers::NONE));
+                render(&mut app, press(Key::Enter, egui::Modifiers::NONE));
+            } else {
+                let anchor = ctx.read_response(egui::Id::unique(("drivecombo", side.index()))).unwrap();
+                let bounds = ctx.read_response(egui::Popup::default_response_id(&anchor)).unwrap().rect;
+                let (text, _) = painted_text(&frame, bounds).find(|(t, _)| t.galley.text().starts_with("e:")).unwrap();
+                let pos = text.pos + text.galley.size() * 0.5;
+                for pressed in [true, false] {
+                    render(&mut app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+                }
+            }
+            assert!(app.popup.is_none());
+            assert_eq!(app.active, side);
+            assert_eq!(app.atab().loc.fs_path(), Some(target.as_path()));
+            assert_eq!(app.cmdline, "echo");
+            render(&mut app, Vec::new());
+        }
+        render(&mut app, press(Key::F2, egui::Modifiers::ALT));
+        render(&mut app, press(Key::Escape, egui::Modifiers::NONE));
+        assert!(app.popup.is_none());
     }
 
     #[test]
