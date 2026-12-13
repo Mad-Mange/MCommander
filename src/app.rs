@@ -366,7 +366,7 @@ impl App {
         app.load_bars();
         if let Some(src) = app.cfg.imported_from.clone().filter(|_| !app.cfg.file.exists()) {
             // First start: Total Commander's button bars come along.
-            if let Ok(ini) = crate::ini::Ini::load(Path::new(&src)) {
+            if let Ok(ini) = crate::ini::Ini::load_tc(Path::new(&src)) {
                 app.import_tc_bars(Path::new(&src), &ini);
             }
             app.toast(format!("Imported settings from {src}"));
@@ -2079,9 +2079,12 @@ impl App {
                 self.save_config();
             }
             ImportTc => match crate::config::find_tc_ini() {
-                Some(path) => match crate::ini::Ini::load(&path) {
+                Some(path) => match crate::ini::Ini::load_tc(&path) {
                     Ok(ini) => {
                         self.cfg.import_tc(&ini);
+                        if let Some(search) = &self.search {
+                            search.replace_history(ctx, self.cfg.search_history.clone());
+                        }
                         let sites = self.import_tc_sites();
                         self.cfg.imported_from = Some(path.to_string_lossy().into_owned());
                         self.applied_dark = None;

@@ -62,6 +62,11 @@ impl SearchHandle {
         self.state.lock().unwrap().history.clone()
     }
 
+    pub fn replace_history(&self, ctx: &egui::Context, history: Vec<String>) {
+        self.state.lock().unwrap().history = history;
+        ctx.request_repaint_of(self.id);
+    }
+
     /// Keeps the window alive and returns the actions the user triggered.
     /// The window is hidden rather than destroyed when closed: destroying its
     /// GL context crashes some Intel graphics drivers.

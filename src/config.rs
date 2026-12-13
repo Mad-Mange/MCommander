@@ -219,11 +219,12 @@ impl Config {
         if let Ok(ini) = Ini::load(&file) {
             let mut c = Config::from_ini(&ini);
             c.file = file;
+            c.repair_tc_search_history(windows::Win32::Globalization::CP_ACP);
             return c;
         }
         let mut c = Config { file, ..Config::default() };
         if let Some(tc) = find_tc_ini() {
-            if let Ok(ini) = Ini::load(&tc) {
+            if let Ok(ini) = Ini::load_tc(&tc) {
                 c.import_tc(&ini);
                 c.imported_from = Some(tc.to_string_lossy().into_owned());
             }
@@ -429,6 +430,34 @@ impl Config {
         self.to_ini().save(&self.file)
     }
 
+    /// Repairs only queries that match the old decoding of the original import.
+    fn repair_tc_search_history(&mut self, code_page: u32) {
+        let Some(source) = &self.imported_from else { return };
+        if self.search_history.iter().all(|query| query.is_ascii()) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(source) else { return };
+        let legacy = crate::ini::decode_text(&bytes);
+        let corrected = crate::ini::decode_tc_text(&bytes, code_page);
+        if legacy == corrected {
+            return;
+        }
+        let legacy = Ini::parse(&legacy);
+        let corrected = Ini::parse(&corrected);
+        let (Some(legacy), Some(corrected)) = (legacy.section("SearchName"), corrected.section("SearchName")) else { return };
+        for query in &mut self.search_history {
+            if corrected.entries.iter().any(|(_, value)| value == query) {
+                continue;
+            }
+            if let Some((key, _)) = legacy.entries.iter().find(|(_, value)| value == query)
+                && let Some(value) = corrected.get(key)
+                && value != query
+            {
+                *query = value.to_owned();
+            }
+        }
+    }
+
     /// Imports the parts of a `wincmd.ini` that map onto MCommander settings.
     pub fn import_tc(&mut self, ini: &Ini) {
         self.import_tc_window(ini, screen_size());
@@ -609,6 +638,31 @@ PopupDelay=800
 "));
         assert!(!c.right_button_select);
         assert_eq!(c.popup_delay_ms, 800);
+    }
+
+    #[test]
+    fn imported_cyrillic_search_history_is_restored_without_replacing_local_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("wincmd.ini");
+        let (ansi, _, errors) = encoding_rs::WINDOWS_1251.encode("[SearchName]\r\n0=Passengers\r\n1=Пассажиры\r\n2=Я легенда\r\n");
+        assert!(!errors);
+        std::fs::write(&source, &ansi).unwrap();
+        let repaired = Ini::parse(&crate::ini::decode_tc_text(&ansi, 1251));
+        let mut fresh = Config::default();
+        fresh.import_tc(&repaired);
+        assert_eq!(fresh.search_history, ["Passengers", "Пассажиры", "Я легенда"]);
+
+        let legacy = Ini::parse(&crate::ini::decode_text(&ansi));
+        let mut existing = Config {
+            file: dir.path().join("mcommander.ini"),
+            imported_from: Some(source.to_string_lossy().into_owned()),
+            search_history: vec!["café".into(), legacy.get("SearchName", "1").unwrap().into(), "Локальный запрос".into(), "Passengers".into()],
+            ..Config::default()
+        };
+        existing.repair_tc_search_history(1251);
+        assert_eq!(existing.search_history, ["café", "Пассажиры", "Локальный запрос", "Passengers"]);
+        existing.save().unwrap();
+        assert_eq!(Config::load(existing.file).search_history, existing.search_history);
     }
 
     #[test]
