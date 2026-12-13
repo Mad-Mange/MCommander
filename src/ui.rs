@@ -342,7 +342,7 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         quick_view(app, ui, body);
     } else {
         let view = app.tab(side).view;
-        let list_top = if view == ViewMode::Full {
+        let list_top = if matches!(view, ViewMode::Full | ViewMode::Brief) {
             column_header(app, ui, Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H)), side);
             body.top() + COLHDR_H
         } else {
@@ -714,36 +714,48 @@ fn columns(app: &App, width: f32, side: Side) -> [f32; 5] {
 
 fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let pal = app.pal.clone();
-    let list_w = rect.width() - SCROLL_W;
-    let cols = columns(app, list_w, side);
-    let labels = ["Name", "Ext", "Size", "Date", "Attr"];
-    let sorts = [SortColumn::Name, SortColumn::Ext, SortColumn::Size, SortColumn::Date, SortColumn::Attr];
+    let full = app.tab(side).view == ViewMode::Full;
+    let headers = [
+        (SortColumn::Name, "Name"),
+        (SortColumn::Ext, "Ext"),
+        (SortColumn::Size, "Size"),
+        (SortColumn::Date, "Date"),
+        (SortColumn::Attr, "Attr"),
+    ];
+    let (widths, count) = if full {
+        (columns(app, rect.width() - SCROLL_W, side), headers.len())
+    } else {
+        let width = rect.width() / 4.0;
+        ([width, width, width, width, 0.0], 4)
+    };
     let sort = app.tab(side).sort;
     // Columns that don't fit a narrow panel are cut off at its edge.
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, pal.col_header_bg);
     let mut x = rect.left();
-    for i in 0..5 {
-        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(cols[i], rect.height()));
-        let resp = ui.interact(r.shrink2(vec2(3.0, 0.0)).intersect(rect), egui::Id::unique(("colhdr", side.index(), i)), Sense::click());
-        let sorted = sort.column == sorts[i];
+    for (i, ((column, title), width)) in headers.into_iter().zip(widths).take(count).enumerate() {
+        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
+        let hit_rect = if full { r.shrink2(vec2(3.0, 0.0)) } else { r };
+        let resp = ui.interact(hit_rect.intersect(rect), egui::Id::unique(("colhdr", side.index(), i)), Sense::click());
+        let sorted = sort.column == column;
         if sorted {
             painter.rect_filled(r, 0.0, pal.col_header_sorted);
         } else if resp.hovered() {
             painter.rect_filled(r, 0.0, pal.hover);
         }
-        let descending = matches!(sorts[i], SortColumn::Size | SortColumn::Date) != sort.reverse;
-        let label = if sorted { format!("{}{}", if descending { "\u{2193}" } else { "\u{2191}" }, labels[i]) } else { labels[i].to_string() };
-        let align = if i == 2 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-        let tx = if i == 2 { r.right() - 4.0 } else { r.left() + 4.0 };
+        let descending = matches!(column, SortColumn::Size | SortColumn::Date) != sort.reverse;
+        let label = if sorted { format!("{}{title}", if descending { "\u{2193}" } else { "\u{2191}" }) } else { title.to_string() };
+        let right_aligned = full && column == SortColumn::Size;
+        let align = if right_aligned { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+        let tx = if right_aligned { r.right() - 4.0 } else { r.left() + 4.0 };
         painter.with_clip_rect(r.intersect(rect)).text(pos2(tx, r.center().y), align, label, font(app), pal.text);
         painter.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, pal.col_sep));
         if resp.clicked() {
             app.active = side;
-            app.pending.push(Cmd::SortBy(sorts[i]));
+            app.pending.push(Cmd::SortBy(column));
         }
-        // Resize handle on the left edge of Ext..Attr (resizing the column to its left).
-        if i > 0 {
+        // Full view can resize the metadata columns.
+        if full && i > 0 {
             let handle = Rect::from_center_size(pos2(r.left(), r.center().y), vec2(6.0, r.height()));
             let h = ui.interact(handle, egui::Id::unique(("colsize", side.index(), i)), Sense::drag());
             if h.hovered() || h.dragged() {
@@ -761,7 +773,7 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                 }
             }
         }
-        x += cols[i];
+        x += width;
     }
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
 }
@@ -1718,6 +1730,66 @@ fn app_row_height(f: &FontId) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_view_sorts_by_clicking_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.zip"), b"a").unwrap();
+        std::fs::write(dir.path().join("z.txt"), b"text").unwrap();
+        let dir_name = dir.path().to_string_lossy().into_owned();
+        let mut cfg = crate::config::Config {
+            file: dir.path().join("mcommander.ini"),
+            active_right: true,
+            show_toolbar: false,
+            show_drive_buttons: false,
+            ..Default::default()
+        };
+        cfg.left.tabs = vec![dir_name.clone()];
+        cfg.right.tabs = vec![dir_name];
+        cfg.left.view = ViewMode::Brief;
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).textures_delta.clear();
+        };
+        draw(&mut app, Vec::new());
+
+        let mut click_header = |app: &mut App, column: usize| {
+            let list = app.list_rects[Side::Left.index()];
+            let pos = pos2(list.left() + list.width() * (column as f32 + 0.5) / 4.0, list.top() - COLHDR_H / 2.0);
+            for pressed in [true, false] {
+                draw(app, vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+                ]);
+            }
+        };
+        let initial_right_sort = app.tab(Side::Right).sort;
+        click_header(&mut app, 1);
+        assert_eq!(app.tab(Side::Left).sort.column, SortColumn::Ext);
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.tab(Side::Right).sort, initial_right_sort);
+        assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
+        click_header(&mut app, 1);
+        assert!(app.tab(Side::Left).sort.reverse);
+        assert_eq!(app.tab(Side::Left).entries[1].name, "a.zip");
+
+        for (index, column) in [(0, SortColumn::Name), (3, SortColumn::Date), (2, SortColumn::Size)] {
+            click_header(&mut app, index);
+            assert_eq!(app.tab(Side::Left).sort.column, column);
+            assert!(!app.tab(Side::Left).sort.reverse);
+        }
+        assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
+        app.exec(&ctx, Cmd::Full);
+        assert_eq!(app.tab(Side::Left).sort.column, SortColumn::Size);
+    }
 
     #[test]
     fn brief_view_fits_long_names_and_elides_in_a_narrow_panel() {
