@@ -1845,10 +1845,16 @@ impl App {
             }
             SelectGroup | UnselectGroup => {
                 let select = cmd == SelectGroup;
+                let include_dirs = !select || self.cfg.num_plus_selects_dirs;
+                let prompt = match (select, include_dirs) {
+                    (true, true) => "Select files and folders matching:",
+                    (true, false) => "Select files matching:",
+                    (false, _) => "Unselect files and folders matching:",
+                };
                 let default = self.cfg.select_history.first().cloned().unwrap_or_else(|| "*.*".into());
                 self.dialog = Some(Dialog::input(
-                    InputKind::SelectGroup(select),
-                    if select { "Select files matching:" } else { "Unselect files matching:" },
+                    InputKind::SelectGroup { select, include_dirs },
+                    prompt,
                     default,
                     self.cfg.select_history.clone(),
                 ));

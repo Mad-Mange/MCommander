@@ -1946,6 +1946,58 @@ mod tests {
     }
 
     #[test]
+    fn numpad_selection_commands_include_folders_and_keep_parent_unmarked() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["docs", "src"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        for name in ["README.md", "src.txt"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.select_history = vec!["*src*".to_owned()];
+        let selected = |app: &App| {
+            let mut names: Vec<_> = app.atab().entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect();
+            names.sort_unstable();
+            names
+        };
+        let press = |key, modifiers| {
+            [true, false].into_iter().map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }).collect()
+        };
+        let confirm = |app: &mut App| {
+            draw_frame(app, &ctx, Vec::new());
+            draw_frame(app, &ctx, press(Key::Enter, egui::Modifiers::NONE));
+            assert!(app.dialog.is_none());
+        };
+
+        app.exec(&ctx, Cmd::SelectGroup);
+        assert!(matches!(&app.dialog, Some(Dialog::Input { prompt, .. }) if prompt == "Select files and folders matching:"));
+        confirm(&mut app);
+        assert_eq!(selected(&app), ["src", "src.txt"]);
+
+        app.exec(&ctx, Cmd::InvertSelection);
+        assert_eq!(selected(&app), ["README.md", "docs"]);
+        app.exec(&ctx, Cmd::InvertSelection);
+        assert_eq!(selected(&app), ["src", "src.txt"]);
+
+        app.cfg.num_plus_selects_dirs = false;
+        app.exec(&ctx, Cmd::UnselectGroup);
+        confirm(&mut app);
+        assert!(selected(&app).is_empty());
+
+        app.exec(&ctx, Cmd::SelectGroup);
+        assert!(matches!(&app.dialog, Some(Dialog::Input { prompt, .. }) if prompt == "Select files matching:"));
+        confirm(&mut app);
+        assert_eq!(selected(&app), ["src.txt"]);
+
+        draw_frame(&mut app, &ctx, press(Key::A, egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }));
+        assert_eq!(selected(&app), ["README.md", "docs", "src", "src.txt"]);
+    }
+
+    #[test]
     fn imported_toolbar_commands_keep_the_executable_path_and_raw_arguments() {
         use crate::buttonbar::{BarKind, ButtonBar};
         use crate::dialogs::Dialog;

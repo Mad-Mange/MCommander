@@ -140,7 +140,7 @@ impl Default for Config {
             use_recycle_bin: true,
             confirm_delete: true,
             space_calculates_dirs: true,
-            num_plus_selects_dirs: false,
+            num_plus_selects_dirs: true,
             right_button_select: true,
             popup_delay_ms: 500,
             editor: "notepad.exe".into(),
@@ -449,6 +449,9 @@ impl Config {
         if let Some(v) = ini.get_i64(cfg, "DirBrackets") {
             self.dir_brackets = v & 1 == 1;
         }
+        if let Some(v) = ini.get_i64(cfg, "MarkDirectories") {
+            self.num_plus_selects_dirs = v != 0;
+        }
         // TC's default is the right button; the key is only written when changed.
         self.right_button_select = ini.get_i64(cfg, "UseRightButton").is_none_or(|v| v != 0);
         if let Some(v) = ini.get_i64(cfg, "PopupDelay") {
@@ -606,6 +609,19 @@ PopupDelay=800
 "));
         assert!(!c.right_button_select);
         assert_eq!(c.popup_delay_ms, 800);
+    }
+
+    #[test]
+    fn numpad_directory_selection_defaults_on_and_respects_saved_and_imported_settings() {
+        assert!(Config::default().num_plus_selects_dirs);
+        let mut c = Config::from_ini(&Ini::parse("[Configuration]\nNumPlusSelectsDirs=0\n"));
+        assert!(!c.num_plus_selects_dirs);
+        c.import_tc(&Ini::parse("[Configuration]\n"));
+        assert!(!c.num_plus_selects_dirs);
+        c.import_tc(&Ini::parse("[Configuration]\nMarkDirectories=1\n"));
+        assert!(c.num_plus_selects_dirs);
+        c.import_tc(&Ini::parse("[Configuration]\nMarkDirectories=0\n"));
+        assert!(!c.num_plus_selects_dirs);
     }
 
     #[test]

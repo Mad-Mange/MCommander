@@ -40,7 +40,7 @@ pub enum InputKind {
     TreeRename,
     /// New folder inside `App::tree_target`.
     TreeMkDir,
-    SelectGroup(bool),
+    SelectGroup { select: bool, include_dirs: bool },
     CustomFilter,
     QuickFilter,
 }
@@ -225,8 +225,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 InputKind::MkDir | InputKind::TreeMkDir => "New folder",
                 InputKind::NewFile => "Edit new file",
                 InputKind::TreeRename => "Rename folder",
-                InputKind::SelectGroup(true) => "Select",
-                InputKind::SelectGroup(false) => "Unselect",
+                InputKind::SelectGroup { select: true, .. } => "Select",
+                InputKind::SelectGroup { select: false, .. } => "Unselect",
                 InputKind::CustomFilter => "Custom file filter",
                 InputKind::QuickFilter => "Quick filter",
             };
@@ -694,10 +694,9 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
                 app.error(format!("Could not start editor: {e}"));
             }
         }
-        InputKind::SelectGroup(select) => {
+        InputKind::SelectGroup { select, include_dirs } => {
             Config::push_history(&mut app.cfg.select_history, &value);
-            let dirs = app.cfg.num_plus_selects_dirs || !select;
-            let n = app.atab_mut().select_mask(&value, select, dirs);
+            let n = app.atab_mut().select_mask(&value, select, include_dirs);
             app.toast(format!("{} {n} item(s)", if select { "Selected" } else { "Unselected" }));
         }
         InputKind::CustomFilter => {
