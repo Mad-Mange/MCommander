@@ -1,6 +1,6 @@
 //! Main window layout and the custom-drawn file panels.
 
-use crate::app::{App, DragState, PathEdit, Preview};
+use crate::app::{App, DragState, PathEdit, PopupPlacement, Preview};
 use crate::commands::{self, Cmd};
 use crate::config::ViewMode;
 use crate::format;
@@ -1761,58 +1761,92 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         close = true;
     }
     let screen = ctx.content_rect();
-    let pos = popup.pos;
-    let area = egui::Area::new(egui::Id::unique("mc-popup"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .constrain_to(screen)
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(3.0).show(ui, |ui| {
-                // Width from the content: longest label plus longest detail.
-                let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), fnt.clone(), pal.text).size().x;
-                let label_w = popup.items.iter().map(|i| measure(&i.label)).fold(0.0, f32::max);
-                let detail_w = popup.items.iter().map(|i| measure(&i.detail)).fold(0.0, f32::max);
-                let width = (label_w + detail_w + 48.0).clamp(200.0, (screen.width() - 20.0).max(200.0));
-                ui.set_width(width);
-                let max_h = (screen.height() - 40.0).max(100.0);
-                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                    for (i, item) in popup.items.iter().enumerate() {
-                        if item.cmd.is_none() && item.label.is_empty() {
-                            ui.separator();
-                            continue;
-                        }
-                        let h = app_row_height(&fnt);
-                        let (r, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-                        if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-                            popup.sel = i;
-                        }
-                        if i == popup.sel {
-                            ui.painter().rect_filled(r, 2.0, pal.cursor_fill);
-                        }
-                        let color = if item.cmd.is_some() { pal.text } else { pal.text_dim };
-                        ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, &item.label, fnt.clone(), color);
-                        if !item.detail.is_empty() {
-                            ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, &item.detail, fnt.clone(), pal.text_dim);
-                        }
-                        if resp.clicked() && item.cmd.is_some() {
-                            chosen = item.cmd.clone();
-                            close = true;
-                        }
+    let style = ctx.global_style();
+    let frame = egui::Frame::popup(&style).fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(3.0);
+    let margin = frame.total_margin().sum();
+    let row_h = app_row_height(&fnt);
+    let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
+    let anchor = match popup.placement {
+        PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
+        PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline")),
+        _ => None,
+    };
+    let width = if let Some(field) = anchor.as_ref().filter(|_| was_history) {
+        (field.rect.width() - margin.x).max(1.0)
+    } else {
+        let measure = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), fnt.clone(), pal.text)).size().x;
+        let label_w = popup.items.iter().map(|i| measure(&i.label)).fold(0.0, f32::max);
+        let detail_w = popup.items.iter().map(|i| measure(&i.detail)).fold(0.0, f32::max);
+        (label_w + detail_w + 48.0).clamp(200.0, (screen.width() - 20.0).max(200.0))
+    }.min((screen.width() - margin.x).max(1.0));
+
+    let mut render_items = |ui: &mut Ui, max_h: f32| {
+        ui.set_width(width);
+        egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(0.0).show(ui, |ui| {
+            let row_width = ui.available_width();
+            for (i, item) in popup.items.iter().enumerate() {
+                if item.cmd.is_none() && item.label.is_empty() {
+                    ui.separator();
+                    continue;
+                }
+                let (r, resp) = ui.allocate_exact_size(vec2(row_width, row_h), Sense::click());
+                if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                    popup.sel = i;
+                }
+                if i == popup.sel {
+                    ui.painter().rect_filled(r, 2.0, pal.cursor_fill);
+                    if up || down {
+                        ui.scroll_to_rect(r, None);
                     }
-                });
-            });
+                }
+                let color = if item.cmd.is_some() { pal.text } else { pal.text_dim };
+                ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, &item.label, fnt.clone(), color);
+                if !item.detail.is_empty() {
+                    ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, &item.detail, fnt.clone(), color);
+                }
+                if resp.clicked() && item.cmd.is_some() {
+                    chosen = item.cmd.clone();
+                    close = true;
+                }
+            }
         });
+    };
+    let area = if let Some(anchor) = anchor {
+        const GAP: f32 = 2.0;
+        let above = anchor.rect.top() - screen.top() - GAP;
+        let below = screen.bottom() - anchor.rect.bottom() - GAP;
+        let wanted = n as f32 * row_h + (n - 1) as f32 * style.spacing.item_spacing.y + margin.y;
+        let open_above = if was_history { above >= wanted || above >= below } else { below < wanted && above > below };
+        let (align, height) = if open_above { (egui::RectAlign::TOP_START, above) } else { (egui::RectAlign::BOTTOM_START, below) };
+        egui::Popup::from_response(&anchor)
+            .align(align)
+            .align_alternatives(&[])
+            .gap(GAP)
+            .width(width + margin.x)
+            .frame(frame)
+            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+            .show(|ui| render_items(ui, (height - margin.y).max(1.0)))
+    } else {
+        let pos = match popup.placement {
+            PopupPlacement::Point(pos) => pos,
+            PopupPlacement::Drive(side) => app.panel_rects[side.index()].left_top() + vec2(4.0, 40.0),
+            PopupPlacement::CommandHistory => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
+        };
+        Some(egui::Area::new(egui::Id::unique("mc-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .constrain_to(screen)
+            .show(ctx, |ui| frame.show(ui, |ui| render_items(ui, (screen.height() - 40.0).max(100.0))).inner))
+    };
     // Click outside closes (ignore the click that opened the popup).
     let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
         && popup.opened.elapsed() > std::time::Duration::from_millis(150)
-        && ctx.pointer_interact_pos().is_some_and(|p| !area.response.rect.contains(p));
+        && ctx.pointer_interact_pos().is_some_and(|p| area.as_ref().is_some_and(|a| !a.response.rect.contains(p)));
     if clicked_outside {
         close = true;
     }
-    let was_history = app.cmd_history_popup;
     if close {
         app.popup = None;
-        app.cmd_history_popup = false;
     }
     if let Some(c) = chosen {
         // Command history entries go back to the command line for editing.
@@ -1960,11 +1994,56 @@ mod tests {
             click(&mut app, left.center());
             assert_eq!(app.active, Side::Left);
             assert!(app.popup.is_some(), "Drive list at {scale}");
+            for _ in 0..3 {
+                render(&mut app, Vec::new());
+            }
+            let drive = ctx.read_response(egui::Id::unique(("drivecombo", Side::Left.index()))).unwrap();
+            let drive_popup = ctx.read_response(egui::Popup::default_response_id(&drive)).unwrap().rect;
+            assert!((drive_popup.left() - drive.rect.left()).abs() * scale <= 1.0, "Drive list X at {scale}");
+            assert!((drive_popup.top() - drive.rect.bottom() - 2.0).abs() * scale <= 1.0, "Drive list Y at {scale}");
             app.popup = None;
             click(&mut app, history_arrow.center());
-            assert!(app.cmd_history_popup, "Command history at {scale}");
+            assert!(matches!(app.popup.as_ref().map(|p| p.placement), Some(PopupPlacement::CommandHistory)), "Command history at {scale}");
             assert_eq!(app.popup.as_ref().unwrap().items[0].label, "echo history");
+            for _ in 0..3 {
+                render(&mut app, Vec::new());
+            }
+            let input = ctx.read_response(egui::Id::unique("cmdline")).unwrap();
+            let history_popup = ctx.read_response(egui::Popup::default_response_id(&input)).unwrap().rect;
+            assert!((history_popup.left() - input.rect.left()).abs() * scale <= 1.0, "Command history X at {scale}");
+            assert!((input.rect.top() - history_popup.bottom() - 2.0).abs() * scale <= 1.0, "Command history Y at {scale}");
         }
+    }
+
+    #[test]
+    fn long_command_history_stays_above_the_field_when_the_viewport_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.cmd_history = (1..=30).map(|i| format!("echo {i} {}", "history ".repeat(80))).collect();
+        app.pending.push(Cmd::CmdHistory);
+
+        for (physical_width, physical_height, scale) in [(900.0, 620.0, 1.0), (850.0, 620.0, 1.5), (700.0, 500.0, 2.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(physical_width, physical_height) / scale);
+            for _ in 0..4 {
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                render_frame(&mut app, &ctx, input);
+            }
+
+            let field = ctx.read_response(egui::Id::unique("cmdline")).unwrap();
+            let popup = ctx.read_response(egui::Popup::default_response_id(&field)).unwrap().rect;
+            let tolerance = 1.0 / scale;
+            assert!((popup.left() - field.rect.left()).abs() <= tolerance, "{popup:?} vs {:?} at {scale}", field.rect);
+            assert!((popup.right() - field.rect.right()).abs() <= tolerance, "{popup:?} vs {:?} at {scale}", field.rect);
+            assert!((field.rect.top() - popup.bottom() - 2.0).abs() <= tolerance, "{popup:?} vs {:?} at {scale}", field.rect);
+            assert!(screen.expand(tolerance).contains_rect(popup), "{popup:?} vs {screen:?} at {scale}");
+        }
+
+        let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        draw_frame(&mut app, &ctx, vec![key(Key::ArrowUp)]);
+        draw_frame(&mut app, &ctx, vec![key(Key::Enter)]);
+        assert!(app.popup.is_none());
+        assert_eq!(app.cmdline, app.cfg.cmd_history[29]);
     }
 
     #[test]

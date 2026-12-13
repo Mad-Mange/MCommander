@@ -75,8 +75,15 @@ pub struct PopupItem {
     pub cmd: Option<Cmd>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PopupPlacement {
+    Point(Pos2),
+    Drive(Side),
+    CommandHistory,
+}
+
 pub struct PopupMenu {
-    pub pos: Pos2,
+    pub(crate) placement: PopupPlacement,
     pub items: Vec<PopupItem>,
     pub sel: usize,
     pub opened: Instant,
@@ -193,7 +200,6 @@ pub struct App {
     pub size_cancel: Arc<AtomicBool>,
     pub window_rect: Option<egui::Rect>,
     pub maximized: bool,
-    pub cmd_history_popup: bool,
     pub frame_no: u64,
     /// Where a pending context menu should open (pointer position, points).
     pub context_at: Option<Pos2>,
@@ -313,7 +319,6 @@ impl App {
             size_cancel: Arc::new(AtomicBool::new(false)),
             window_rect: None,
             maximized: cfg.maximized,
-            cmd_history_popup: false,
             frame_no: 0,
             context_at: None,
             context_background: false,
@@ -2577,11 +2582,15 @@ impl App {
     }
 
     pub fn open_popup_at(&mut self, items: Vec<PopupItem>, pos: Pos2) {
+        self.open_popup_with_placement(items, PopupPlacement::Point(pos));
+    }
+
+    fn open_popup_with_placement(&mut self, items: Vec<PopupItem>, placement: PopupPlacement) {
         if items.is_empty() {
             return;
         }
         self.quick = None;
-        self.popup = Some(PopupMenu { pos, items, sel: 0, opened: Instant::now(), menu: None });
+        self.popup = Some(PopupMenu { placement, items, sel: 0, opened: Instant::now(), menu: None });
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
@@ -2667,8 +2676,7 @@ impl App {
             self.request_drive_info(d.letter);
         }
         self.active = side;
-        let pos = self.panel_rects[side.index()].left_top() + egui::vec2(4.0, 40.0);
-        self.open_popup_at(items, pos);
+        self.open_popup_with_placement(items, PopupPlacement::Drive(side));
     }
 
     fn open_cmd_history(&mut self) {
@@ -2682,9 +2690,7 @@ impl App {
             self.toast("Command line history is empty");
             return;
         }
-        let pos = self.list_rects[self.active.index()].left_bottom() - egui::vec2(-20.0, 20.0 * items.len().min(15) as f32 + 30.0);
-        self.cmd_history_popup = true;
-        self.open_popup_at(items, pos);
+        self.open_popup_with_placement(items, PopupPlacement::CommandHistory);
     }
 
     /// Explorer's context menu for the selection (or the item under the
