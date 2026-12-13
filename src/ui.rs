@@ -1473,25 +1473,44 @@ fn scrollbar(app: &mut App, ui: &mut Ui, track: Rect, side: Side, total: usize, 
 #[allow(clippy::too_many_arguments)]
 pub fn scroll_track(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, track: Rect, total: usize, visible: usize, vertical: bool, pos: usize) -> Option<usize> {
     ui.painter().rect_filled(track, 0.0, pal.scrollbar_track);
-    if total <= visible || total == 0 {
+    if total <= visible || !track.is_positive() {
         return None;
     }
     let len = if vertical { track.height() } else { track.width() };
-    let thumb_len = (len * visible as f32 / total as f32).max(20.0);
+    let thumb_len = (len * visible as f32 / total as f32).max(20.0).min(len);
+    let travel = len - thumb_len;
     let max_pos = total - visible;
-    let offset = (len - thumb_len) * pos.min(max_pos) as f32 / max_pos as f32;
+    let thumb_offset = |pos: usize| travel * pos.min(max_pos) as f32 / max_pos as f32;
+    let along = |p: Pos2| if vertical { p.y - track.top() } else { p.x - track.left() };
+    let resp = ui.interact(track, id, Sense::click_and_drag());
+    let primary = egui::PointerButton::Primary;
+    let new_pos = resp.interact_pointer_pos().filter(|_| travel > 0.0).and_then(|pointer| {
+        let grab = if resp.dragged_by(primary) || resp.drag_stopped_by(primary) {
+            let grab_id = id.with("thumb-grab");
+            if resp.drag_started_by(primary) {
+                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                let offset = along(origin) - thumb_offset(pos);
+                let grab = if (0.0..=thumb_len).contains(&offset) { offset } else { thumb_len / 2.0 };
+                ui.data_mut(|data| data.insert_temp(grab_id, grab));
+            }
+            ui.data(|data| data.get_temp(grab_id)).unwrap_or(thumb_len / 2.0)
+        } else if resp.clicked_by(primary) && !(0.0..=thumb_len).contains(&(along(pointer) - thumb_offset(pos))) {
+            thumb_len / 2.0
+        } else {
+            return None;
+        };
+        let fraction = ((along(pointer) - grab) / travel).clamp(0.0, 1.0);
+        Some((fraction * max_pos as f32).round() as usize)
+    });
+    let offset = thumb_offset(new_pos.unwrap_or(pos));
     let thumb = if vertical {
         Rect::from_min_size(pos2(track.left() + 3.0, track.top() + offset), vec2(track.width() - 6.0, thumb_len))
     } else {
         Rect::from_min_size(pos2(track.left() + offset, track.top() + 3.0), vec2(thumb_len, track.height() - 6.0))
     };
-    let resp = ui.interact(track, id, Sense::click_and_drag());
     let hot = resp.hovered() || resp.dragged();
     ui.painter().rect_filled(thumb, 3.0, if hot { pal.scrollbar_thumb.gamma_multiply(1.3) } else { pal.scrollbar_thumb });
-    let p = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked())?;
-    let along = if vertical { p.y - track.top() } else { p.x - track.left() };
-    let frac = ((along - thumb_len / 2.0) / (len - thumb_len)).clamp(0.0, 1.0);
-    Some((frac * max_pos as f32).round() as usize)
+    new_pos
 }
 
 fn status_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {

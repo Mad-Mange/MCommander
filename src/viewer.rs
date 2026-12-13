@@ -453,8 +453,9 @@ impl Viewer {
         self.rewrap(cols);
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
         let total = self.visual.len();
-        let resp = ui.interact(rect, egui::Id::unique(("lister-text", self.id)), Sense::click_and_drag());
-        self.scroll(ui, &resp, rows, total, lh);
+        let content = self.scroll(ui, rect, rows, total, lh, pal);
+        let inner = inner.intersect(content);
+        let resp = ui.interact(content, egui::Id::unique(("lister-text", self.id)), Sense::click_and_drag());
         let painter = ui.painter().with_clip_rect(inner);
         let sel = self.sel.map(|(a, b)| (a.min(b), a.max(b)));
         for r in 0..=rows {
@@ -487,12 +488,11 @@ impl Viewer {
                 }
             }
         }
-        scrollbar(ui, rect, self.top, rows, total, pal);
     }
 
-    fn scroll(&mut self, ui: &egui::Ui, resp: &egui::Response, rows: usize, total: usize, lh: f32) {
+    fn scroll(&mut self, ui: &mut egui::Ui, rect: Rect, rows: usize, total: usize, lh: f32, pal: &Palette) -> Rect {
         let max_top = total.saturating_sub(rows);
-        if resp.hovered() {
+        if ui.rect_contains_pointer(rect) {
             let lines = crate::ui::wheel_lines(ui, lh, rows);
             if lines != 0 {
                 let step = lines.unsigned_abs();
@@ -522,6 +522,16 @@ impl Viewer {
             });
         }
         self.top = self.top.min(max_top);
+
+        if max_top == 0 {
+            return rect;
+        }
+        let track = Rect::from_min_max(pos2(rect.right() - 12.0, rect.top()), rect.max);
+        let id = egui::Id::unique(("lister-scroll", self.id));
+        if let Some(top) = crate::ui::scroll_track(ui, pal, id, track, total, rows, true, self.top) {
+            self.top = top;
+        }
+        Rect::from_min_max(rect.min, pos2(track.left(), rect.bottom()))
     }
 
     fn draw_hex(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
@@ -530,8 +540,7 @@ impl Viewer {
         let inner = rect.shrink2(vec2(6.0, 4.0));
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
         let total = self.size.div_ceil(16) as usize;
-        let resp = ui.interact(rect, egui::Id::unique(("lister-hex", self.id)), Sense::click_and_drag());
-        self.scroll(ui, &resp, rows, total, lh);
+        let inner = inner.intersect(self.scroll(ui, rect, rows, total, lh, pal));
         let painter = ui.painter().with_clip_rect(inner);
         for r in 0..=rows {
             let row = self.top + r;
@@ -549,7 +558,6 @@ impl Viewer {
             let line = format!("{off:08X}  {hex:<48}  {ascii}");
             painter.text(pos2(inner.left(), inner.top() + r as f32 * lh), Align2::LEFT_TOP, line, font.clone(), pal.text);
         }
-        scrollbar(ui, rect, self.top, rows, total, pal);
     }
 
     fn draw_image(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
@@ -592,20 +600,80 @@ impl Viewer {
     }
 }
 
-fn scrollbar(ui: &egui::Ui, rect: Rect, top: usize, rows: usize, total: usize, pal: &Palette) {
-    if total <= rows {
-        return;
-    }
-    let track = Rect::from_min_max(pos2(rect.right() - 10.0, rect.top()), rect.max);
-    let len = track.height();
-    let thumb = (len * rows as f32 / total as f32).max(20.0);
-    let off = (len - thumb) * top as f32 / (total - rows) as f32;
-    ui.painter().rect_filled(Rect::from_min_size(pos2(track.left() + 2.0, track.top() + off), vec2(6.0, thumb)), 3.0, pal.scrollbar_thumb);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lister_scrollbar_drags_text_and_hex_without_selecting_lines() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        std::fs::write(&path, "A line in the file\n".repeat(1_000)).unwrap();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(520.0, 340.0));
+        let pal = Palette::light();
+
+        for (mode, scale) in [(Mode::Text, 1.0), (Mode::Text, 1.5), (Mode::Hex, 2.0)] {
+            let ctx = egui::Context::default();
+            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), pal.clone());
+            viewer.mode = mode;
+            viewer.sel = Some((1, 3));
+            let frame = |viewer: &mut Viewer, events| {
+                let mut input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut output = ctx.run_ui(input, |ui| viewer.ui(ui));
+                output.textures_delta.clear();
+                output
+            };
+            let key = |key| {
+                [true, false].into_iter().map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }).collect()
+            };
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+
+            frame(&mut viewer, key(Key::End));
+            let last = viewer.top;
+            assert!(last > 0);
+            let at_top = frame(&mut viewer, key(Key::Home));
+            let find_rect = |color| {
+                at_top.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == color && r.rect.width() <= 12.0 => Some(r.rect),
+                    _ => None,
+                }).unwrap()
+            };
+            let track = find_rect(pal.scrollbar_track);
+            let thumb = find_rect(pal.scrollbar_thumb);
+            let start = pos2(thumb.center().x, thumb.top() + 2.0);
+
+            frame(&mut viewer, vec![Event::PointerMoved(start), button(start, true)]);
+            frame(&mut viewer, vec![button(start, false)]);
+            assert_eq!(viewer.top, 0);
+
+            frame(&mut viewer, vec![button(start, true)]);
+            frame(&mut viewer, vec![Event::PointerMoved(start + vec2(0.0, 8.0))]);
+            let expected = (8.0 * last as f32 / (track.height() - thumb.height())).round() as usize;
+            assert_eq!(viewer.top, expected, "{mode:?} at {scale}x");
+
+            let outside = pos2(track.left() - 50.0, track.bottom() + 10.0);
+            frame(&mut viewer, vec![Event::PointerMoved(outside)]);
+            assert_eq!(viewer.top, last);
+            frame(&mut viewer, vec![button(outside, false)]);
+            assert_eq!(viewer.sel, Some((1, 3)));
+
+            let wheel_at = track.center();
+            frame(&mut viewer, vec![
+                Event::PointerMoved(wheel_at),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            assert!(viewer.top < last);
+        }
+    }
 
     #[test]
     fn caption_uses_both_palette_colors_when_windows_uses_a_different_theme() {
