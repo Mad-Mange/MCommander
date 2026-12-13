@@ -826,7 +826,7 @@ fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: 
     let tab = app.tab(side);
     let dir_brackets = app.cfg.dir_brackets;
     let id = ui.scope_id().with(("brief-column-width", side.index()));
-    let key = id.with((tab.id, tab.loaded_at, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets));
+    let key = id.with((tab.id, tab.loaded_at, &app.cfg.font_family, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets));
     if let Some(cached) = ui.data_mut(|d| d.get_temp::<BriefColumnWidth>(id))
         && cached.key == key
         && (cached.width < cached.limit || cached.width >= available)
@@ -1793,6 +1793,66 @@ mod tests {
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers },
         ]
+    }
+
+    #[test]
+    fn options_apply_and_save_the_interface_font() {
+        use crate::dialogs::Dialog;
+        use crate::fonts::{DEFAULT_UI_FONT, installed_families};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0));
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        let click = |app: &mut App, label| {
+            let frame = render(app, Vec::new());
+            let (text, _) = painted_text(&frame, screen).find(|(text, _)| text.galley.text() == label).unwrap();
+            let pos = text.pos + text.galley.size() * 0.5;
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        };
+
+        let family = "Arial";
+        assert!(installed_families().iter().any(|name| name == family));
+        app.exec(&ctx, Cmd::Options);
+        render(&mut app, Vec::new());
+        let frame = render(&mut app, Vec::new());
+        assert!(painted_text(&frame, screen).any(|(text, _)| text.galley.text() == "Font family"));
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else { panic!("Options should be open") };
+        config.font_family = family.into();
+        click(&mut app, "OK");
+        render(&mut app, Vec::new());
+
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(saved.font_family, family);
+        let font_key = format!("windows:{family}");
+        ctx.fonts(|fonts| {
+            let definitions = fonts.definitions();
+            assert_eq!(definitions.families[&egui::FontFamily::Proportional][0], font_key);
+            assert_ne!(definitions.families[&egui::FontFamily::Monospace][0], font_key);
+        });
+
+        app.exec(&ctx, Cmd::Options);
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else { panic!("Options should be open") };
+        config.font_family = "MCommander Missing Test Font".into();
+        render(&mut app, Vec::new());
+        click(&mut app, "OK");
+        assert!(matches!(&app.dialog, Some(Dialog::Options { font_error: Some(_), .. })));
+        assert_eq!(app.cfg.font_family, family);
+
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else { panic!("Options should stay open") };
+        config.font_family = DEFAULT_UI_FONT.into();
+        click(&mut app, "Cancel");
+        assert_eq!(app.cfg.font_family, family);
+
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        let opts = crate::app::Options { config: saved.file.clone(), left: None, right: None, steps: Default::default() };
+        let restarted_ctx = egui::Context::default();
+        let mut restarted = App::new(&eframe::CreationContext::_new_kittest(restarted_ctx.clone()), saved, opts);
+        draw_frame(&mut restarted, &restarted_ctx, Vec::new());
+        assert_eq!(restarted.cfg.font_family, family);
+        restarted_ctx.fonts(|fonts| assert_eq!(fonts.definitions().families[&egui::FontFamily::Proportional][0], font_key));
     }
 
     #[test]

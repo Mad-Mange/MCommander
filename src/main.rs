@@ -8,6 +8,7 @@ mod buttonbar;
 mod commands;
 mod config;
 mod dialogs;
+mod fonts;
 mod format;
 mod icons;
 mod ini;

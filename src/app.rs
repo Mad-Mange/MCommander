@@ -3,6 +3,7 @@
 use crate::commands::{Cmd, KeyCtx, map_key};
 use crate::config::{Config, QuickSearchMode, ThemeMode, ViewMode};
 use crate::dialogs::{ConfirmAction, Dialog, InputKind};
+use crate::fonts;
 use crate::icons::IconCache;
 use crate::ops::{Dest, Job, OpKind, OpRequest, Source};
 use crate::panel::{FileFilter, Panel, Side, Tab, ArchiveCache};
@@ -234,9 +235,13 @@ pub struct Options {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, opts: Options) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, opts: Options) -> App {
         let ctx = cc.egui_ctx.clone();
-        setup_fonts(&ctx, cfg.font_size);
+        if !fonts::set_ui_family(&ctx, &cfg.font_family) {
+            cfg.font_family = fonts::DEFAULT_UI_FONT.into();
+            fonts::set_ui_family(&ctx, fonts::DEFAULT_UI_FONT);
+        }
+        setup_font_style(&ctx, cfg.font_size);
         let hwnd = win::hwnd_of(cc);
         if let Some(h) = hwnd {
             win::install_key_hook(h, &ctx);
@@ -2037,7 +2042,7 @@ impl App {
                 self.cmd_active = true;
             }
             FocusCmdLine => self.cmd_active = true,
-            Options => self.dialog = Some(Dialog::Options(Box::new(self.cfg.clone()))),
+            Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None }),
             ToggleTheme => {
                 self.cfg.theme = if self.dark { ThemeMode::Light } else { ThemeMode::Dark };
                 self.apply_theme(ctx);
@@ -3332,26 +3337,8 @@ fn save_png(path: &Path, img: &egui::ColorImage) -> image::ImageResult<()> {
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgba8)
 }
 
-/// Fonts: Segoe UI (as Total Commander on Windows 11) with egui's defaults as
-/// fallback, Consolas for the viewer.
-pub fn setup_fonts(ctx: &egui::Context, size: f32) {
-    use egui::{FontData, FontDefinitions, FontFamily, FontId, TextStyle};
-    let mut fonts = FontDefinitions::default();
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let load = |file: &str| std::fs::read(Path::new(&windir).join("Fonts").join(file)).ok();
-    if let Some(bytes) = load("segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
-    }
-    if let Some(bytes) = load("seguisym.ttf") {
-        fonts.font_data.insert("segoe-symbol".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().push("segoe-symbol".into());
-    }
-    if let Some(bytes) = load("consola.ttf") {
-        fonts.font_data.insert("consolas".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "consolas".into());
-    }
-    ctx.set_fonts(fonts);
+pub fn setup_font_style(ctx: &egui::Context, size: f32) {
+    use egui::{FontId, TextStyle};
     ctx.all_styles_mut(|style| {
         style.text_styles = [
             (TextStyle::Small, FontId::proportional(size - 2.0)),

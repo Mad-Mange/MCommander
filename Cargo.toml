@@ -13,6 +13,7 @@ publish = false
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard"] }
 raw-window-handle = "0.6"
 egui = "0.37"
+skrifa = { version = "0.44", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp", "tiff"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -38,6 +39,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 version = "0.62"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

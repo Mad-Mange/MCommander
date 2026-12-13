@@ -2,7 +2,7 @@
 
 use crate::app::App;
 use crate::config::{Config, HotlistEntry, QuickSearchMode, ThemeMode};
-use crate::format;
+use crate::{fonts, format};
 use crate::ops::{Decision, OpKind, OpRequest, Source};
 use crate::panel::FileFilter;
 use crate::theme::Palette;
@@ -63,7 +63,7 @@ pub enum Dialog {
     Attributes(AttrState),
     Occupied { what: String, result: Option<(u64, u64, u64)> },
     Hotlist { entries: Vec<HotlistEntry>, sel: usize },
-    Options(Box<Config>),
+    Options { config: Box<Config>, font_error: Option<String> },
     MultiRename(Box<crate::rename::RenameTool>),
     Sync(Box<crate::sync::SyncTool>),
     Tree(Box<crate::tree::TreeDialog>),
@@ -480,20 +480,24 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
-        Dialog::Options(cfg) => {
-            let (r, esc) = modal(ctx, "dlg-options", "Options", &pal, 560.0, |ui| options_ui(ui, cfg));
+        Dialog::Options { config, font_error } => {
+            let (r, esc) = modal(ctx, "dlg-options", "Options", &pal, 560.0, |ui| options_ui(ui, config, font_error));
             match (r, esc) {
+                (Some(0), _) if config.font_family != app.cfg.font_family && !fonts::set_ui_family(ctx, &config.font_family) => {
+                    *font_error = Some(format!("Could not load {}. Select another font family.", config.font_family));
+                    true
+                }
                 (Some(0), _) => {
-                    let new = (**cfg).clone();
-                    let font_changed = new.font_size != app.cfg.font_size;
+                    let new = (**config).clone();
+                    let size_changed = new.font_size != app.cfg.font_size;
                     let list_changed = new.show_hidden != app.cfg.show_hidden;
                     let tree_changed = new.separate_tree != app.cfg.separate_tree;
                     app.cfg = new;
                     if tree_changed {
                         app.set_separate_tree(app.cfg.separate_tree);
                     }
-                    if font_changed {
-                        crate::app::setup_fonts(ctx, app.cfg.font_size);
+                    if size_changed {
+                        crate::app::setup_font_style(ctx, app.cfg.font_size);
                     }
                     app.reapply_theme();
                     if list_changed {
@@ -778,7 +782,17 @@ fn apply_attributes(st: &AttrState) -> Result<usize, String> {
     if errors.is_empty() { Ok(all.len()) } else { Err(errors.join("\n")) }
 }
 
-fn options_ui(ui: &mut Ui, cfg: &mut Config) -> Option<usize> {
+fn options_ui(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) -> Option<usize> {
+    let max_height = (ui.ctx().content_rect().height() - 112.0).max(64.0);
+    egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+        options_fields(ui, cfg, font_error);
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
+    });
+    buttons(ui, &["OK", "Cancel"])
+}
+
+fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) {
     egui::Grid::new("opts").num_columns(2).spacing([20.0, 6.0]).show(ui, |ui| {
         ui.label(RichText::new("Display").strong());
         ui.end_row();
@@ -792,6 +806,27 @@ fn options_ui(ui: &mut Ui, cfg: &mut Config) -> Option<usize> {
         ui.label("Font size");
         ui.add(egui::Slider::new(&mut cfg.font_size, 10.0..=18.0).step_by(0.5));
         ui.end_row();
+        ui.label("Font family");
+        let family = cfg.font_family.as_str();
+        let selected = egui::ComboBox::from_id_salt("font-family").width(248.0).height(280.0).selected_text(family).show_ui(ui, |ui| {
+            let mut selected = None;
+            for name in fonts::installed_families() {
+                if ui.selectable_label(name.eq_ignore_ascii_case(family), name).clicked() {
+                    selected = Some(name);
+                }
+            }
+            selected
+        });
+        if let Some(name) = selected.inner.flatten() {
+            cfg.font_family.clone_from(name);
+            *font_error = None;
+        }
+        ui.end_row();
+        if let Some(error) = font_error.as_deref() {
+            ui.label("");
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.end_row();
+        }
         ui.label("File list");
         ui.vertical(|ui| {
             ui.checkbox(&mut cfg.show_hidden, "Show hidden and system files");
@@ -854,9 +889,6 @@ fn options_ui(ui: &mut Ui, cfg: &mut Config) -> Option<usize> {
         ui.add(egui::TextEdit::singleline(&mut cfg.terminal).desired_width(320.0));
         ui.end_row();
     });
-    ui.add_space(4.0);
-    ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
-    buttons(ui, &["OK", "Cancel"])
 }
 
 // ---- job progress -----------------------------------------------------------------------

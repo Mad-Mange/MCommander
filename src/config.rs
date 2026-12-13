@@ -92,6 +92,7 @@ pub struct Config {
     pub popup_delay_ms: u32,
     pub editor: String,
     pub terminal: String,
+    pub font_family: String,
     pub font_size: f32,
     pub show_toolbar: bool,
     pub show_drive_buttons: bool,
@@ -144,6 +145,7 @@ impl Default for Config {
             popup_delay_ms: 500,
             editor: "notepad.exe".into(),
             terminal: "cmd.exe".into(),
+            font_family: crate::fonts::DEFAULT_UI_FONT.into(),
             font_size: 12.5,
             show_toolbar: true,
             show_drive_buttons: true,
@@ -304,6 +306,7 @@ impl Config {
             popup_delay_ms: ini.get_i64("Configuration", "PopupDelay").map_or(d.popup_delay_ms, |v| v.clamp(100, 3000) as u32),
             editor: s("Editor", &d.editor),
             terminal: s("Terminal", &d.terminal),
+            font_family: ini.get("Configuration", "FontFamily").filter(|name| !name.is_empty()).unwrap_or(&d.font_family).to_string(),
             font_size: ini
                 .get("Configuration", "FontSize")
                 .and_then(|v| v.parse().ok())
@@ -377,6 +380,7 @@ impl Config {
         ini.set(c, "PopupDelay", self.popup_delay_ms);
         ini.set(c, "Editor", &self.editor);
         ini.set(c, "Terminal", &self.terminal);
+        ini.set(c, "FontFamily", &self.font_family);
         ini.set(c, "FontSize", self.font_size);
         if let Some(src) = &self.imported_from {
             ini.set(c, "ImportedFrom", src);
@@ -622,6 +626,8 @@ PopupDelay=800
     fn config_round_trips_through_ini() {
         let mut c = Config::default();
         c.theme = ThemeMode::Dark;
+        c.font_family = "Yu Gothic UI".into();
+        c.font_size = 16.0;
         c.quick_search = QuickSearchMode::Alt;
         c.left.tabs = vec!["c:\\".into(), "d:\\x\\".into()];
         c.left.active_tab = 1;
@@ -635,6 +641,8 @@ PopupDelay=800
         c.popup_delay_ms = 700;
         let back = Config::from_ini(&Ini::parse(&c.to_ini().to_string()));
         assert_eq!(back.theme, ThemeMode::Dark);
+        assert_eq!(back.font_family, c.font_family);
+        assert_eq!(back.font_size, c.font_size);
         assert_eq!(back.quick_search, QuickSearchMode::Alt);
         assert_eq!(back.left.tabs, c.left.tabs);
         assert_eq!(back.left.active_tab, 1);
@@ -646,6 +654,13 @@ PopupDelay=800
         assert_eq!(back.window, c.window);
         assert!(!back.right_button_select);
         assert_eq!(back.popup_delay_ms, 700);
+    }
+
+    #[test]
+    fn legacy_settings_keep_the_default_font_family() {
+        let cfg = Config::from_ini(&Ini::parse("[Configuration]\nFontSize=14.5\n"));
+        assert_eq!(cfg.font_family, crate::fonts::DEFAULT_UI_FONT);
+        assert_eq!(cfg.font_size, 14.5);
     }
 
     #[test]
