@@ -1,20 +1,20 @@
 //! Win32 integration: drives, shell execution, recycle bin, file clipboard,
 //! shell icons, property sheets and a keyboard hook on the main window.
 
-use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
     HGDIOBJ, ReleaseDC,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetLogicalDrives, GetVolumeInformationW,
+    GetLogicalDrives, GetShortPathNameW, GetVolumeInformationW,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -633,6 +633,42 @@ pub fn spawn_hidden(program: &str, args_raw: &str, dir: Option<&Path>) -> std::i
 
 fn spawn_with_flags(program: &str, args_raw: &str, dir: Option<&Path>, flags: u32) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
+    command_with_raw_args(Path::new(program), args_raw, dir).creation_flags(flags).spawn().map(|_| ())
+}
+
+pub fn is_long_path(path: &Path) -> bool {
+    path.as_os_str().encode_wide().count() >= MAX_PATH as usize
+}
+
+/// Starts a fully qualified executable without the shell's path parsing.
+/// The returned process handle can be used to clean up temporary arguments.
+pub fn spawn_executable(program: &Path, args_raw: &str, dir: Option<&Path>, show: u16) -> std::io::Result<isize> {
+    use std::os::windows::io::IntoRawHandle;
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let short_dir = dir.filter(|p| is_long_path(p)).map(short_working_directory).transpose()?;
+    let dir = short_dir.as_deref().or(dir);
+    let child = command_with_raw_args(program, args_raw, dir).creation_flags(CREATE_NEW_CONSOLE.0).show_window(show).spawn()?;
+    Ok(child.into_raw_handle() as isize)
+}
+
+fn short_working_directory(path: &Path) -> std::io::Result<PathBuf> {
+    // CreateProcessW limits the working directory to MAX_PATH.
+    let full = wide_path(&path.canonicalize()?);
+    let mut buffer = [0; MAX_PATH as usize + 8]; // Allow for a verbatim path prefix.
+    let len = unsafe { GetShortPathNameW(pcwstr(&full), Some(&mut buffer)) } as usize;
+    if (1..buffer.len()).contains(&len) {
+        let short = crate::vfs::normalize_dir(Path::new(&OsString::from_wide(&buffer[..len])));
+        if short.is_absolute() && !is_long_path(&short) {
+            return Ok(short);
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("Windows cannot start a process with this Start path. Select a shorter working directory: {}", path.display())))
+}
+
+fn command_with_raw_args(program: &Path, args_raw: &str, dir: Option<&Path>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
     if !args_raw.is_empty() {
         cmd.raw_arg(args_raw);
@@ -640,7 +676,7 @@ fn spawn_with_flags(program: &str, args_raw: &str, dir: Option<&Path>, flags: u3
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    cmd.creation_flags(flags).spawn().map(|_| ())
+    cmd
 }
 
 /// Whether an executable is a Windows (GUI) program rather than a console
@@ -961,6 +997,43 @@ unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn starts_an_executable_from_a_long_windows_path() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = temp.path().to_path_buf();
+        while dir.as_os_str().encode_wide().count() < MAX_PATH as usize + 20 {
+            dir.push("nested folder with spaces");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Test application.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
+
+        let args = "--list --exact win::tests::finds_exe_names_on_batch_lines";
+        let cwd = match short_working_directory(&dir) {
+            Ok(short) => {
+                assert_eq!(short.canonicalize().unwrap(), dir.canonicalize().unwrap());
+                dir.as_path()
+            }
+            Err(_) => {
+                let err = spawn_executable(&target, args, Some(&dir), 0).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+                temp.path()
+            }
+        };
+        let raw = spawn_executable(&target, args, Some(cwd), 0).unwrap();
+        // The helper transfers ownership of a valid process handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        let handle = HANDLE(process.as_raw_handle());
+        assert_eq!(unsafe { WaitForSingleObject(handle, 15_000) }, WAIT_OBJECT_0);
+        let mut exit_code = 0;
+        unsafe { GetExitCodeProcess(handle, &mut exit_code) }.unwrap();
+        assert_eq!(exit_code, 0);
+    }
 
     #[test]
     fn finds_exe_names_on_batch_lines() {

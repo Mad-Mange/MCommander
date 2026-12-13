@@ -1946,6 +1946,44 @@ mod tests {
     }
 
     #[test]
+    fn imported_toolbar_commands_keep_the_executable_path_and_raw_arguments() {
+        use crate::buttonbar::{BarKind, ButtonBar};
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Total Commander");
+        let mut start = source.join("Program files");
+        while start.as_os_str().len() < 280 {
+            start.push("nested folder with spaces");
+        }
+        std::fs::create_dir_all(&start).unwrap();
+        let exe = start.join("Test application.exe");
+        std::fs::write(&exe, []).unwrap();
+        let exe = exe.to_str().unwrap();
+        let commands = [(format!(r#"""{exe}"" --mode "screen path""#), r#"--mode "screen path" "#), (format!(r#""{exe}""#), ""), (exe.to_owned(), "")];
+        let mut source_bar = crate::ini::Ini::parse("[Buttonbar]\nButtoncount=3\n");
+        for (i, (command, _)) in commands.iter().enumerate() {
+            let i = i + 1;
+            source_bar.set("Buttonbar", &format!("cmd{i}"), command);
+            source_bar.set("Buttonbar", &format!("param{i}"), r#"? --input "folder file.txt""#);
+            source_bar.set("Buttonbar", &format!("path{i}"), format!(r#""{}""#, start.display()));
+        }
+        source_bar.save(&source.join("default.bar")).unwrap();
+
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        assert_eq!(app.import_tc_bars(&source.join("wincmd.ini"), &crate::ini::Ini::default()), ["button bar"]);
+        let loaded = ButtonBar::load(&app.bar_file(BarKind::Main)).unwrap();
+        for (button, (original, fixed_args)) in loaded.buttons.into_iter().zip(commands) {
+            assert_eq!(button.cmd, original);
+            app.run_button(&ctx, button, Vec::new());
+            let Some(Dialog::RunParams(run)) = app.dialog.take() else { panic!("Expected a program with editable parameters") };
+            assert_eq!(run.program, exe);
+            assert_eq!(run.args, format!(r#"{fixed_args}--input "folder file.txt""#));
+            assert_eq!(run.dir.as_deref(), Some(start.as_path()));
+        }
+    }
+
+    #[test]
     fn drive_shortcuts_switch_open_lists_and_select_each_panels_current_drive() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);

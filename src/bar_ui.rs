@@ -143,14 +143,25 @@ impl App {
                     self.active = side.other();
                 }
             }
-            Action::Program { program, args, admin } => {
+            Action::Program { mut program, mut args, admin } => {
                 let show = match b.iconic {
                     1 => 7,  // SW_SHOWMINNOACTIVE
                     -1 => 3, // SW_SHOWMAXIMIZED
                     _ => 1,  // SW_SHOWNORMAL
                 };
-                let start = crate::vfs::expand_env(b.path.trim());
+                let start = crate::vfs::expand_env(b.path.trim().trim_matches('"'));
                 let dir = if start.is_empty() { self.atab().loc.host_dir() } else { Some(PathBuf::from(start)) };
+                // A toolbar can store the entire file name in Command and all arguments in Parameters.
+                let command = b.cmd.trim().trim_start_matches('*').trim_start();
+                if !args.is_empty() && !command.contains('"') {
+                    let name = crate::vfs::expand_env(command);
+                    let path = Path::new(&name);
+                    let exists = if path.is_absolute() { path.is_file() } else { dir.as_ref().is_some_and(|d| d.join(path).is_file()) };
+                    if exists {
+                        program = name;
+                        args.clear();
+                    }
+                }
                 let (extra, list_file, ask) = if dropped.is_empty() {
                     let e = crate::params::expand(&b.params, &self.param_context());
                     (e.args, e.list_file, e.ask)
@@ -185,6 +196,10 @@ impl App {
         let result = if (ext == "cmd" || ext == "bat") && !r.admin && crate::win::batch_starts_gui_only(&resolved) {
             // A launcher such as VS Code's code.cmd: no console window.
             crate::win::spawn_hidden("cmd.exe", &format!("/S /C \"\"{prog}\" {}\"", r.args), r.dir.as_deref()).map(|_| None).map_err(|e| e.to_string())
+        } else if ext == "exe" && !r.admin && resolved.is_absolute()
+            && (prog.starts_with(r"\\?\") || crate::win::is_long_path(&resolved) || r.dir.as_deref().is_some_and(crate::win::is_long_path))
+        {
+            crate::win::spawn_executable(&resolved, &r.args, r.dir.as_deref(), r.show as u16).map(Some).map_err(|e| e.to_string())
         } else {
             crate::win::shell_execute_ex(self.hwnd, if r.admin { "runas" } else { "open" }, &prog, &r.args, r.dir.as_deref(), r.show)
         };

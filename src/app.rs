@@ -3254,12 +3254,15 @@ fn letter_of(key: Key) -> Option<char> {
 /// Splits a command line into the program and the raw argument string.
 pub fn split_program(line: &str) -> (String, &str) {
     let line = line.trim();
-    if let Some(rest) = line.strip_prefix('"') {
-        if let Some(end) = rest.find('"') {
-            return (rest[..end].to_string(), rest[end + 1..].trim_start());
-        }
+    let quotes = line.bytes().take_while(|&b| b == b'"').count();
+    let (opening, rest) = line.split_at(quotes);
+    if !opening.is_empty()
+        && let Some((program, tail)) = rest.split_once('"')
+        && let Some(args) = tail.strip_prefix(&opening[1..])
+    {
+        return (program.to_string(), args.trim_start());
     }
-    match line.find(' ') {
+    match line.find(char::is_whitespace) {
         Some(i) => (line[..i].to_string(), line[i + 1..].trim_start()),
         None => (line.to_string(), ""),
     }
