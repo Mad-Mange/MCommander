@@ -1790,12 +1790,14 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                     continue;
                 }
                 let (r, resp) = ui.allocate_exact_size(vec2(row_width, row_h), Sense::click());
-                if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                if !popup.reveal_selection && resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
                     popup.sel = i;
                 }
                 if i == popup.sel {
                     ui.painter().rect_filled(r, 2.0, pal.cursor_fill);
-                    if up || down {
+                    if popup.reveal_selection {
+                        ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
+                    } else if up || down {
                         ui.scroll_to_rect(r, None);
                     }
                 }
@@ -1810,6 +1812,9 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                 }
             }
         });
+        if !ui.is_sizing_pass() {
+            popup.reveal_selection = false;
+        }
     };
     let area = if let Some(anchor) = anchor {
         const GAP: f32 = 2.0;
@@ -1938,6 +1943,56 @@ mod tests {
         let list = app.list_rects[side.index()];
         let (text, _) = painted_text(frame, list).find(|(text, _)| text.galley.text() == name).unwrap();
         text.pos + text.galley.size() * 0.5
+    }
+
+    #[test]
+    fn drive_shortcuts_switch_open_lists_and_select_each_panels_current_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.drives = ['C', 'D', 'E'].into_iter().map(|letter| crate::win::DriveInfo { letter, kind: crate::win::DriveKind::Fixed }).collect();
+        app.tab_mut(Side::Left).loc = Location::Fs(r"D:\left".into());
+        app.tab_mut(Side::Right).loc = Location::Fs(r"E:\right".into());
+        let press = |key, modifiers| {
+            [true, false].into_iter().map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }).collect()
+        };
+
+        draw_frame(&mut app, &ctx, Vec::new());
+        for (shortcut, panel, letter) in [(Key::F2, Side::Right, 'E'), (Key::F1, Side::Left, 'D'), (Key::F2, Side::Right, 'E')] {
+            draw_frame(&mut app, &ctx, press(shortcut, egui::Modifiers::ALT));
+            let popup = app.popup.as_ref().unwrap();
+            assert!(matches!(popup.placement, PopupPlacement::Drive(side) if side == panel), "Alt+{shortcut:?} should open the {panel:?} drive list");
+            assert_eq!(app.active, panel);
+            assert!(matches!(popup.items[popup.sel].cmd, Some(Cmd::GotoDrive(side, drive)) if side == panel && drive == letter));
+            for _ in 0..3 {
+                draw_frame(&mut app, &ctx, Vec::new());
+            }
+            draw_frame(&mut app, &ctx, press(Key::ArrowDown, egui::Modifiers::NONE));
+            let popup = app.popup.as_ref().unwrap();
+            assert!(!matches!(popup.items[popup.sel].cmd, Some(Cmd::GotoDrive(_, drive)) if drive == letter));
+        }
+
+        draw_frame(&mut app, &ctx, press(Key::Escape, egui::Modifiers::NONE));
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn drive_list_scrolls_the_current_drive_into_view_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.drives = ['C', 'D', 'E', 'F', 'G', 'H'].into_iter().map(|letter| crate::win::DriveInfo { letter, kind: crate::win::DriveKind::Fixed }).collect();
+        app.tab_mut(Side::Right).loc = Location::Fs(r"H:\folder".into());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 170.0));
+        let render = |app: &mut App| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        app.pending.push(Cmd::DriveMenu(Side::Right));
+        for _ in 0..4 {
+            render(&mut app);
+        }
+
+        let frame = render(&mut app);
+        let field = ctx.read_response(egui::Id::unique(("drivecombo", Side::Right.index()))).unwrap();
+        let bounds = ctx.read_response(egui::Popup::default_response_id(&field)).unwrap().rect;
+        let (text, clip) = painted_text(&frame, bounds).find(|(t, _)| t.galley.text().starts_with("h:")).unwrap();
+        assert!(clip.intersect(bounds).contains(text.pos + text.galley.size() * 0.5));
     }
 
     #[test]

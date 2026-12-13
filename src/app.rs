@@ -86,6 +86,7 @@ pub struct PopupMenu {
     pub(crate) placement: PopupPlacement,
     pub items: Vec<PopupItem>,
     pub sel: usize,
+    pub(crate) reveal_selection: bool,
     pub opened: Instant,
     /// Set when the popup shows a main menu (Left/Right switch menus).
     pub menu: Option<usize>,
@@ -995,7 +996,25 @@ impl App {
                 self.pending.push(c);
             }
         }
+        let kc = KeyCtx { cmdline_empty: self.cmdline.is_empty(), brief: self.atab().view != ViewMode::Full };
         if !panel_mode {
+            if self.dialog.is_none() && self.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_))) {
+                let mut target = None;
+                ctx.input_mut(|input| input.events.retain(|event| {
+                    if let Event::Key { key, modifiers, pressed: true, repeat, .. } = *event
+                        && let Some(Cmd::DriveMenu(side)) = map_key(key, modifiers, kc)
+                    {
+                        if !repeat {
+                            target = Some(side);
+                        }
+                        return false;
+                    }
+                    true
+                }));
+                if let Some(side) = target {
+                    self.open_drive_menu(side);
+                }
+            }
             return;
         }
         if let Some((t, _)) = self.focused_tree() {
@@ -1004,8 +1023,6 @@ impl App {
         }
 
         // Left/Right move the cursor in the column-based views.
-        let brief = self.atab().view != ViewMode::Full;
-        let kc = KeyCtx { cmdline_empty: self.cmdline.is_empty(), brief };
         let qs_mode = self.cfg.quick_search;
         let letters_mode = matches!(qs_mode, QuickSearchMode::Letters | QuickSearchMode::LettersDialog);
         let mut cmds = Vec::new();
@@ -1080,7 +1097,7 @@ impl App {
                         exec_cmdline = Some(m.shift);
                         return false;
                     }
-                    if key == Key::ArrowRight && kc.cmdline_empty && !m.any() && !brief && letters_mode && !cmd_active {
+                    if key == Key::ArrowRight && kc.cmdline_empty && !m.any() && !kc.brief && letters_mode && !cmd_active {
                         cmds.push(Cmd::FocusCmdLine);
                         return false;
                     }
@@ -2582,15 +2599,16 @@ impl App {
     }
 
     pub fn open_popup_at(&mut self, items: Vec<PopupItem>, pos: Pos2) {
-        self.open_popup_with_placement(items, PopupPlacement::Point(pos));
+        self.open_popup_with_placement(items, PopupPlacement::Point(pos), 0);
     }
 
-    fn open_popup_with_placement(&mut self, items: Vec<PopupItem>, placement: PopupPlacement) {
+    fn open_popup_with_placement(&mut self, items: Vec<PopupItem>, placement: PopupPlacement, sel: usize) {
         if items.is_empty() {
             return;
         }
         self.quick = None;
-        self.popup = Some(PopupMenu { placement, items, sel: 0, opened: Instant::now(), menu: None });
+        let reveal_selection = matches!(placement, PopupPlacement::Drive(_));
+        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection, opened: Instant::now(), menu: None });
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
@@ -2659,9 +2677,10 @@ impl App {
     }
 
     fn open_drive_menu(&mut self, side: Side) {
+        let current = self.tab(side).loc.drive_letter();
+        let selected = self.drives.iter().position(|drive| Some(drive.letter) == current).unwrap_or(0);
         let items: Vec<PopupItem> = self
             .drives
-            .clone()
             .iter()
             .map(|d| {
                 let extra = self.drive_extra.get(&d.letter).cloned().unwrap_or_default();
@@ -2676,7 +2695,7 @@ impl App {
             self.request_drive_info(d.letter);
         }
         self.active = side;
-        self.open_popup_with_placement(items, PopupPlacement::Drive(side));
+        self.open_popup_with_placement(items, PopupPlacement::Drive(side), selected);
     }
 
     fn open_cmd_history(&mut self) {
@@ -2690,7 +2709,7 @@ impl App {
             self.toast("Command line history is empty");
             return;
         }
-        self.open_popup_with_placement(items, PopupPlacement::CommandHistory);
+        self.open_popup_with_placement(items, PopupPlacement::CommandHistory, 0);
     }
 
     /// Explorer's context menu for the selection (or the item under the
