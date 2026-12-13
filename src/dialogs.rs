@@ -119,32 +119,58 @@ impl Dialog {
 /// was pressed.
 pub(crate) fn modal<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
     let frame = egui::Frame::window(&ctx.global_style()).fill(pal.face).inner_margin(egui::Margin::same(14));
-    let resp = egui::Modal::new(egui::Id::unique(id)).frame(frame).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame);
+    if !egui::Popup::is_any_open(ctx)
+        && let Some(focused) = ctx.memory(|m| m.focused())
+        && ctx.read_response(focused).is_none_or(|r| r.layer_id != modal.area.layer())
+    {
+        ctx.memory_mut(|m| m.surrender_focus(focused));
+    }
+    let resp = modal.show(ctx, |ui| {
         ui.set_width(width);
         ui.label(RichText::new(title).strong().size(ui.style().text_styles[&egui::TextStyle::Body].size + 1.5));
         ui.add_space(8.0);
         add(ui)
     });
-    let esc = ctx.input(|i| i.key_pressed(Key::Escape));
+    let esc = resp.is_top_modal && !resp.any_popup_open && ctx.input(|i| i.key_pressed(Key::Escape));
     (resp.inner, esc)
 }
 
-/// Right-aligned button row; returns the index of the clicked button.
-pub(crate) fn buttons(ui: &mut Ui, labels: &[&str]) -> Option<usize> {
-    let mut clicked = None;
+pub(crate) fn action_button<'a>(ui: &Ui, label: &'a str, width: f32, default: bool) -> egui::Button<'a> {
+    let button = egui::Button::new(label).min_size(egui::vec2(width, 24.0));
+    if default {
+        button.stroke(egui::Stroke::new(1.5, ui.visuals().widgets.active.bg_stroke.color))
+    } else {
+        button
+    }
+}
+
+/// A focused control handles Enter first. The default is used only if Enter is still unhandled.
+pub(crate) fn buttons(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<usize> {
     ui.add_space(10.0);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        for (i, l) in labels.iter().enumerate().rev() {
-            if ui.add(egui::Button::new(*l).min_size(egui::vec2(84.0, 24.0))).clicked() {
+    let clicked = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let mut clicked = None;
+        for (i, label) in labels.iter().enumerate().rev() {
+            let button = action_button(ui, label, 84.0, default == Some(i));
+            if ui.add(button).clicked() {
                 clicked = Some(i);
             }
         }
-    });
-    clicked
+        clicked
+    }).inner;
+    clicked.or_else(|| default.filter(|_| default_enter(ui)))
 }
 
 pub(crate) fn enter(ui: &Ui) -> bool {
-    ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.any())
+    ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.any() && !i.key_pressed(Key::Escape))
+}
+
+pub(crate) fn default_enter(ui: &Ui) -> bool {
+    ui.is_visible()
+        && ui.memory(|m| m.focused().is_none())
+        && !egui::Popup::is_any_open(ui.ctx())
+        && enter(ui)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
 }
 
 /// Focuses a text field and selects the char range `from..to` *before* it is
@@ -168,10 +194,10 @@ pub fn focus_select_modal(ui: &Ui, id: egui::Id, first: bool, from: usize, to: u
     }
 }
 
-fn text_field(ui: &mut Ui, text: &mut String, id: &str, first: bool) -> egui::Response {
+fn text_field(ui: &mut Ui, text: &mut String, id: &str, first: bool) {
     let id = egui::Id::unique(id);
     focus_select_modal(ui, id, first, 0, text.chars().count());
-    ui.add(egui::TextEdit::singleline(text).id(id).desired_width(f32::INFINITY))
+    ui.add(egui::TextEdit::singleline(text).id(id).desired_width(f32::INFINITY));
 }
 
 pub fn draw(app: &mut App, ctx: &Context) {
@@ -188,15 +214,15 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                     ui.add(egui::Label::new(RichText::new(text.as_str()).color(color)).wrap());
                 });
-                buttons(ui, &["OK"]).is_some() || enter(ui)
+                buttons(ui, &["OK"], Some(0)).is_some()
             });
             !(r || esc)
         }
         Dialog::Confirm { title, text, action } => {
             let (r, esc) = modal(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
                 ui.add(egui::Label::new(text.as_str()).wrap());
-                let b = buttons(ui, &["Yes", "No"]);
-                if enter(ui) { Some(0) } else { b }
+                let default = usize::from(matches!(action, ConfirmAction::Delete(..)));
+                buttons(ui, &["Yes", "No"], Some(default))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -234,7 +260,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             *init = false;
             let (r, esc) = modal(ctx, "dlg-input", title, &pal, 420.0, |ui| {
                 ui.label(prompt.as_str());
-                let resp = text_field(ui, text, "dlg-input-text", first);
+                text_field(ui, text, "dlg-input-text", first);
                 if !history.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("History:").weak());
@@ -245,9 +271,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         }
                     });
                 }
-                let _ = resp;
-                let b = buttons(ui, &["OK", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -272,8 +296,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.add(egui::TextEdit::singleline(target).id(id).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
                 ui.label(RichText::new("Wildcards rename on the fly: *.bak, new_*.*, h?.txt").weak().small());
-                let b = buttons(ui, &["OK", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -310,8 +333,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 });
                 ui.checkbox(move_files, "Move to archive (delete originals)");
                 ui.label(RichText::new("Existing ZIP archives are updated; 7z and TAR archives are created new.").weak().small());
-                let b = buttons(ui, &["OK", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -345,8 +367,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 focus_select_modal(ui, id, first, 0, target.chars().count());
                 ui.add(egui::TextEdit::singleline(target).id(id).desired_width(f32::INFINITY));
                 ui.checkbox(separate, "Unpack each archive to a separate subdirectory (name of the archive)");
-                let b = buttons(ui, &["OK", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -373,7 +394,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.checkbox(&mut st.set_time, "Change date/time (YYYY-MM-DD HH:MM:SS):");
                 ui.add_enabled(st.set_time, egui::TextEdit::singleline(&mut st.time).desired_width(200.0));
                 ui.checkbox(&mut st.recursive, "Process subdirectory contents");
-                buttons(ui, &["OK", "Cancel"])
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -415,7 +436,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         });
                     }
                 }
-                buttons(ui, &["OK"]).is_some() || enter(ui)
+                buttons(ui, &["OK"], Some(0)).is_some()
             });
             if r || esc {
                 app.size_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -468,7 +489,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         *sel = sel.saturating_sub(1);
                     }
                 });
-                buttons(ui, &["OK", "Cancel"])
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -560,7 +581,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.label(format!("Settings: {}", app.cfg.file.display()));
                 ui.hyperlink_to("github.com/Mad-Mange/MCommander", "https://github.com/Mad-Mange/MCommander");
                 ui.label(RichText::new("MIT License. Built with egui/eframe and the windows crate.").weak());
-                buttons(ui, &["OK"]).is_some() || enter(ui)
+                buttons(ui, &["OK"], Some(0)).is_some()
             });
             !(r || esc)
         }
@@ -575,7 +596,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                         }
                     });
                 });
-                buttons(ui, &["OK"]).is_some()
+                buttons(ui, &["OK"], Some(0)).is_some()
             });
             !(r || esc)
         }
@@ -788,7 +809,7 @@ fn options_ui(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) ->
         ui.add_space(4.0);
         ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
     });
-    buttons(ui, &["OK", "Cancel"])
+    buttons(ui, &["OK", "Cancel"], Some(0))
 }
 
 fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) {
@@ -904,7 +925,7 @@ fn draw_job(app: &mut App, ctx: &Context) {
     let pal = app.pal.clone();
     let p = app.jobs[idx].progress();
     if let Some(c) = &p.conflict {
-        let (r, _) = modal(ctx, "dlg-overwrite", "File exists!", &pal, 560.0, |ui| {
+        let (r, esc) = modal(ctx, "dlg-overwrite", "File exists!", &pal, 560.0, |ui| {
             ui.label("Overwrite:");
             ui.label(RichText::new(&c.target).strong());
             ui.label(format!(
@@ -932,17 +953,15 @@ fn draw_job(app: &mut App, ctx: &Context) {
                     ("Auto-rename all", Decision::AutoRenameAll),
                     ("Cancel", Decision::Cancel),
                 ] {
-                    if ui.add(egui::Button::new(label).min_size(egui::vec2(96.0, 24.0))).clicked() {
+                    let button = action_button(ui, label, 96.0, d == Decision::Skip);
+                    if ui.add(button).clicked() {
                         choice = Some(d);
                     }
                 }
             });
-            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                choice = Some(Decision::Cancel);
-            }
-            choice
+            choice.or_else(|| default_enter(ui).then_some(Decision::Skip))
         });
-        if let Some(d) = r {
+        if let Some(d) = if esc { Some(Decision::Cancel) } else { r } {
             if d == Decision::Cancel {
                 app.jobs[idx].cancel();
             } else {
@@ -977,7 +996,7 @@ fn draw_job(app: &mut App, ctx: &Context) {
             let speed = p.bytes_done as f64 / secs;
             bar(ui, frac, format!("{} / {} file(s)   {}/s", p.files_done, p.files_total, format::human(speed as u64)));
         }
-        buttons(ui, &["Background", "Cancel"])
+        buttons(ui, &["Background", "Cancel"], Some(0))
     });
     match (r, esc) {
         (Some(0), _) => app.jobs[idx].background = true,

@@ -4,7 +4,7 @@
 //! files that were edited after downloading them.
 
 use crate::app::{App, BgMsg};
-use crate::dialogs::{ConfirmAction, Dialog, buttons, enter, modal};
+use crate::dialogs::{ConfirmAction, Dialog, action_button, buttons, default_enter, enter, modal};
 use crate::ops::{Dest, OpKind, OpRequest, Source};
 use crate::panel::{Panel, Side};
 use crate::remote::sites::{self, Site};
@@ -392,7 +392,8 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                                         if r.clicked() {
                                             *sel = i;
                                         }
-                                        if r.double_clicked() {
+                                        if r.double_clicked() || (r.has_focus() && enter(ui)) {
+                                            *sel = i;
                                             action = Some("connect");
                                         }
                                     }
@@ -401,7 +402,6 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                         });
                     });
                     ui.vertical(|ui| {
-                        let wide = egui::vec2(140.0, 24.0);
                         for (label, act, enabled) in [
                             ("Connect", "connect", n > 0),
                             ("New connection...", "new", true),
@@ -410,17 +410,19 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                             ("Delete", "delete", n > 0),
                             ("Import from TC", "import", true),
                         ] {
-                            if ui.add_enabled(enabled, egui::Button::new(label).min_size(wide)).clicked() {
+                            let button = action_button(ui, label, 140.0, enabled && act == "connect");
+                            if ui.add_enabled(enabled, button).clicked() {
                                 action = Some(act);
                             }
                         }
                     });
                 });
                 ui.label(RichText::new("Passwords are kept in the Windows Credential Manager. Ctrl+N connects to a URL directly.").weak().small());
-                if enter(ui) && n > 0 {
+                let close = buttons(ui, &["Close"], (n == 0).then_some(0));
+                if close.is_none() && action.is_none() && n > 0 && default_enter(ui) {
                     action = Some("connect");
                 }
-                buttons(ui, &["Close"])
+                close
             });
             let sel = (*sel).min(n.saturating_sub(1));
             match action {
@@ -507,8 +509,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 if let Some(e) = error.as_ref() {
                     ui.colored_label(pal.error, e);
                 }
-                let b = buttons(ui, &["Connect", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["Connect", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -541,8 +542,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 if can_save {
                     ui.checkbox(&mut st.save, "Save password (Windows Credential Manager)");
                 }
-                let b = buttons(ui, &["OK", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -619,7 +619,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                     ui.spinner();
                     ui.label(label.as_str());
                 });
-                buttons(ui, &["Cancel"])
+                buttons(ui, &["Cancel"], Some(0))
             });
             ctx.request_repaint_after(Duration::from_millis(100));
             if r.is_some() || esc {
@@ -633,7 +633,6 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
 }
 
 fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize> {
-    let mut clicked = None;
     egui::Grid::new("site-form").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("Session name:");
         let id = egui::Id::unique("site-name");
@@ -690,13 +689,7 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
     if let Some(e) = &st.error {
         ui.colored_label(egui::Color32::from_rgb(200, 40, 40), e);
     }
-    if let Some(b) = buttons(ui, &["OK", "Cancel"]) {
-        clicked = Some(b);
-    }
-    if enter(ui) {
-        clicked = Some(0);
-    }
-    clicked
+    buttons(ui, &["OK", "Cancel"], Some(0))
 }
 
 fn save_site(app: &mut App, st: &SiteEdit, site: Site) {
@@ -754,7 +747,7 @@ fn host_key_text(ui: &mut egui::Ui, pal: &crate::theme::Palette, info: &HostKeyI
         ui.end_row();
     });
     let labels: [&str; 3] = if info.changed { ["Replace saved key", "Connect once", "Cancel"] } else { ["Trust and save", "Connect once", "Cancel"] };
-    buttons(ui, &labels)
+    buttons(ui, &labels, Some(2))
 }
 
 fn cert_text(ui: &mut egui::Ui, pal: &crate::theme::Palette, info: &CertInfo) -> Option<usize> {
@@ -772,5 +765,5 @@ fn cert_text(ui: &mut egui::Ui, pal: &crate::theme::Palette, info: &CertInfo) ->
         ui.label(RichText::new(fp).monospace());
         ui.end_row();
     });
-    buttons(ui, &["Always trust", "Connect once", "Cancel"])
+    buttons(ui, &["Always trust", "Connect once", "Cancel"], Some(2))
 }

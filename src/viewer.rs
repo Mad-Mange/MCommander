@@ -434,12 +434,14 @@ impl Viewer {
                 resp.request_focus();
                 self.find_focus = false;
             }
-            let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if ui.button("Find next (F3)").clicked() || enter {
+            let find = crate::dialogs::action_button(ui, "Find next (F3)", 0.0, true);
+            let find = ui.add(find);
+            let close = ui.button("Close").clicked();
+            if !close && (find.clicked() || crate::dialogs::default_enter(ui)) {
                 self.found = None;
                 self.find_next(false);
             }
-            if ui.button("Close").clicked() {
+            if close {
                 self.find_open = false;
             }
         });

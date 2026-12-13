@@ -204,7 +204,8 @@ impl SyncTool {
         });
         ui.horizontal(|ui| {
             let busy = self.running.is_some();
-            if ui.add_enabled(!busy, egui::Button::new("Compare").min_size(egui::vec2(96.0, 24.0))).clicked() {
+            let compare = crate::dialogs::action_button(ui, "Compare", 96.0, !busy);
+            if ui.add_enabled(!busy, compare).clicked() {
                 let ctx = ui.ctx().clone();
                 self.start(&ctx);
             }
@@ -301,6 +302,9 @@ impl SyncTool {
                 }
             });
         });
+        if matches!(result, SyncResult::Open) && self.running.is_none() && crate::dialogs::default_enter(ui) {
+            self.start(ui.ctx());
+        }
         result
     }
 }

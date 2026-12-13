@@ -293,6 +293,7 @@ impl RenameTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> RenameResult {
+        let no_focus = ui.memory(|m| m.focused().is_none());
         let r = &mut self.rules;
         egui::Grid::new("mrt").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Rename mask: file name");
@@ -378,7 +379,8 @@ impl RenameTool {
                 ui.label(RichText::new(format!("{errors} problem(s)")).color(pal.error));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("Close").min_size(egui::vec2(84.0, 24.0))).clicked() {
+                let close = crate::dialogs::action_button(ui, "Close", 84.0, true);
+                if ui.add(close).clicked() {
                     result = RenameResult::Close;
                 }
                 let start = ui.add_enabled(errors == 0, egui::Button::new("Start!").min_size(egui::vec2(84.0, 24.0)));
@@ -387,7 +389,11 @@ impl RenameTool {
                 }
             });
         });
-        result
+        if matches!(result, RenameResult::Open) && no_focus && crate::dialogs::default_enter(ui) {
+            RenameResult::Close
+        } else {
+            result
+        }
     }
 
     /// Renames in two phases (via temporary names) so chains and swaps work.

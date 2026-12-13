@@ -97,13 +97,12 @@ impl TreeDialog {
         let rows = self.rows();
         let sel = rows.iter().position(|(p, _)| *p == self.selected).unwrap_or(0);
         let mut result = TreeResult::Open;
-        let (up, down, left, right, enter) = ui.input(|i| {
+        let (up, down, left, right) = ui.input(|i| {
             (
                 i.key_pressed(Key::ArrowUp),
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::ArrowLeft),
                 i.key_pressed(Key::ArrowRight),
-                i.key_pressed(Key::Enter),
             )
         });
         if up && sel > 0 {
@@ -123,9 +122,6 @@ impl TreeDialog {
                 self.selected = parent.to_path_buf();
                 self.scroll_to_selected = 2;
             }
-        }
-        if enter {
-            result = TreeResult::Go(self.selected.clone());
         }
         let row_h = 18.0;
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
@@ -166,7 +162,7 @@ impl TreeDialog {
                         }
                         self.selected = p.clone();
                     }
-                    if resp.double_clicked() {
+                    if resp.double_clicked() || (resp.has_focus() && crate::dialogs::enter(ui)) {
                         result = TreeResult::Go(p.clone());
                     }
                 }
@@ -174,17 +170,11 @@ impl TreeDialog {
         });
         ui.add_space(6.0);
         ui.add(egui::Label::new(egui::RichText::new(self.selected.to_string_lossy()).weak()).truncate());
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 24.0))).clicked() {
-                    result = TreeResult::Close;
-                }
-                if ui.add(egui::Button::new("OK").min_size(egui::vec2(84.0, 24.0))).clicked() {
-                    result = TreeResult::Go(self.selected.clone());
-                }
-            });
-        });
-        result
+        match crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0)) {
+            Some(0) => TreeResult::Go(self.selected.clone()),
+            Some(_) => TreeResult::Close,
+            None => result,
+        }
     }
 }
 

@@ -563,7 +563,7 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
             }
             Some(s) => button_fields(app, ui, ed, s),
         }
-        crate::dialogs::buttons(ui, &["OK", "Cancel"])
+        crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     });
     match (r, esc) {
         (Some(0), _) => {
@@ -626,7 +626,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
             .horizontal(|ui| {
                 ui.label("Find command:");
                 let r = ui.add(egui::TextEdit::singleline(filter).id(id).desired_width(300.0).hint_text("Name or description; Enter takes the first"));
-                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                r.lost_focus() && crate::dialogs::default_enter(ui)
             })
             .inner;
         let f = filter.to_lowercase();
@@ -710,8 +710,7 @@ pub fn draw_run_params(app: &mut App, ctx: &egui::Context, run: &mut PendingRun)
         let len = run.args.chars().count();
         crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut run.focus), len, len);
         ui.add(egui::TextEdit::singleline(&mut run.args).id(id).desired_width(f32::INFINITY));
-        let b = crate::dialogs::buttons(ui, &["OK", "Cancel"]);
-        if crate::dialogs::enter(ui) { Some(0) } else { b }
+        crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     });
     match (r, esc) {
         (Some(0), _) => {

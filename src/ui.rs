@@ -1971,6 +1971,150 @@ mod tests {
         text.pos + text.galley.size() * 0.5
     }
 
+    fn dialog_key(key: Key) -> Vec<egui::Event> {
+        [true, false].into_iter().map(|pressed| egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+        }).collect()
+    }
+
+    fn dialog_label(frame: &egui::FullOutput, label: &str) -> Pos2 {
+        let (text, _) = painted_text(frame, Rect::EVERYTHING).find(|(text, _)| text.galley.text() == label).unwrap();
+        text.pos + text.galley.size() * 0.5
+    }
+
+    fn wait_for_job(job: &crate::ops::Job, ready: impl Fn(&crate::ops::Progress) -> bool) {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready(&job.progress()) {
+            if Instant::now() >= deadline {
+                job.cancel();
+                panic!("File operation did not reach the expected state");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn delete_dialog_tab_no_keeps_file_and_no_is_the_visible_default() {
+        use crate::config::ThemeMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, b"Keep me").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.cfg.confirm_delete = true;
+        app.cfg.use_recycle_bin = false;
+        app.atab_mut().set_cursor(1);
+
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            app.cfg.theme = theme;
+            app.reapply_theme();
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+            assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Confirm { .. })));
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let no = dialog_label(&frame, "No");
+            let yes = dialog_label(&frame, "Yes");
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.stroke.color == app.pal.accent && r.rect.contains(no) && !r.rect.contains(yes))));
+
+            draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+            let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+            assert!(focused.rect.contains(no));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.dialog.is_none());
+            assert!(app.jobs.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), b"Keep me");
+
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.dialog.is_none());
+            assert!(app.jobs.is_empty());
+            assert!(path.exists());
+        }
+
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let yes = dialog_label(&frame, "Yes");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+        assert!(focused.rect.contains(yes));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        assert!(!app.jobs.is_empty());
+        wait_for_job(&app.jobs[0], |progress| progress.finished);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn form_enter_uses_focused_cancel_or_submits_from_the_text_field() {
+        use crate::dialogs::{Dialog, InputKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("copy.txt");
+        std::fs::write(&source, b"Original").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.atab_mut().set_cursor(1);
+        app.exec(&ctx, Cmd::Copy);
+        let Some(Dialog::Transfer { target, .. }) = &mut app.dialog else { panic!("Expected copy dialog") };
+        *target = destination.to_string_lossy().into_owned();
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let cancel = dialog_label(&frame, "Cancel");
+        let ok = dialog_label(&frame, "OK");
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.stroke.color == app.pal.accent && r.rect.contains(ok) && !r.rect.contains(cancel))));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+        assert!(focused.rect.contains(cancel));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        assert!(app.jobs.is_empty());
+        assert!(!destination.exists());
+        assert!(source.exists());
+
+        app.dialog = Some(Dialog::input(InputKind::MkDir, "Create folder:", "via-enter".to_owned(), vec![]));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(egui::Id::unique("dlg-input-text")));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        assert!(dir.path().join("via-enter").is_dir());
+    }
+
+    #[test]
+    fn overwrite_dialog_enter_without_button_focus_keeps_the_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("destination.txt");
+        std::fs::write(&source, b"Source content").unwrap();
+        std::fs::write(&destination, b"Keep destination content").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.start_transfer(false, vec![crate::ops::Source::Fs(source)], destination.to_str().unwrap(), None);
+        wait_for_job(&app.jobs[0], |progress| progress.conflict.is_some());
+
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let skip = dialog_label(&frame, "Skip");
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.stroke.color == app.pal.accent && r.rect.contains(skip))));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        wait_for_job(&app.jobs[0], |progress| progress.finished);
+        assert!(!app.jobs[0].progress().cancelled);
+        assert_eq!(std::fs::read(&destination).unwrap(), b"Keep destination content");
+    }
+
     #[test]
     fn lister_title_bar_uses_the_effective_theme_on_open_and_after_changes() {
         use crate::config::ThemeMode;

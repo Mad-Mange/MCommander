@@ -286,7 +286,7 @@ impl SearchWindow {
                         resp.request_focus();
                         self.focus_pattern = false;
                     }
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if resp.lost_focus() && crate::dialogs::default_enter(ui) {
                         enter_in_pattern = true;
                         if self.running.is_none() {
                             self.start_search(&ctx);
@@ -345,13 +345,17 @@ impl SearchWindow {
                     });
                 }
                 ui.add_space(6.0);
+                let mut primary_clicked = false;
                 ui.horizontal(|ui| {
                     if self.running.is_none() {
-                        if ui.add(egui::Button::new("Start search").min_size(egui::vec2(110.0, 26.0))).clicked() {
+                        let start = crate::dialogs::action_button(ui, "Start search", 110.0, true);
+                        if ui.add(start).clicked() {
                             self.start_search(&ctx);
+                            primary_clicked = true;
                         }
                     } else if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(110.0, 26.0))).clicked() {
                         self.cancel();
+                        primary_clicked = true;
                     }
                     let has = !self.results.is_empty();
                     if ui.add_enabled(has, egui::Button::new("Go to file")).clicked() {
@@ -394,12 +398,17 @@ impl SearchWindow {
                             if resp.clicked() {
                                 self.selected = i;
                             }
-                            if resp.double_clicked() {
+                            if resp.double_clicked() || (resp.has_focus() && crate::dialogs::enter(ui)) {
                                 action = SearchAction::GoTo(self.results[i].clone());
                             }
                         }
                     });
                 });
+                if !primary_clicked && !enter_in_pattern && matches!(action, SearchAction::None)
+                    && self.running.is_none() && crate::dialogs::default_enter(ui)
+                {
+                    self.start_search(&ctx);
+                }
             });
             // Keyboard in the result list. The Enter that ends typing a search
             // must not also open the first result.
@@ -410,9 +419,6 @@ impl SearchWindow {
                     }
                     if i.key_pressed(Key::ArrowUp) {
                         self.selected = self.selected.saturating_sub(1);
-                    }
-                    if i.key_pressed(Key::Enter) {
-                        action = SearchAction::GoTo(self.results[self.selected].clone());
                     }
                     if i.key_pressed(Key::F3) {
                         action = SearchAction::View(self.results[self.selected].clone());
