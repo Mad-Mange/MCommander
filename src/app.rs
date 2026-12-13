@@ -2124,8 +2124,7 @@ impl App {
         let tab = self.atab();
         let rows = tab.page_rows.max(1) as isize;
         match tab.view {
-            ViewMode::Brief => rows * 2,
-            ViewMode::Thumbs => rows * tab.grid_cols.max(1) as isize,
+            ViewMode::Brief | ViewMode::Thumbs => rows * tab.grid_cols.max(1) as isize,
             ViewMode::Full => (rows - 1).max(1),
         }
     }

@@ -17,6 +17,11 @@ const COLHDR_H: f32 = 19.0;
 const STATUS_H: f32 = 19.0;
 const MIDBAR_W: f32 = 36.0;
 const SCROLL_W: f32 = 16.0;
+const BRIEF_MIN_COLUMN_W: f32 = 190.0;
+const FILE_ICON_W: f32 = 16.0;
+const FILE_ICON_INSET: f32 = 3.0;
+const FILE_NAME_PAD: f32 = 4.0;
+const FILE_NAME_INSET: f32 = FILE_ICON_INSET + FILE_ICON_W + FILE_NAME_PAD;
 /// Gap between a separate tree and what is beside it (drag to resize).
 const TREE_SPLIT: f32 = 5.0;
 
@@ -761,9 +766,57 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
 }
 
-fn entry_name(app: &App, e: &FileEntry) -> String {
+fn entry_name(e: &FileEntry, dir_brackets: bool) -> String {
     let name = e.name_shown();
-    if e.is_dir && app.cfg.dir_brackets { format!("[{name}]") } else { name.to_string() }
+    if e.is_dir && dir_brackets { format!("[{name}]") } else { name.to_string() }
+}
+
+#[derive(Clone, Copy)]
+struct BriefColumnWidth {
+    key: egui::Id,
+    limit: f32,
+    width: f32,
+}
+
+fn brief_name_job(name: String, font: &FontId, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(name, font.clone(), Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    job
+}
+
+fn measure_brief_width(ui: &Ui, entries: &[FileEntry], font: &FontId, dir_brackets: bool, limit: f32) -> f32 {
+    ui.fonts_mut(|fonts| {
+        let mut width = BRIEF_MIN_COLUMN_W;
+        for entry in entries {
+            let job = brief_name_job(entry_name(entry, dir_brackets), font, f32::INFINITY);
+            let text_width = fonts.layout_job(job).size().x;
+            width = width.max((text_width + FILE_NAME_INSET + FILE_NAME_PAD).ceil());
+            if width >= limit {
+                break;
+            }
+        }
+        width
+    })
+}
+
+fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: f32) -> f32 {
+    if available <= BRIEF_MIN_COLUMN_W {
+        return available.max(1.0);
+    }
+    let tab = app.tab(side);
+    let dir_brackets = app.cfg.dir_brackets;
+    let id = ui.scope_id().with(("brief-column-width", side.index()));
+    let key = id.with((tab.id, tab.loaded_at, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets));
+    if let Some(cached) = ui.data_mut(|d| d.get_temp::<BriefColumnWidth>(id))
+        && cached.key == key
+        && (cached.width < cached.limit || cached.width >= available)
+    {
+        return cached.width.min(available);
+    }
+    // Stop measuring once one column will use the whole panel.
+    let width = measure_brief_width(ui, &tab.entries, font, dir_brackets, available);
+    ui.data_mut(|d| d.insert_temp(id, BriefColumnWidth { key, limit: available, width }));
+    width.min(available)
 }
 
 fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>) {
@@ -788,9 +841,14 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let list_rect = Rect::from_min_max(rect.min, pos2(rect.right() - if view != ViewMode::Brief { SCROLL_W } else { 0.0 }, rect.bottom()));
     let rows = ((list_rect.height() - if view == ViewMode::Brief { SCROLL_W } else { 0.0 }) / rh).floor().max(1.0) as usize;
     let n = app.tab(side).entries.len();
+    let fnt = font(app);
     // Brief view lays entries out in columns of `rows` entries.
-    let col_w = 190.0f32.min(list_rect.width());
-    let ncols_vis = ((list_rect.width() / col_w).floor() as usize).max(1);
+    let (col_w, ncols_vis) = if view == ViewMode::Brief {
+        let width = brief_column_width(app, ui, side, &fnt, list_rect.width());
+        (width, ((list_rect.width() / width).floor() as usize).max(1))
+    } else {
+        (0.0, 1)
+    };
     // Thumbnails view: a grid of square cells with the name underneath.
     let cell = vec2(THUMB_CELL, THUMB_CELL + rh);
     let tcols = ((list_rect.width() / cell.x).floor() as usize).max(1);
@@ -802,8 +860,14 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     };
     {
         let tab = app.tab_mut(side);
+        if view == ViewMode::Brief {
+            if tab.page_rows != rows || tab.grid_cols != ncols_vis {
+                tab.follow_cursor |= (tab.top..tab.top + tab.page_rows * tab.grid_cols).contains(&tab.cursor);
+            }
+            tab.top = tab.top / rows * rows;
+        }
         tab.page_rows = if view == ViewMode::Thumbs { trows } else { rows };
-        tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { 1 };
+        tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { ncols_vis };
         if tab.follow_cursor {
             match view {
                 ViewMode::Full => {
@@ -862,10 +926,10 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         let i = match view {
             ViewMode::Full => top + row,
             ViewMode::Brief => {
-                if row >= rows {
+                let col = ((p.x - list_rect.left()) / col_w).floor() as usize;
+                if row >= rows || col >= ncols_vis {
                     return None;
                 }
-                let col = ((p.x - list_rect.left()) / col_w).floor() as usize;
                 top + col * rows + row
             }
             ViewMode::Thumbs => {
@@ -951,15 +1015,18 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let active_panel = app.active == side && app.focused_tree().is_none();
     let renaming = app.rename.as_ref().filter(|r| r.side == side).map(|r| r.index);
     let cols = columns(app, list_rect.width(), side);
-    let fnt = font(app);
     let loc = app.tab(side).loc.clone();
-    let visible: Vec<usize> = match view {
-        ViewMode::Full => (top..(top + rows + 1).min(n)).collect(),
-        ViewMode::Brief => (top..(top + rows * (ncols_vis + 1)).min(n)).collect(),
-        ViewMode::Thumbs => (top..(top + tcols * (trows + 1)).min(n)).collect(),
+    let visible_count = match view {
+        ViewMode::Full => rows + 1,
+        ViewMode::Brief => rows * ncols_vis,
+        ViewMode::Thumbs => tcols * (trows + 1),
+    };
+    let brief_cell_rect = |rel: usize| {
+        let origin = list_rect.min + vec2((rel / rows) as f32 * col_w, (rel % rows) as f32 * rh);
+        Rect::from_min_size(origin, vec2(col_w, rh))
     };
     let cursor = app.tab(side).cursor;
-    for i in visible {
+    for i in top..(top + visible_count).min(n) {
         let e = app.tab(side).entries[i].clone();
         if view == ViewMode::Thumbs {
             let rel = i - top;
@@ -972,12 +1039,7 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                 let y = list_rect.top() + (i - top) as f32 * rh;
                 (Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), rh)), cols[0] + cols[1])
             }
-            ViewMode::Brief => {
-                let rel = i - top;
-                let (col, row) = (rel / rows, rel % rows);
-                let r = Rect::from_min_size(pos2(list_rect.left() + col as f32 * col_w, list_rect.top() + row as f32 * rh), vec2(col_w, rh));
-                (r, col_w)
-            }
+            ViewMode::Brief => (brief_cell_rect(i - top), col_w),
             ViewMode::Thumbs => unreachable!("drawn above"),
         };
         if i == cursor && active_panel {
@@ -987,15 +1049,26 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             painter.rect_stroke(row_rect.shrink(1.0), 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
         }
         let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
-        let icon_r = Rect::from_min_size(pos2(row_rect.left() + 3.0, row_rect.center().y - 8.0), vec2(16.0, 16.0));
+        let icon_r = Rect::from_min_size(pos2(row_rect.left() + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
         draw_icon(app, ui, icon_r, &e, loc.child_path(&e));
-        let name_x = icon_r.right() + 4.0;
+        let name_x = row_rect.left() + FILE_NAME_INSET;
         if renaming == Some(i) {
             continue;
         }
-        let name = entry_name(app, &e);
-        let name_clip = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(row_rect.left() + name_w - 4.0, row_rect.bottom()));
-        painter.with_clip_rect(name_clip.intersect(list_rect)).text(pos2(name_x, row_rect.center().y), Align2::LEFT_CENTER, name, fnt.clone(), color);
+        let name = entry_name(&e, app.cfg.dir_brackets);
+        let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(row_rect.left() + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
+        let name_painter = painter.with_clip_rect(name_rect);
+        if view == ViewMode::Brief && name_rect.is_positive() {
+            let galley = name_painter.layout_job(brief_name_job(name, &fnt, name_rect.width()));
+            if galley.elided {
+                ui.interact(name_rect, resp.id.with(("brief-name", i)), Sense::hover()).on_hover_ui(|ui| {
+                    ui.add(egui::Label::new(galley.text()).wrap());
+                });
+            }
+            name_painter.galley(pos2(name_x, row_rect.center().y - galley.size().y / 2.0), galley, color);
+        } else {
+            name_painter.text(pos2(name_x, row_rect.center().y), Align2::LEFT_CENTER, name, fnt.clone(), color);
+        }
         if view == ViewMode::Full {
             let mut x = list_rect.left() + cols[0] + cols[1];
             let size_text = if e.is_dir {
@@ -1030,13 +1103,18 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
 
     // Inline rename editor.
     if let Some(r) = app.rename.as_mut().filter(|r| r.side == side) {
-        let visible_rows = if view == ViewMode::Thumbs { trows * tcols } else { rows };
-        if r.index >= top && (view == ViewMode::Brief || r.index < top + visible_rows) {
+        let page_size = match view {
+            ViewMode::Full => rows,
+            ViewMode::Brief => rows * ncols_vis,
+            ViewMode::Thumbs => trows * tcols,
+        };
+        if (top..top + page_size).contains(&r.index) {
             let row_rect = match view {
                 ViewMode::Full => Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (r.index - top) as f32 * rh - 1.0), vec2(cols[0] + cols[1] - 22.0, rh + 2.0)),
                 ViewMode::Brief => {
-                    let rel = r.index - top;
-                    Rect::from_min_size(pos2(list_rect.left() + (rel / rows) as f32 * col_w + 21.0, list_rect.top() + (rel % rows) as f32 * rh - 1.0), vec2(col_w - 22.0, rh + 2.0))
+                    let cell = brief_cell_rect(r.index - top);
+                    let left = cell.left() + FILE_NAME_INSET - 2.0;
+                    Rect::from_min_max(pos2(left, cell.top() - 1.0), pos2(cell.right() - 1.0, cell.bottom() + 1.0))
                 }
                 ViewMode::Thumbs => {
                     let rel = r.index - top;
@@ -1235,7 +1313,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     }
     let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
     let name_rect = Rect::from_min_max(pos2(inner.left() + 2.0, image_box.bottom() + 2.0), pos2(inner.right() - 2.0, inner.bottom()));
-    let galley = painter.layout_no_wrap(entry_name(app, e), font(app), color);
+    let galley = painter.layout_no_wrap(entry_name(e, app.cfg.dir_brackets), font(app), color);
     let x = if galley.size().x <= name_rect.width() { name_rect.center().x - galley.size().x / 2.0 } else { name_rect.left() };
     painter.with_clip_rect(name_rect).galley(pos2(x, name_rect.center().y - galley.size().y / 2.0), galley, color);
 }
@@ -1640,6 +1718,40 @@ fn app_row_height(f: &FontId) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brief_view_fits_long_names_and_elides_in_a_narrow_panel() {
+        let folder = FileEntry {
+            name: "Зарубежные хиты по-новому - сборник за 2024 год [03-06]".into(),
+            is_parent: false,
+            ..FileEntry::parent_entry(None, 0)
+        };
+        let file = FileEntry {
+            name: "2024 - концертные записи и дополнительные материалы - выпуск 07-10.flac".into(),
+            is_dir: false,
+            is_parent: false,
+            ..FileEntry::parent_entry(None, 0)
+        };
+        let entries = [folder, file];
+        let font = FontId::proportional(14.0);
+        let ctx = egui::Context::default();
+        crate::app::setup_fonts(&ctx, font.size);
+        let mut frame = ctx.run_ui(Default::default(), |ui| {
+            let width = measure_brief_width(ui, &entries, &font, true, 720.0);
+            assert!(width > BRIEF_MIN_COLUMN_W && width < 720.0);
+            for entry in &entries {
+                let name = entry_name(entry, true);
+                let layout_at = |column_width| {
+                    ui.painter().layout_job(brief_name_job(name.clone(), &font, column_width - FILE_NAME_INSET - FILE_NAME_PAD))
+                };
+                assert!(!layout_at(width).elided, "{name}");
+                let narrow = layout_at(160.0);
+                assert!(narrow.elided, "{name}");
+                assert_eq!(narrow.text(), name);
+            }
+        });
+        frame.textures_delta.clear();
+    }
 
     fn shown(parts: &[(String, Option<String>)]) -> String {
         parts.iter().map(|(s, _)| s.as_str()).collect()

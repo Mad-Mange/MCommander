@@ -120,7 +120,7 @@ pub struct Tab {
     pub follow_cursor: bool,
     /// Rows that fit in the list area (updated while drawing).
     pub page_rows: usize,
-    /// Columns of the thumbnails grid (1 in the other views).
+    /// Visible columns in brief and thumbnails view (1 in full view).
     pub grid_cols: usize,
     pub loaded_at: Instant,
     pub locked: bool,
