@@ -18,6 +18,7 @@ const STATUS_H: f32 = 19.0;
 const MIDBAR_W: f32 = 36.0;
 const SCROLL_W: f32 = 16.0;
 const BRIEF_MIN_COLUMN_W: f32 = 190.0;
+const FILE_MIN_ROW_H: f32 = 22.0;
 const FILE_ICON_W: f32 = 16.0;
 const FILE_ICON_INSET: f32 = 3.0;
 const FILE_NAME_PAD: f32 = 4.0;
@@ -26,11 +27,11 @@ const FILE_NAME_INSET: f32 = FILE_ICON_INSET + FILE_ICON_W + FILE_NAME_PAD;
 const TREE_SPLIT: f32 = 5.0;
 
 pub fn row_height(app: &App) -> f32 {
-    row_h(app)
+    (app.cfg.font_size + 4.5).round()
 }
 
-fn row_h(app: &App) -> f32 {
-    (app.cfg.font_size + 4.5).round()
+pub fn file_row_height(app: &App) -> f32 {
+    row_height(app).max(FILE_MIN_ROW_H)
 }
 
 fn font(app: &App) -> FontId {
@@ -921,7 +922,7 @@ fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name:
 fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     app.list_rects[side.index()] = rect;
     let pal = app.pal.clone();
-    let rh = row_h(app);
+    let rh = file_row_height(app);
     let view = app.tab(side).view;
     let list_rect = Rect::from_min_max(rect.min, pos2(rect.right() - if view != ViewMode::Brief { SCROLL_W } else { 0.0 }, rect.bottom()));
     let rows = ((list_rect.height() - if view == ViewMode::Brief { SCROLL_W } else { 0.0 }) / rh).floor().max(1.0) as usize;
@@ -1127,14 +1128,17 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         let origin = list_rect.min + vec2((rel / rows) as f32 * col_w, (rel % rows) as f32 * rh);
         Rect::from_min_size(origin, vec2(col_w, rh))
     };
+    let thumb_cell_rect = |rel: usize| {
+        let origin = list_rect.min + vec2((rel % tcols) as f32 * cell.x, (rel / tcols) as f32 * cell.y);
+        Rect::from_min_size(origin, cell)
+    };
     let cursor = app.tab(side).cursor;
     let mut active_name = None;
     for i in top..(top + visible_count).min(n) {
         let e = app.tab(side).entries[i].clone();
         let is_current = i == cursor && active_panel;
         if view == ViewMode::Thumbs {
-            let rel = i - top;
-            let r = Rect::from_min_size(list_rect.min + vec2((rel % tcols) as f32 * cell.x, (rel / tcols) as f32 * cell.y), cell);
+            let r = thumb_cell_rect(i - top);
             let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i));
             if is_current {
                 active_name = name;
@@ -1229,9 +1233,9 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                     Rect::from_min_max(pos2(left, cell.top() - 1.0), pos2(cell.right() - 1.0, cell.bottom() + 1.0))
                 }
                 ViewMode::Thumbs => {
-                    let rel = r.index - top;
-                    let c = list_rect.min + vec2((rel % tcols) as f32 * cell.x, (rel / tcols) as f32 * cell.y);
-                    Rect::from_min_size(c + vec2(2.0, THUMB_CELL - 1.0), vec2(cell.x - 4.0, rh + 2.0))
+                    let cell = thumb_cell_rect(r.index - top);
+                    let center = pos2(cell.center().x, thumb_name_rect(cell).center().y);
+                    Rect::from_center_size(center, vec2(cell.width() - 4.0, rh + 2.0))
                 }
             };
             let id = egui::Id::unique("inline-rename");
@@ -1240,7 +1244,12 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                 let stem = crate::format::split_ext(&r.text, false).0.chars().count();
                 crate::dialogs::focus_select(ui, id, 0, stem);
             }
-            let resp = ui.put(row_rect, egui::TextEdit::singleline(&mut r.text).id(id).font(fnt.clone()).margin(egui::Margin::symmetric(2, 0)));
+            let edit = egui::TextEdit::singleline(&mut r.text)
+                .id(id)
+                .font(fnt.clone())
+                .margin(egui::Margin::symmetric(2, 0))
+                .align(Align2::LEFT_CENTER);
+            let resp = ui.put(row_rect, edit);
             if resp.lost_focus() {
                 let esc = ui.input(|i| i.key_pressed(Key::Escape));
                 app.finish_rename(!esc);
@@ -1391,6 +1400,11 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
 /// Edge of a thumbnails-view cell (the name line comes on top of this).
 const THUMB_CELL: f32 = 128.0;
 
+fn thumb_name_rect(cell: Rect) -> Rect {
+    let inner = cell.shrink(3.0);
+    Rect::from_min_max(pos2(inner.left() + 2.0, inner.top() + THUMB_CELL - 10.0), pos2(inner.right() - 2.0, inner.bottom()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool) -> Option<Rect> {
     let pal = app.pal.clone();
@@ -1400,7 +1414,8 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     } else if e.selected {
         painter.rect_stroke(inner, 3.0, Stroke::new(1.5, pal.marked), StrokeKind::Inside);
     }
-    let image_box = Rect::from_min_size(inner.min + vec2(6.0, 6.0), vec2(inner.width() - 12.0, THUMB_CELL - 18.0));
+    let name_rect = thumb_name_rect(r);
+    let image_box = Rect::from_min_max(inner.min + vec2(6.0, 6.0), pos2(inner.right() - 6.0, name_rect.top() - 2.0));
     let full = loc.child_path(e);
     let thumb = match (&full, e.is_parent) {
         (Some(p), false) => app.thumbs.get(p, e.modified),
@@ -1424,7 +1439,6 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         return None;
     }
     let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
-    let name_rect = Rect::from_min_max(pos2(inner.left() + 2.0, image_box.bottom() + 2.0), pos2(inner.right() - 2.0, inner.bottom()));
     let galley = painter.layout_no_wrap(entry_name(e, app.cfg.dir_brackets), font(app), color);
     let width = galley.size().x;
     let x = if width <= name_rect.width() { name_rect.center().x - width / 2.0 } else { name_rect.left() };
@@ -1623,7 +1637,7 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     // Drop target: a directory row under the pointer, else the panel's directory.
     let target_side = [Side::Left, Side::Right].into_iter().find(|s| app.list_rects[s.index()].contains(p));
     let Some(ts) = target_side else { return };
-    let rh = row_h(app);
+    let rh = file_row_height(app);
     let tab = app.tab(ts);
     let row = tab.top + ((p.y - app.list_rects[ts.index()].top()) / rh).floor() as usize;
     let over_dir = tab
@@ -1888,6 +1902,68 @@ mod tests {
     }
 
     #[test]
+    fn file_lists_dim_hidden_and_system_entries_in_light_mode() {
+        use crate::config::ThemeMode;
+        use crate::format::{ATTR_HIDDEN, ATTR_SYSTEM};
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["normal.txt", "hidden.txt", "system.txt", "marked.txt"] {
+            std::fs::write(dir.path().join(name), b"a").unwrap();
+        }
+
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            let tab = app.tab_mut(Side::Left);
+            for (name, attrs, selected) in [("hidden.txt", ATTR_HIDDEN, false), ("system.txt", ATTR_SYSTEM, false), ("marked.txt", ATTR_HIDDEN, true)] {
+                let i = tab.index_of(name).unwrap();
+                tab.entries[i].attrs |= attrs;
+                tab.entries[i].selected = selected;
+            }
+            app.cfg.theme = ThemeMode::Light;
+            assert_eq!(app.cfg.font_family, "Segoe UI");
+            let frame = draw_frame(&mut app, &ctx, Vec::new());
+            let list = app.list_rects[Side::Left.index()];
+            let dim = Color32::from_gray(0x6D);
+            for (name, color) in [("normal.txt", Color32::BLACK), ("hidden.txt", dim), ("system.txt", dim), ("marked.txt", app.pal.marked)] {
+                let (text, _) = painted_text(&frame, list).find(|(t, _)| t.galley.text() == name).unwrap();
+                assert_eq!(text.fallback_color, color, "{name} in {view:?}");
+                assert_eq!(text.galley.job.sections[0].format.font_id.size, 12.0, "{name} in {view:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_row_spacing_and_click_targets_scale_with_monitor_dpi() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha.txt", "bravo.txt"] {
+            std::fs::write(dir.path().join(name), b"a").unwrap();
+        }
+
+        for view in [ViewMode::Full, ViewMode::Brief] {
+            for (scale, row_pixels) in [(1.0, 22.0), (1.5, 33.0)] {
+                let (mut app, ctx) = test_app(dir.path(), view);
+                app.active = Side::Left;
+                let render = |app: &mut App, events| {
+                    let mut input = egui::RawInput { events, ..Default::default() };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    render_frame(app, &ctx, input)
+                };
+                let frame = render(&mut app, Vec::new());
+                assert_eq!(frame.pixels_per_point, scale);
+                let a = filename_pos(&app, &frame, Side::Left, "alpha.txt");
+                let b = filename_pos(&app, &frame, Side::Left, "bravo.txt");
+                assert_eq!((b.y - a.y) * frame.pixels_per_point, row_pixels, "{view:?} at {scale}");
+
+                let list = app.list_rects[Side::Left.index()];
+                let bottom_of_first_file = list.top() + (2.0 * row_pixels - 1.0) / scale;
+                let click = pos2(a.x, bottom_of_first_file);
+                render(&mut app, pointer_button(click, true, egui::Modifiers::NONE));
+                assert_eq!(app.atab().cursor_entry().unwrap().name, "alpha.txt", "{view:?} at {scale}");
+            }
+        }
+    }
+
+    #[test]
     fn options_apply_and_save_the_interface_font() {
         use crate::dialogs::Dialog;
         use crate::fonts::{DEFAULT_UI_FONT, installed_families};
@@ -1959,7 +2035,7 @@ mod tests {
 
         for (side, index) in [(Side::Right, 1), (Side::Right, 2), (Side::Left, 1)] {
             let list = app.list_rects[side.index()];
-            let pos = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * row_h(&app));
+            let pos = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * file_row_height(&app));
             for pressed in [true, false] {
                 let output = draw_frame(&mut app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
                 assert_eq!(output.platform_output.ime.map(|ime| ime.cursor_rect), Some(cursor), "File click interrupted the command line");
@@ -1989,7 +2065,7 @@ mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         draw_frame(&mut app, &ctx, Vec::new());
         let list = app.list_rects[Side::Left.index()];
-        let height = row_h(&app);
+        let height = file_row_height(&app);
         let position = |row| pos2(list.left() + 40.0, list.top() + (row as f32 + 0.5) * height);
 
         for (row, modifiers, expected) in [(1, Modifiers::CTRL, 1), (3, Modifiers::SHIFT, 3)] {
@@ -2056,6 +2132,35 @@ mod tests {
             assert!(app.rename.is_none());
             assert!(!original.exists());
             assert_eq!(std::fs::read(dir.path().join("beta.txt")).unwrap(), b"a");
+        }
+    }
+
+    #[test]
+    fn inline_rename_keeps_the_filename_vertically_aligned() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "alpha.txt";
+        std::fs::write(dir.path().join(name), b"a").unwrap();
+
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            for scale in [1.0, 1.5] {
+                let (mut app, ctx) = test_app(dir.path(), view);
+                app.active = Side::Left;
+                app.atab_mut().set_cursor(1);
+                let render = |app: &mut App| {
+                    let mut input = egui::RawInput::default();
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    render_frame(app, &ctx, input)
+                };
+
+                let frame = render(&mut app);
+                let label = filename_pos(&app, &frame, Side::Left, name);
+                app.start_mouse_rename();
+                assert!(app.rename.is_some());
+                let frame = render(&mut app);
+                let editor = filename_pos(&app, &frame, Side::Left, name);
+                let offset = (editor.y - label.y) * frame.pixels_per_point;
+                assert!(offset.abs() <= 1.0, "Rename text moved {offset:.2} px in {view:?} at {scale}");
+            }
         }
     }
 

@@ -3052,7 +3052,7 @@ impl App {
             if let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) {
                 paths.retain(|p| p.parent() == Some(parent.as_path()));
             }
-            let rh = crate::ui::row_height(self);
+            let rh = crate::ui::file_row_height(self);
             let point = at.unwrap_or_else(|| {
                 let r = self.list_rects[side.index()];
                 let row = tab.cursor.saturating_sub(tab.top) as f32;

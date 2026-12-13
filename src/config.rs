@@ -146,7 +146,7 @@ impl Default for Config {
             editor: "notepad.exe".into(),
             terminal: "cmd.exe".into(),
             font_family: crate::fonts::DEFAULT_UI_FONT.into(),
-            font_size: 12.5,
+            font_size: 12.0,
             show_toolbar: true,
             show_drive_buttons: true,
             show_middle_bar: true,
