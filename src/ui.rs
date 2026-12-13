@@ -254,6 +254,8 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         }
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
         ui.painter().galley(pos2(r.right() - galley.size().x - 2.0, r.center().y - galley.size().y / 2.0), galley, app.pal.text);
+        let keys_free = app.panel_keys_active();
+        let pointer_action = keys_free && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
         let id = egui::Id::unique("cmdline");
         let fnt = font(app);
         let edit = egui::TextEdit::singleline(&mut app.cmdline)
@@ -261,11 +263,17 @@ fn command_line(app: &mut App, ui: &mut Ui) {
             .desired_width(ui.available_width() - 22.0)
             .font(fnt)
             .margin(egui::Margin::symmetric(4, 2));
+        // Panel navigation keeps the command line ready for typing.
+        let previous_focus_policy = pointer_action.then(|| {
+            ui.ctx().options_mut(|options| std::mem::replace(&mut options.input_options.surrender_focus_on, egui::SurrenderFocusOn::Never))
+        });
         let resp = ui.add(edit);
+        if let Some(policy) = previous_focus_policy {
+            ui.ctx().options_mut(|options| options.input_options.surrender_focus_on = policy);
+        }
         if resp.clicked() {
             app.cmd_active = true;
         }
-        let keys_free = app.panel_keys_active();
         if keys_free && !resp.has_focus() {
             resp.request_focus();
         }
@@ -1731,14 +1739,10 @@ fn app_row_height(f: &FontId) -> f32 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn brief_view_sorts_by_clicking_headers() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a.zip"), b"a").unwrap();
-        std::fs::write(dir.path().join("z.txt"), b"text").unwrap();
-        let dir_name = dir.path().to_string_lossy().into_owned();
+    fn test_app(dir: &std::path::Path, left_view: ViewMode) -> (App, egui::Context) {
+        let dir_name = dir.to_string_lossy().into_owned();
         let mut cfg = crate::config::Config {
-            file: dir.path().join("mcommander.ini"),
+            file: dir.join("mcommander.ini"),
             active_right: true,
             show_toolbar: false,
             show_drive_buttons: false,
@@ -1746,29 +1750,76 @@ mod tests {
         };
         cfg.left.tabs = vec![dir_name.clone()];
         cfg.right.tabs = vec![dir_name];
-        cfg.left.view = ViewMode::Brief;
+        cfg.left.view = left_view;
         let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
         let ctx = egui::Context::default();
-        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
-        let mut frame = eframe::Frame::_new_kittest();
-        let mut draw = |app: &mut App, events| {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))),
-                events,
-                ..Default::default()
-            };
-            ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame)).textures_delta.clear();
-        };
-        draw(&mut app, Vec::new());
+        let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        (app, ctx)
+    }
 
-        let mut click_header = |app: &mut App, column: usize| {
+    fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::PlatformOutput {
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        output.textures_delta.clear();
+        output.platform_output
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+        ]
+    }
+
+    #[test]
+    fn command_line_stays_focused_while_clicking_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        let focus_option = ctx.options(|options| options.input_options.surrender_focus_on);
+        draw_frame(&mut app, &ctx, Vec::new());
+        let cursor = draw_frame(&mut app, &ctx, Vec::new()).ime.unwrap().cursor_rect;
+
+        for (side, index) in [(Side::Right, 1), (Side::Right, 2), (Side::Left, 1)] {
+            let list = app.list_rects[side.index()];
+            let pos = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * row_h(&app));
+            for pressed in [true, false] {
+                let output = draw_frame(&mut app, &ctx, pointer_button(pos, pressed));
+                assert_eq!(output.ime.map(|ime| ime.cursor_rect), Some(cursor), "File click interrupted the command line");
+            }
+            assert_eq!(app.active, side);
+            assert_eq!(app.tab(side).cursor, index);
+        }
+
+        let down = egui::Event::Key { key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let output = draw_frame(&mut app, &ctx, vec![down]);
+        assert_eq!(output.ime.map(|ime| ime.cursor_rect), Some(cursor));
+        assert_eq!(app.atab().cursor, 2);
+
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("echo".into())]);
+        assert_eq!(app.cmdline, "echo");
+        assert_eq!(ctx.options(|options| options.input_options.surrender_focus_on), focus_option);
+    }
+
+    #[test]
+    fn brief_view_sorts_by_clicking_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.zip"), b"a").unwrap();
+        std::fs::write(dir.path().join("z.txt"), b"text").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, Vec::new());
+
+        let click_header = |app: &mut App, column: usize| {
             let list = app.list_rects[Side::Left.index()];
             let pos = pos2(list.left() + list.width() * (column as f32 + 0.5) / 4.0, list.top() - COLHDR_H / 2.0);
             for pressed in [true, false] {
-                draw(app, vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
-                ]);
+                draw_frame(app, &ctx, pointer_button(pos, pressed));
             }
         };
         let initial_right_sort = app.tab(Side::Right).sort;
