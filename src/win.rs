@@ -599,10 +599,28 @@ pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     }
 }
 
-/// Sets the title bar of this process's top-level window with the given title
-/// (child viewports don't expose their handle). Other programs, Total
-/// Commander among them, can have windows with the same title.
 pub fn set_dark_title_bar_by_title(title: &str, dark: bool) {
+    for_each_owned_window(title, |hwnd| set_dark_title_bar(hwnd, dark));
+}
+
+/// Overrides the caption background and text together, or restores Windows colors.
+pub fn set_title_bar_by_title(title: &str, dark: bool, colors: Option<(egui::Color32, egui::Color32)>) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
+
+    let color_ref = |color: egui::Color32| u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
+    let (background, text) = colors.map_or((DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT), |(bg, fg)| (color_ref(bg), color_ref(fg)));
+    for_each_owned_window(title, |hwnd| {
+        set_dark_title_bar(hwnd, dark);
+        for (attr, color) in [(DWMWA_CAPTION_COLOR, background), (DWMWA_TEXT_COLOR, text)] {
+            unsafe {
+                let _ = DwmSetWindowAttribute(hwnd, attr, (&raw const color).cast(), size_of::<u32>() as u32);
+            }
+        }
+    });
+}
+
+/// Child viewports lack a native handle. Limit title matches to this process.
+fn for_each_owned_window(title: &str, mut apply: impl FnMut(HWND)) {
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
     let title = wide(title);
     let mut after = None;
@@ -611,8 +629,7 @@ pub fn set_dark_title_bar_by_title(title: &str, dark: bool) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == std::process::id() {
-                set_dark_title_bar(hwnd, dark);
-                return;
+                apply(hwnd);
             }
             after = Some(hwnd);
         }

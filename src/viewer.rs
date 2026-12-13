@@ -55,17 +55,23 @@ fn encoding_name(bytes: &[u8]) -> &'static str {
     }
 }
 
+fn caption_colors(pal: &Palette, system_theme: Option<egui::Theme>) -> Option<(Color32, Color32)> {
+    let system_dark = system_theme.map(|theme| theme == egui::Theme::Dark);
+    (system_dark != Some(pal.dark)).then_some((pal.face, pal.text))
+}
+
 /// A Lister window. Its state is shared with a deferred viewport so the
 /// window repaints independently of the main window.
 pub struct ViewerWindow {
     id: ViewportId,
     state: Arc<Mutex<Viewer>>,
+    title_dark: Option<bool>,
 }
 
 impl ViewerWindow {
     pub fn open(id: u64, path: PathBuf, pal: &Palette) -> ViewerWindow {
         let viewer = Viewer::new(ViewportId::from_hash_of(("lister", id)), path, pal.clone());
-        ViewerWindow { id: viewer.id, state: Arc::new(Mutex::new(viewer)) }
+        ViewerWindow { id: viewer.id, state: Arc::new(Mutex::new(viewer)), title_dark: None }
     }
 
     pub fn viewport_id(&self) -> ViewportId {
@@ -73,7 +79,7 @@ impl ViewerWindow {
     }
 
     /// Keeps the window alive for this frame. Returns false once it was closed.
-    pub fn show(&self, ctx: &egui::Context, pal: &Palette) -> bool {
+    pub fn show(&mut self, ctx: &egui::Context, pal: &Palette) -> bool {
         let title = {
             let mut v = self.state.lock().unwrap();
             if v.closed {
@@ -82,11 +88,22 @@ impl ViewerWindow {
             v.pal = pal.clone();
             format!("Lister - [{}]", v.path.display())
         };
-        let builder = ViewportBuilder::default().with_title(title).with_inner_size([960.0, 720.0]).with_min_inner_size([320.0, 200.0]);
+        let builder = ViewportBuilder::default().with_title(title.clone()).with_inner_size([960.0, 720.0]).with_min_inner_size([320.0, 200.0]);
+        let colors = caption_colors(pal, ctx.system_theme());
         let state = self.state.clone();
-        ctx.show_viewport_deferred(self.id, builder, move |ui, _class| {
-            state.lock().unwrap().ui(ui);
+        ctx.show_viewport_deferred(self.id, builder, move |ui, class| {
+            let mut viewer = state.lock().unwrap();
+            if class == egui::ViewportClass::Deferred {
+                // The active caption can retain the system background after a theme change.
+                crate::win::set_title_bar_by_title(&title, viewer.pal.dark, colors);
+            }
+            viewer.ui(ui);
         });
+        if !ctx.embed_viewports() && self.title_dark != Some(pal.dark) {
+            self.title_dark = Some(pal.dark);
+            let theme = if pal.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light };
+            ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::SetTheme(theme));
+        }
         true
     }
 }
@@ -589,6 +606,17 @@ fn scrollbar(ui: &egui::Ui, rect: Rect, top: usize, rows: usize, total: usize, p
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caption_uses_both_palette_colors_when_windows_uses_a_different_theme() {
+        let light = Palette::light();
+        let dark = Palette::dark();
+        assert_eq!(caption_colors(&light, Some(egui::Theme::Dark)), Some((light.face, light.text)));
+        assert_eq!(caption_colors(&dark, Some(egui::Theme::Light)), Some((dark.face, dark.text)));
+        assert_eq!(caption_colors(&light, Some(egui::Theme::Light)), None);
+        assert_eq!(caption_colors(&dark, Some(egui::Theme::Dark)), None);
+        assert_eq!(caption_colors(&light, None), Some((light.face, light.text)));
+    }
 
     #[test]
     fn binary_detection_and_decoding() {

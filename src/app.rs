@@ -3171,7 +3171,7 @@ impl eframe::App for App {
         crate::ui::draw_popup(self, &ctx);
         // Viewer windows.
         let pal = self.pal.clone();
-        self.viewers.retain(|v| v.show(&ctx, &pal));
+        self.viewers.retain_mut(|v| v.show(&ctx, &pal));
         // Search window.
         if let Some(s) = self.search.take() {
             for action in s.show(&ctx, &pal) {

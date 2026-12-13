@@ -1953,6 +1953,47 @@ mod tests {
     }
 
     #[test]
+    fn lister_title_bar_uses_the_effective_theme_on_open_and_after_changes() {
+        use crate::config::ThemeMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("preview.txt"), b"Preview").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.set_embed_viewports(false);
+        app.cfg.theme = ThemeMode::Light;
+        app.atab_mut().set_cursor(1);
+
+        let frame = |app: &mut App, system_theme, events| {
+            render_frame(app, &ctx, egui::RawInput { system_theme: Some(system_theme), events, ..Default::default() })
+        };
+        let f3 = [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key { key: Key::F3, physical_key: Some(Key::F3), pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+            .collect();
+        frame(&mut app, egui::Theme::Dark, f3);
+        assert_eq!(app.viewers.len(), 1);
+        let viewer_id = app.viewers[0].viewport_id();
+        let title_themes = |output: egui::FullOutput| -> Vec<_> {
+            output.viewport_output[&viewer_id].commands.iter().filter_map(|command| match command {
+                egui::ViewportCommand::SetTheme(theme) => Some(*theme),
+                _ => None,
+            }).collect()
+        };
+
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Dark, vec![])), [egui::SystemTheme::Light]);
+        assert!(title_themes(frame(&mut app, egui::Theme::Dark, vec![])).is_empty());
+
+        app.cfg.theme = ThemeMode::Dark;
+        app.reapply_theme();
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Light, vec![])), [egui::SystemTheme::Dark]);
+
+        app.cfg.theme = ThemeMode::System;
+        app.reapply_theme();
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Light, vec![])), [egui::SystemTheme::Light]);
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Dark, vec![])), [egui::SystemTheme::Dark]);
+    }
+
+    #[test]
     fn numpad_selection_commands_include_folders_and_keep_parent_unmarked() {
         use crate::dialogs::Dialog;
 
