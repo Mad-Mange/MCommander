@@ -1769,16 +1769,23 @@ mod tests {
         (app, ctx)
     }
 
-    fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::PlatformOutput {
+    fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    fn render_frame(app: &mut App, ctx: &egui::Context, mut input: egui::RawInput) -> egui::FullOutput {
         let mut frame = eframe::Frame::_new_kittest();
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))),
-            events,
-            ..Default::default()
-        };
+        input.screen_rect.get_or_insert(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0)));
         let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
         output.textures_delta.clear();
-        output.platform_output
+        output
+    }
+
+    fn painted_text(frame: &egui::FullOutput, region: Rect) -> impl Iterator<Item = (&egui::epaint::TextShape, Rect)> {
+        frame.shapes.iter().filter_map(move |clipped| match &clipped.shape {
+            egui::Shape::Text(text) if region.contains(text.pos) => Some((text, clipped.clip_rect)),
+            _ => None,
+        })
     }
 
     fn pointer_button(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> Vec<egui::Event> {
@@ -1793,17 +1800,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
         std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
-        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         let focus_option = ctx.options(|options| options.input_options.surrender_focus_on);
         draw_frame(&mut app, &ctx, Vec::new());
-        let cursor = draw_frame(&mut app, &ctx, Vec::new()).ime.unwrap().cursor_rect;
+        let cursor = draw_frame(&mut app, &ctx, Vec::new()).platform_output.ime.unwrap().cursor_rect;
 
         for (side, index) in [(Side::Right, 1), (Side::Right, 2), (Side::Left, 1)] {
             let list = app.list_rects[side.index()];
             let pos = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * row_h(&app));
             for pressed in [true, false] {
                 let output = draw_frame(&mut app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
-                assert_eq!(output.ime.map(|ime| ime.cursor_rect), Some(cursor), "File click interrupted the command line");
+                assert_eq!(output.platform_output.ime.map(|ime| ime.cursor_rect), Some(cursor), "File click interrupted the command line");
                 assert_eq!(app.active, side);
                 assert_eq!(app.tab(side).cursor, index, "The file should be current from the button press");
             }
@@ -1811,7 +1818,7 @@ mod tests {
 
         let down = egui::Event::Key { key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let output = draw_frame(&mut app, &ctx, vec![down]);
-        assert_eq!(output.ime.map(|ime| ime.cursor_rect), Some(cursor));
+        assert_eq!(output.platform_output.ime.map(|ime| ime.cursor_rect), Some(cursor));
         assert_eq!(app.atab().cursor, 2);
 
         draw_frame(&mut app, &ctx, vec![egui::Event::Text("echo".into())]);
@@ -1880,9 +1887,10 @@ mod tests {
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         draw_frame(&mut app, &ctx, Vec::new());
 
+        let list = app.list_rects[Side::Left.index()];
+        let header = Rect::from_min_max(pos2(list.left(), list.top() - COLHDR_H), list.right_top());
         let click_header = |app: &mut App, column: usize| {
-            let list = app.list_rects[Side::Left.index()];
-            let pos = pos2(list.left() + list.width() * (column as f32 + 0.5) / 4.0, list.top() - COLHDR_H / 2.0);
+            let pos = pos2(header.left() + header.width() * (column as f32 + 0.5) / 4.0, header.center().y);
             for pressed in [true, false] {
                 draw_frame(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
             }
@@ -1893,9 +1901,14 @@ mod tests {
         assert_eq!(app.active, Side::Left);
         assert_eq!(app.tab(Side::Right).sort, initial_right_sort);
         assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
+        let frame = draw_frame(&mut app, &ctx, Vec::new());
+        assert!(painted_text(&frame, header).any(|(text, _)| text.galley.text() == "↑Ext"));
+
         click_header(&mut app, 1);
         assert!(app.tab(Side::Left).sort.reverse);
         assert_eq!(app.tab(Side::Left).entries[1].name, "a.zip");
+        let frame = draw_frame(&mut app, &ctx, Vec::new());
+        assert!(painted_text(&frame, header).any(|(text, _)| text.galley.text() == "↓Ext"));
 
         for (index, column) in [(0, SortColumn::Name), (3, SortColumn::Date), (2, SortColumn::Size)] {
             click_header(&mut app, index);
@@ -1909,36 +1922,41 @@ mod tests {
 
     #[test]
     fn brief_view_fits_long_names_and_elides_in_a_narrow_panel() {
-        let folder = FileEntry {
-            name: "Зарубежные хиты по-новому - сборник за 2024 год [03-06]".into(),
-            is_parent: false,
-            ..FileEntry::parent_entry(None, 0)
+        let dir = tempfile::tempdir().unwrap();
+        let folder = "Зарубежные хиты по-новому - сборник за 2024 год [03-06]";
+        let file = "2024 - концертные записи и дополнительные материалы - выпуск 07-10.flac";
+        std::fs::create_dir(dir.path().join(folder)).unwrap();
+        std::fs::write(dir.path().join(file), b"audio").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let folder_label = format!("[{folder}]");
+        let labels = [folder_label.as_str(), file];
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 500.0));
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 500.0));
+        let draw_at = |app: &mut App, screen, events, time| {
+            render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, time, ..Default::default() })
         };
-        let file = FileEntry {
-            name: "2024 - концертные записи и дополнительные материалы - выпуск 07-10.flac".into(),
-            is_dir: false,
-            is_parent: false,
-            ..FileEntry::parent_entry(None, 0)
-        };
-        let entries = [folder, file];
-        let font = FontId::proportional(14.0);
-        let ctx = egui::Context::default();
-        crate::app::setup_fonts(&ctx, font.size);
-        let mut frame = ctx.run_ui(Default::default(), |ui| {
-            let width = measure_brief_width(ui, &entries, &font, true, 720.0);
-            assert!(width > BRIEF_MIN_COLUMN_W && width < 720.0);
-            for entry in &entries {
-                let name = entry_name(entry, true);
-                let layout_at = |column_width| {
-                    ui.painter().layout_job(brief_name_job(name.clone(), &font, column_width - FILE_NAME_INSET - FILE_NAME_PAD))
-                };
-                assert!(!layout_at(width).elided, "{name}");
-                let narrow = layout_at(160.0);
-                assert!(narrow.elided, "{name}");
-                assert_eq!(narrow.text(), name);
+
+        for (screen, elided) in [(narrow, true), (wide, false), (narrow, true), (wide, false)] {
+            let frame = draw_at(&mut app, screen, Vec::new(), None);
+            let list = app.list_rects[Side::Left.index()];
+            for label in labels {
+                let (text, clip) = painted_text(&frame, list)
+                    .find(|(text, _)| text.galley.text() == label)
+                    .expect("The file name should be drawn in the brief panel");
+                assert_eq!(text.galley.elided, elided, "{label} at window width {}", screen.width());
+                assert!(text.pos.x + text.galley.size().x <= clip.right() + 1.0, "{label} exceeds the visible column");
             }
-        });
-        frame.textures_delta.clear();
+        }
+
+        let frame = draw_at(&mut app, narrow, Vec::new(), None);
+        let list = app.list_rects[Side::Left.index()];
+        let (_, file_rect) = painted_text(&frame, list).find(|(text, _)| text.galley.text() == file).unwrap();
+        draw_at(&mut app, narrow, vec![egui::Event::PointerMoved(file_rect.center())], Some(1.0));
+        draw_at(&mut app, narrow, Vec::new(), Some(2.0));
+        let frame = draw_at(&mut app, narrow, Vec::new(), Some(3.0));
+        assert!(painted_text(&frame, narrow).any(|(text, clip)| {
+            text.galley.text() == file && !text.galley.elided && text.pos.x + text.galley.size().x <= clip.right() + 1.0
+        }), "The tooltip should display the full file name");
     }
 
     fn shown(parts: &[(String, Option<String>)]) -> String {

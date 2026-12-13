@@ -136,6 +136,8 @@ The file lists are drawn row by row on egui's painter, so only visible rows cost
 
 ## Testing
 
+Add or update an automated regression test for every bug fix or change to user-visible behavior. Run the file-panel UI tests with `cargo test --locked ui::tests::`.
+
 ```powershell
 cargo test                                         # unit and integration tests (real temp folders, archives and local FTP/FTPS/SFTP servers)
 powershell -File scripts\make_screenshots.ps1      # regenerates the screenshots above via scripted UI input
