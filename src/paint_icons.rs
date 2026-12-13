@@ -36,6 +36,7 @@ pub enum Icon {
     File,
     Tree,
     Gear,
+    ChevronDown,
     /// A button without a picture of its own.
     Command,
     /// A button that opens another bar as a menu.
@@ -332,6 +333,10 @@ pub fn paint(pt: &Painter, rect: Rect, icon: Icon, fg: Color32) {
             pt.add(Shape::convex_polygon(teeth, GREY, Stroke::NONE).into_concave_fix());
             pt.circle_filled(c, 4.6 * g.k, Color32::from_rgb(0x9A, 0x9A, 0x9A));
             pt.circle_filled(c, 2.0 * g.k, paper);
+        }
+        Icon::ChevronDown => {
+            let points = vec![g.p(4.0, 6.0), g.p(8.0, 10.0), g.p(12.0, 6.0)];
+            pt.add(Shape::line(points, g.s(1.6, fg)));
         }
         Icon::Command => {
             pt.rect(g.rect(1.5, 3.0, 14.5, 13.0), 2.0 * g.k, LIGHT_BLUE.gamma_multiply(0.35), g.s(1.0, BLUE), StrokeKind::Inside);

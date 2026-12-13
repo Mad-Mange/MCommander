@@ -38,6 +38,11 @@ fn font(app: &App) -> FontId {
     FontId::proportional(app.cfg.font_size)
 }
 
+fn dropdown_chevron(ui: &Ui, center: Pos2, color: Color32) {
+    let rect = Rect::from_center_size(center, vec2(12.0, 12.0));
+    paint_icons::paint(ui.painter(), rect, Icon::ChevronDown, color);
+}
+
 pub fn draw(app: &mut App, ui: &mut Ui) {
     if app.mouse_rename.is_some() && ui.input(|i| {
         !i.focused || i.raw.events.iter().any(|e| matches!(e,
@@ -286,11 +291,11 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         if keys_free && !resp.has_focus() {
             resp.request_focus();
         }
-        let (dr, dresp) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::click());
+        let (dr, dresp) = ui.allocate_exact_size(vec2(18.0, resp.rect.height()), Sense::click());
         if dresp.hovered() {
             ui.painter().rect_filled(dr, 2.0, app.pal.hover);
         }
-        ui.painter().text(dr.center(), Align2::CENTER_CENTER, "\u{2304}", font(app), app.pal.text);
+        dropdown_chevron(ui, dr.center(), app.pal.text);
         if dresp.clicked() {
             app.pending.push(Cmd::CmdHistory);
         }
@@ -451,7 +456,7 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, l.to_ascii_lowercase(), font(app), pal.text);
         app.request_drive_info(l);
     }
-    ui.painter().text(pos2(combo.right() - 9.0, combo.center().y), Align2::CENTER_CENTER, "\u{2304}", font(app), pal.text_dim);
+    dropdown_chevron(ui, pos2(combo.right() - 9.0, combo.center().y), pal.text_dim);
     if resp.clicked() {
         app.pending.push(Cmd::DriveMenu(side));
     }
@@ -1899,6 +1904,67 @@ mod tests {
         let list = app.list_rects[side.index()];
         let (text, _) = painted_text(frame, list).find(|(text, _)| text.galley.text() == name).unwrap();
         text.pos + text.galley.size() * 0.5
+    }
+
+    #[test]
+    fn dropdown_chevrons_stay_centered_and_open_their_menus_at_each_dpi() {
+        let dir = tempfile::tempdir().unwrap();
+        let painted_chevrons = |frame: &egui::FullOutput| -> Vec<Rect> {
+            frame.shapes.iter().filter_map(|s| {
+                let egui::Shape::Path(path) = &s.shape else { return None };
+                let [left, tip, right] = path.points.as_slice() else { return None };
+                (!path.closed && left.x < tip.x && tip.x < right.x && left.y == right.y && tip.y > left.y)
+                    .then(|| Rect::from_min_max(*left, pos2(right.x, tip.y)))
+            }).collect()
+        };
+        for (scale, font_size) in [(1.0, 12.0), (1.25, 14.5), (1.5, 12.0), (2.0, 18.0)] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.cfg.font_size = font_size;
+            app.cfg.cmd_history.push("echo history".into());
+            let render = |app: &mut App, events| {
+                let mut input = egui::RawInput { events, ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                render_frame(app, &ctx, input)
+            };
+
+            let frame = render(&mut app, Vec::new());
+            assert_eq!(frame.pixels_per_point, scale);
+            let mut arrows = painted_chevrons(&frame);
+            arrows.sort_by(|a, b| a.top().total_cmp(&b.top()).then_with(|| a.left().total_cmp(&b.left())));
+            let [left, right, history] = arrows.as_slice() else { panic!("Expected two drive arrows and a history arrow at {scale}") };
+            for arrow in &arrows {
+                assert!(((arrow.width() - 6.0) * scale).abs() < 0.01);
+                assert!(((arrow.height() - 3.0) * scale).abs() < 0.01);
+            }
+            for (side, arrow) in [(Side::Left, left), (Side::Right, right)] {
+                let combo = ctx.read_response(egui::Id::unique(("drivecombo", side.index()))).unwrap().rect;
+                let expected = pos2(combo.right() - 9.0, combo.center().y);
+                assert!(arrow.center().distance(expected) < 0.01, "Drive arrow at {scale}");
+            }
+
+            let history_at = history.center();
+            let cmdline = ctx.read_response(egui::Id::unique("cmdline")).unwrap().rect;
+            assert!((history_at.y - cmdline.center().y).abs() < 0.01, "Command history arrow at {scale}");
+            let frame = render(&mut app, vec![egui::Event::PointerMoved(history_at)]);
+            let button = frame.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == app.pal.hover && r.rect.contains(history_at) => Some(r.rect),
+                _ => None,
+            }).unwrap();
+            let history_arrow = painted_chevrons(&frame).into_iter().find(|r| button.contains(r.center())).unwrap();
+            assert!(history_arrow.center().distance(button.center()) < 0.01, "Command history button at {scale}");
+
+            let click = |app: &mut App, at| {
+                render(app, pointer_button(at, true, egui::Modifiers::NONE));
+                render(app, pointer_button(at, false, egui::Modifiers::NONE));
+            };
+            click(&mut app, left.center());
+            assert_eq!(app.active, Side::Left);
+            assert!(app.popup.is_some(), "Drive list at {scale}");
+            app.popup = None;
+            click(&mut app, history_arrow.center());
+            assert!(app.cmd_history_popup, "Command history at {scale}");
+            assert_eq!(app.popup.as_ref().unwrap().items[0].label, "echo history");
+        }
     }
 
     #[test]
