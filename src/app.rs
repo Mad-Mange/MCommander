@@ -158,6 +158,7 @@ pub struct App {
     pub search: Option<crate::search::SearchHandle>,
     pub quick: Option<QuickSearch>,
     pub rename: Option<InlineRename>,
+    pub(crate) mouse_rename: Option<crate::ui::MouseRename>,
     pub path_edit: Option<PathEdit>,
     pub drag: Option<DragState>,
     pub right_sel: Option<RightSelect>,
@@ -282,6 +283,7 @@ impl App {
             search: None,
             quick: None,
             rename: None,
+            mouse_rename: None,
             path_edit: None,
             drag: None,
             right_sel: None,
@@ -2220,14 +2222,20 @@ impl App {
     }
 
     fn start_rename(&mut self) {
+        self.rename_current(true);
+    }
+
+    pub(crate) fn start_mouse_rename(&mut self) {
+        self.rename_current(false);
+    }
+
+    fn rename_current(&mut self, allow_dialog: bool) {
         let side = self.active;
         let tab = self.atab();
-        if tab.has_selection() && tab.targets().len() > 1 {
-            self.transfer_dialog(true, true);
-            return;
-        }
-        if !matches!(tab.loc, Location::Fs(_) | Location::Remote { .. }) {
-            self.transfer_dialog(true, true);
+        if !matches!(tab.loc, Location::Fs(_) | Location::Remote { .. }) || tab.entries.iter().filter(|e| e.selected).nth(1).is_some() {
+            if allow_dialog {
+                self.transfer_dialog(true, true);
+            }
             return;
         }
         let Some(e) = tab.cursor_entry().filter(|e| !e.is_parent && e.full_path.is_none()) else { return };

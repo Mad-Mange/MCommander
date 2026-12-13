@@ -38,6 +38,14 @@ fn font(app: &App) -> FontId {
 }
 
 pub fn draw(app: &mut App, ui: &mut Ui) {
+    if app.mouse_rename.is_some() && ui.input(|i| {
+        !i.focused || i.raw.events.iter().any(|e| matches!(e,
+            egui::Event::PointerButton { pressed: true, .. } | egui::Event::PointerGone | egui::Event::MouseWheel { .. }
+            | egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+        ))
+    }) {
+        app.mouse_rename = None;
+    }
     let pal = app.pal.clone();
     app.bar_areas = [Rect::NOTHING; 2];
     app.tree_rects = [Rect::NOTHING; 2];
@@ -853,6 +861,63 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct MouseRename {
+    side: Side,
+    tab_id: u64,
+    loaded_at: std::time::Instant,
+    index: usize,
+    deadline: Option<f64>,
+}
+
+fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name: Option<Rect>, press: Option<Pos2>) {
+    let press_on_name = press.is_some_and(|p| name.is_some_and(|r| r.contains(p)));
+    if !press_on_name && !app.mouse_rename.is_some_and(|click| click.side == side) {
+        return;
+    }
+    let tab = app.tab(side);
+    let target = (tab.id, tab.loaded_at, tab.cursor);
+    let valid_target = name.is_some()
+        && app.active == side
+        && app.panel_keys_active()
+        && app.pending.is_empty()
+        && app.drag.is_none()
+        && app.right_sel.is_none()
+        && tab.loading.is_none()
+        && tab.cursor_entry().is_some_and(|e| !e.is_parent && e.full_path.is_none());
+    if !valid_target {
+        app.mouse_rename = None;
+        return;
+    }
+    if press_on_name {
+        app.mouse_rename = Some(MouseRename { side, tab_id: target.0, loaded_at: target.1, index: target.2, deadline: None });
+    }
+    let Some(mut click) = app.mouse_rename.take().filter(|click| (click.tab_id, click.loaded_at, click.index) == target) else { return };
+    let now = ui.input(|i| i.time);
+    if let Some(deadline) = click.deadline {
+        if !ui.input(|i| i.pointer.hover_pos().is_some_and(|p| name.is_some_and(|r| r.contains(p)))) {
+            return;
+        }
+        if now >= deadline {
+            app.start_mouse_rename();
+            return;
+        }
+    } else if ui.input(|i| !i.pointer.primary_down()) {
+        if !resp.clicked_by(egui::PointerButton::Primary) || resp.double_clicked()
+            || !resp.interact_pointer_pos().is_some_and(|p| name.is_some_and(|r| r.contains(p)))
+        {
+            return;
+        }
+        // Give a second click time to open the entry before showing the editor.
+        let delay = ui.ctx().options(|options| options.input_options.max_double_click_delay);
+        click.deadline = Some(now + delay);
+    }
+    if let Some(deadline) = click.deadline {
+        ui.ctx().request_repaint_after_secs((deadline - now) as f32);
+    }
+    app.mouse_rename = Some(click);
+}
+
 fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     app.list_rects[side.index()] = rect;
     let pal = app.pal.clone();
@@ -980,6 +1045,11 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     } else {
         None
     };
+    let press_on_current = primary_press.and_then(|(pos, mods)| {
+        let tab = app.tab(side);
+        (mods.is_none() && side == app.active && app.focused_tree().is_none() && app.panel_keys_active()
+            && index_at(pos, tab.top) == Some(tab.cursor) && ui.input(|i| i.focused)).then_some(pos)
+    });
     let double_click = resp.double_clicked();
     let secondary_click = resp.secondary_clicked();
     if primary_press.is_some() || secondary_click || double_click || resp.drag_started() {
@@ -1058,12 +1128,17 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         Rect::from_min_size(origin, vec2(col_w, rh))
     };
     let cursor = app.tab(side).cursor;
+    let mut active_name = None;
     for i in top..(top + visible_count).min(n) {
         let e = app.tab(side).entries[i].clone();
+        let is_current = i == cursor && active_panel;
         if view == ViewMode::Thumbs {
             let rel = i - top;
             let r = Rect::from_min_size(list_rect.min + vec2((rel % tcols) as f32 * cell.x, (rel / tcols) as f32 * cell.y), cell);
-            draw_thumb_cell(app, ui, &painter, r, &e, &loc, i == cursor && active_panel, renaming == Some(i));
+            let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i));
+            if is_current {
+                active_name = name;
+            }
             continue;
         }
         let (row_rect, name_w) = match view {
@@ -1074,7 +1149,7 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             ViewMode::Brief => (brief_cell_rect(i - top), col_w),
             ViewMode::Thumbs => unreachable!("drawn above"),
         };
-        if i == cursor && active_panel {
+        if is_current {
             painter.rect_filled(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, pal.cursor_fill);
             painter.rect_stroke(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, Stroke::new(1.0, pal.cursor_border), StrokeKind::Inside);
         } else if app.drag.as_ref().is_some_and(|d| d.active) && e.is_dir && !e.is_parent && ui.rect_contains_pointer(row_rect) {
@@ -1090,17 +1165,20 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         let name = entry_name(&e, app.cfg.dir_brackets);
         let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(row_rect.left() + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
         let name_painter = painter.with_clip_rect(name_rect);
-        if view == ViewMode::Brief && name_rect.is_positive() {
-            let galley = name_painter.layout_job(brief_name_job(name, &fnt, name_rect.width()));
-            if galley.elided {
-                ui.interact(name_rect, resp.id.with(("brief-name", i)), Sense::hover()).on_hover_ui(|ui| {
-                    ui.add(egui::Label::new(galley.text()).wrap());
-                });
-            }
-            name_painter.galley(pos2(name_x, row_rect.center().y - galley.size().y / 2.0), galley, color);
+        let galley = if view == ViewMode::Brief && name_rect.is_positive() {
+            name_painter.layout_job(brief_name_job(name, &fnt, name_rect.width()))
         } else {
-            name_painter.text(pos2(name_x, row_rect.center().y), Align2::LEFT_CENTER, name, fnt.clone(), color);
+            name_painter.layout_no_wrap(name, fnt.clone(), color)
+        };
+        if galley.elided {
+            ui.interact(name_rect, resp.id.with(("brief-name", i)), Sense::hover()).on_hover_ui(|ui| {
+                ui.add(egui::Label::new(galley.text()).wrap());
+            });
         }
+        if is_current {
+            active_name = Some(Rect::from_min_size(name_rect.min, vec2(galley.size().x, name_rect.height())).intersect(name_rect));
+        }
+        name_painter.galley(pos2(name_x, row_rect.center().y - galley.size().y / 2.0), galley, color);
         if view == ViewMode::Full {
             let mut x = list_rect.left() + cols[0] + cols[1];
             let size_text = if e.is_dir {
@@ -1132,6 +1210,8 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         painter.rect(r, 4.0, pal.bar, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
         painter.galley(r.min + vec2(14.0, 8.0), galley, pal.text);
     }
+
+    mouse_rename(app, ui, &resp, side, active_name, press_on_current);
 
     // Inline rename editor.
     if let Some(r) = app.rename.as_mut().filter(|r| r.side == side) {
@@ -1312,7 +1392,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
 const THUMB_CELL: f32 = 128.0;
 
 #[allow(clippy::too_many_arguments)]
-fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool) {
+fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool) -> Option<Rect> {
     let pal = app.pal.clone();
     let inner = r.shrink(3.0);
     if is_cursor {
@@ -1341,13 +1421,15 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         }
     }
     if renaming {
-        return;
+        return None;
     }
     let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
     let name_rect = Rect::from_min_max(pos2(inner.left() + 2.0, image_box.bottom() + 2.0), pos2(inner.right() - 2.0, inner.bottom()));
     let galley = painter.layout_no_wrap(entry_name(e, app.cfg.dir_brackets), font(app), color);
-    let x = if galley.size().x <= name_rect.width() { name_rect.center().x - galley.size().x / 2.0 } else { name_rect.left() };
+    let width = galley.size().x;
+    let x = if width <= name_rect.width() { name_rect.center().x - width / 2.0 } else { name_rect.left() };
     painter.with_clip_rect(name_rect).galley(pos2(x, name_rect.center().y - galley.size().y / 2.0), galley, color);
+    is_cursor.then(|| Rect::from_min_size(pos2(x, name_rect.top()), vec2(width, name_rect.height())).intersect(name_rect).intersect(painter.clip_rect()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1773,6 +1855,10 @@ mod tests {
         render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
     }
 
+    fn timed_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        render_frame(app, ctx, egui::RawInput { time: Some(time), events, ..Default::default() })
+    }
+
     fn render_frame(app: &mut App, ctx: &egui::Context, mut input: egui::RawInput) -> egui::FullOutput {
         let mut frame = eframe::Frame::_new_kittest();
         input.screen_rect.get_or_insert(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0)));
@@ -1793,6 +1879,12 @@ mod tests {
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers },
         ]
+    }
+
+    fn filename_pos(app: &App, frame: &egui::FullOutput, side: Side, name: &str) -> Pos2 {
+        let list = app.list_rects[side.index()];
+        let (text, _) = painted_text(frame, list).find(|(text, _)| text.galley.text() == name).unwrap();
+        text.pos + text.galley.size() * 0.5
     }
 
     #[test]
@@ -1910,12 +2002,61 @@ mod tests {
             }
         }
 
-        draw_frame(&mut app, &ctx, pointer_button(position(1), true, Modifiers::NONE));
+        draw_frame(&mut app, &ctx, pointer_button(position(3), true, Modifiers::NONE));
         draw_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(position(2))]);
         assert_eq!(app.drag.as_ref().unwrap().names, ["a.txt", "b.txt", "c.txt"]);
-        draw_frame(&mut app, &ctx, pointer_button(position(3), false, Modifiers::NONE));
+        draw_frame(&mut app, &ctx, pointer_button(position(1), false, Modifiers::NONE));
+        timed_frame(&mut app, &ctx, 2.0, Vec::new());
         assert!(app.drag.is_none());
-        assert_eq!(app.tab(Side::Left).cursor, 1);
+        assert!(app.rename.is_none());
+        assert_eq!(app.tab(Side::Left).cursor, 3);
+    }
+
+    #[test]
+    fn a_slow_click_on_the_current_filename_starts_inline_rename() {
+        use egui::{Event, Modifiers};
+
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            let dir = tempfile::tempdir().unwrap();
+            let original = dir.path().join("alpha.txt");
+            std::fs::write(&original, b"a").unwrap();
+            let (mut app, ctx) = test_app(dir.path(), view);
+            app.active = Side::Left;
+            let frame = timed_frame(&mut app, &ctx, 0.0, Vec::new());
+            let pos = filename_pos(&app, &frame, Side::Left, "alpha.txt");
+            let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+
+            timed_frame(&mut app, &ctx, 1.0, pointer_button(pos, true, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 1.05, pointer_button(pos, false, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 1.06 + delay, Vec::new());
+            assert_eq!(app.atab().cursor, 1);
+            assert!(app.rename.is_none(), "The first click only selects the file in {view:?}");
+
+            let outside_name = pos + if view == ViewMode::Thumbs { vec2(0.0, -20.0) } else { vec2(48.0, 0.0) };
+            timed_frame(&mut app, &ctx, 2.0 + delay, pointer_button(outside_name, true, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 2.05 + delay, pointer_button(outside_name, false, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 2.06 + 2.0 * delay, Vec::new());
+            assert!(app.rename.is_none(), "Only the filename should start rename in {view:?}");
+
+            let second_click = 3.0 + 2.0 * delay;
+            timed_frame(&mut app, &ctx, second_click, pointer_button(pos, true, Modifiers::NONE));
+            assert!(app.rename.is_none());
+            timed_frame(&mut app, &ctx, second_click + 0.05, pointer_button(pos, false, Modifiers::NONE));
+            assert!(app.rename.is_none());
+            timed_frame(&mut app, &ctx, second_click + 0.06 + delay, Vec::new());
+            let rename = app.rename.as_ref().unwrap_or_else(|| panic!("Rename should be active in {view:?}"));
+            assert_eq!(rename.original, "alpha.txt");
+            assert_eq!(rename.index, 1);
+
+            let edit_time = second_click + 0.1 + delay;
+            timed_frame(&mut app, &ctx, edit_time, vec![Event::Text("beta".into())]);
+            assert_eq!(app.rename.as_ref().unwrap().text, "beta.txt");
+            let enter = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            timed_frame(&mut app, &ctx, edit_time + 0.05, vec![enter]);
+            assert!(app.rename.is_none());
+            assert!(!original.exists());
+            assert_eq!(std::fs::read(dir.path().join("beta.txt")).unwrap(), b"a");
+        }
     }
 
     #[test]
@@ -1924,19 +2065,49 @@ mod tests {
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
-        draw_frame(&mut app, &ctx, Vec::new());
-        let list = app.list_rects[Side::Right.index()];
-        let pos = pos2(list.left() + 40.0, list.top() + 1.5 * row_h(&app));
+        let frame = timed_frame(&mut app, &ctx, 0.0, Vec::new());
+        let pos = filename_pos(&app, &frame, Side::Right, "[folder]");
         let mut first_click = pointer_button(pos, true, egui::Modifiers::NONE);
         first_click.extend(pointer_button(pos, false, egui::Modifiers::NONE));
-        draw_frame(&mut app, &ctx, first_click);
+        timed_frame(&mut app, &ctx, 1.0, first_click.clone());
         assert_eq!(app.atab().cursor, 1);
         assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
 
-        draw_frame(&mut app, &ctx, pointer_button(pos, true, egui::Modifiers::NONE));
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        timed_frame(&mut app, &ctx, 2.0 + delay, first_click);
+        assert!(app.mouse_rename.is_some(), "The first click of the double-click should queue rename");
+        timed_frame(&mut app, &ctx, 2.0 + delay * 1.25, pointer_button(pos, true, egui::Modifiers::NONE));
         assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
-        draw_frame(&mut app, &ctx, pointer_button(pos, false, egui::Modifiers::NONE));
+        timed_frame(&mut app, &ctx, 2.0 + delay * 1.5, pointer_button(pos, false, egui::Modifiers::NONE));
         assert_eq!(app.atab().loc.fs_path(), Some(folder.as_path()));
+        timed_frame(&mut app, &ctx, 2.0 + delay * 3.0, Vec::new());
+        assert!(app.rename.is_none());
+    }
+
+    #[test]
+    fn right_click_opens_the_context_menu_instead_of_a_pending_rename() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.right_button_select = false;
+        app.tab_mut(Side::Right).set_cursor(1);
+        let frame = timed_frame(&mut app, &ctx, 0.0, Vec::new());
+        let pos = filename_pos(&app, &frame, Side::Right, "alpha.txt");
+        timed_frame(&mut app, &ctx, 1.0, pointer_button(pos, true, Modifiers::NONE));
+        timed_frame(&mut app, &ctx, 1.05, pointer_button(pos, false, Modifiers::NONE));
+        assert!(app.mouse_rename.is_some());
+
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        for (pressed, time) in [(true, 1.05 + delay / 3.0), (false, 1.05 + 2.0 * delay / 3.0)] {
+            let event = Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            timed_frame(&mut app, &ctx, time, vec![event]);
+        }
+        timed_frame(&mut app, &ctx, 1.06 + delay, Vec::new());
+        assert!(app.popup.is_some());
+        assert!(app.rename.is_none());
+        assert!(app.mouse_rename.is_none());
     }
 
     #[test]
