@@ -967,9 +967,22 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if app.cfg.right_button_select {
         right_button_select(app, ui, side, list_rect, &index_at, max_top);
     }
-    let top = app.tab(side).top;
-    // Clicks.
-    if resp.clicked() || resp.secondary_clicked() || resp.double_clicked() || resp.drag_started() {
+    let primary = egui::PointerButton::Primary;
+    // egui reports a click instead of a held button if both events arrived in one frame.
+    let primary_press = if resp.is_pointer_button_down_on() || resp.clicked_by(primary) {
+        ui.input(|input| {
+            input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, button, pressed: true, modifiers }
+                    if *button == primary && resp.interact_rect.contains(*pos) => Some((*pos, *modifiers)),
+                _ => None,
+            })
+        })
+    } else {
+        None
+    };
+    let double_click = resp.double_clicked();
+    let secondary_click = resp.secondary_clicked();
+    if primary_press.is_some() || secondary_click || double_click || resp.drag_started() {
         app.active = side;
         app.quick = None;
         app.tree_focus = false;
@@ -977,31 +990,30 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             app.finish_rename(true);
         }
     }
+    let top = app.tab(side).top;
+    let n = app.tab(side).entries.len();
+    let hit_at = |p| index_at(p, top).filter(|&i| i < n);
+    if let Some((pos, mods)) = primary_press
+        && let Some(i) = hit_at(pos)
+    {
+        let tab = app.tab_mut(side);
+        if mods.ctrl {
+            tab.toggle(i);
+            tab.anchor = Some(i);
+        } else if mods.shift {
+            let a = tab.anchor.unwrap_or(tab.cursor);
+            tab.select_range(a, i, true);
+        } else {
+            tab.anchor = Some(i);
+        }
+        tab.cursor = i;
+    }
     if let Some(p) = resp.interact_pointer_pos() {
-        let hit = index_at(p, top);
-        let mods = ui.input(|i| i.modifiers);
-        if resp.clicked() {
-            if let Some(i) = hit {
-                let tab = app.tab_mut(side);
-                if mods.ctrl {
-                    tab.toggle(i);
-                    tab.anchor = Some(i);
-                } else if mods.shift {
-                    let a = tab.anchor.unwrap_or(tab.cursor);
-                    tab.select_range(a, i, true);
-                } else {
-                    tab.anchor = Some(i);
-                }
-                tab.cursor = i;
-            }
+        let hit = hit_at(p);
+        if double_click && hit == Some(app.tab(side).cursor) {
+            app.pending.push(Cmd::Open);
         }
-        if resp.double_clicked() {
-            if let Some(i) = hit {
-                app.tab_mut(side).cursor = i;
-                app.pending.push(Cmd::Open);
-            }
-        }
-        if resp.secondary_clicked() && !app.cfg.right_button_select {
+        if secondary_click && !app.cfg.right_button_select {
             if let Some(i) = hit {
                 app.tab_mut(side).cursor = i;
             }
@@ -1010,11 +1022,11 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             app.pending.push(Cmd::ContextMenu);
         }
         // In the right button mode only the left button drags files.
-        if resp.drag_started_by(egui::PointerButton::Primary) || (resp.drag_started() && !app.cfg.right_button_select) {
+        if resp.drag_started_by(primary) || (resp.drag_started() && !app.cfg.right_button_select) {
             // The entry where the button went down, not where the pointer
             // is once it has moved far enough to count as a drag.
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
-            if let Some(i) = index_at(origin, top) {
+            if let Some(i) = hit_at(origin) {
                 let tab = app.tab(side);
                 let e = &tab.entries[i];
                 if !e.is_parent {
@@ -1769,10 +1781,10 @@ mod tests {
         output.platform_output
     }
 
-    fn pointer_button(pos: Pos2, pressed: bool) -> Vec<egui::Event> {
+    fn pointer_button(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> Vec<egui::Event> {
         vec![
             egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers },
         ]
     }
 
@@ -1790,11 +1802,11 @@ mod tests {
             let list = app.list_rects[side.index()];
             let pos = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * row_h(&app));
             for pressed in [true, false] {
-                let output = draw_frame(&mut app, &ctx, pointer_button(pos, pressed));
+                let output = draw_frame(&mut app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
                 assert_eq!(output.ime.map(|ime| ime.cursor_rect), Some(cursor), "File click interrupted the command line");
+                assert_eq!(app.active, side);
+                assert_eq!(app.tab(side).cursor, index, "The file should be current from the button press");
             }
-            assert_eq!(app.active, side);
-            assert_eq!(app.tab(side).cursor, index);
         }
 
         let down = egui::Event::Key { key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
@@ -1805,6 +1817,59 @@ mod tests {
         draw_frame(&mut app, &ctx, vec![egui::Event::Text("echo".into())]);
         assert_eq!(app.cmdline, "echo");
         assert_eq!(ctx.options(|options| options.input_options.surrender_focus_on), focus_option);
+    }
+
+    #[test]
+    fn brief_view_marks_on_press_and_drags_the_marked_files() {
+        use egui::Modifiers;
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"text").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, Vec::new());
+        let list = app.list_rects[Side::Left.index()];
+        let height = row_h(&app);
+        let position = |row| pos2(list.left() + 40.0, list.top() + (row as f32 + 0.5) * height);
+
+        for (row, modifiers, expected) in [(1, Modifiers::CTRL, 1), (3, Modifiers::SHIFT, 3)] {
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, pointer_button(position(row), pressed, modifiers));
+                let tab = app.tab(Side::Left);
+                assert_eq!(tab.cursor, row);
+                assert_eq!(tab.targets().len(), expected);
+                assert!(tab.entries[row].selected);
+            }
+        }
+
+        draw_frame(&mut app, &ctx, pointer_button(position(1), true, Modifiers::NONE));
+        draw_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(position(2))]);
+        assert_eq!(app.drag.as_ref().unwrap().names, ["a.txt", "b.txt", "c.txt"]);
+        draw_frame(&mut app, &ctx, pointer_button(position(3), false, Modifiers::NONE));
+        assert!(app.drag.is_none());
+        assert_eq!(app.tab(Side::Left).cursor, 1);
+    }
+
+    #[test]
+    fn file_list_opens_a_folder_on_double_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        draw_frame(&mut app, &ctx, Vec::new());
+        let list = app.list_rects[Side::Right.index()];
+        let pos = pos2(list.left() + 40.0, list.top() + 1.5 * row_h(&app));
+        let mut first_click = pointer_button(pos, true, egui::Modifiers::NONE);
+        first_click.extend(pointer_button(pos, false, egui::Modifiers::NONE));
+        draw_frame(&mut app, &ctx, first_click);
+        assert_eq!(app.atab().cursor, 1);
+        assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
+
+        draw_frame(&mut app, &ctx, pointer_button(pos, true, egui::Modifiers::NONE));
+        assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
+        draw_frame(&mut app, &ctx, pointer_button(pos, false, egui::Modifiers::NONE));
+        assert_eq!(app.atab().loc.fs_path(), Some(folder.as_path()));
     }
 
     #[test]
@@ -1819,7 +1884,7 @@ mod tests {
             let list = app.list_rects[Side::Left.index()];
             let pos = pos2(list.left() + list.width() * (column as f32 + 0.5) / 4.0, list.top() - COLHDR_H / 2.0);
             for pressed in [true, false] {
-                draw_frame(app, &ctx, pointer_button(pos, pressed));
+                draw_frame(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
             }
         };
         let initial_right_sort = app.tab(Side::Right).sort;
