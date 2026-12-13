@@ -1,10 +1,12 @@
 //! Lister (F3): a separate window that shows a file as text, hex or image.
 
 use crate::theme::Palette;
-use egui::{Align2, Color32, FontId, Key, Rect, Sense, Stroke, ViewportBuilder, ViewportId, pos2, vec2};
+use egui::{Align2, Color32, FontId, Key, PointerButton, Rect, Sense, Stroke, ViewportBuilder, ViewportId, pos2, vec2};
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use unicode_segmentation::UnicodeSegmentation;
 
 const TEXT_CAP: u64 = 32 * 1024 * 1024;
 
@@ -13,6 +15,32 @@ pub enum Mode {
     Text,
     Hex,
     Image,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TextPosition {
+    line: usize,
+    byte: usize,
+}
+
+fn find_match(line: &str, needle: &str) -> Option<Range<usize>> {
+    let start = line.to_lowercase().find(needle)?;
+    let end = start + needle.len();
+    if line.is_ascii() {
+        return Some(start..end);
+    }
+    let mut offset = 0;
+    let mut first = None;
+    for (byte, ch) in line.char_indices() {
+        offset += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if start < offset {
+            let first = *first.get_or_insert(byte);
+            if end <= offset {
+                return Some(first..byte + ch.len_utf8());
+            }
+        }
+    }
+    None
 }
 
 pub fn is_image(p: &Path) -> bool {
@@ -120,17 +148,17 @@ pub struct Viewer {
     lines: Vec<String>,
     encoding: &'static str,
     wrap: bool,
-    /// Wrapped display lines: (line index, char start, char end).
+    /// Wrapped display lines: (source line, start byte, end byte).
     visual: Vec<(usize, usize, usize)>,
     visual_cols: usize,
     top: usize,
-    sel: Option<(usize, usize)>,
+    sel: Option<(TextPosition, TextPosition)>,
     image: Option<Result<(egui::TextureHandle, [usize; 2]), String>>,
     fit: bool,
     find: String,
     find_open: bool,
     find_focus: bool,
-    found: Option<(usize, usize)>,
+    found: Option<(TextPosition, TextPosition)>,
     message: String,
     file: Option<std::fs::File>,
     hex_cache: (u64, Vec<u8>),
@@ -191,7 +219,7 @@ impl Viewer {
     fn decode_text(&mut self) {
         self.encoding = encoding_name(&self.head);
         let text = decode(&self.head);
-        self.lines = text.split('\n').map(|l| l.replace('\t', "    ")).collect();
+        self.lines = text.split('\n').map(str::to_owned).collect();
         self.visual_cols = 0;
     }
 
@@ -215,17 +243,30 @@ impl Viewer {
         }
         self.visual_cols = cols;
         self.visual.clear();
-        for (i, l) in self.lines.iter().enumerate() {
-            let n = l.chars().count();
-            if !self.wrap || n <= cols || cols == 0 {
-                self.visual.push((i, 0, n));
-            } else {
-                let mut s = 0;
-                while s < n {
-                    self.visual.push((i, s, (s + cols).min(n)));
-                    s += cols;
-                }
+        for (line, text) in self.lines.iter().enumerate() {
+            let has_tabs = self.wrap && text.contains('\t');
+            if !self.wrap || (text.len() <= cols && !has_tabs) {
+                self.visual.push((line, 0, text.len()));
+                continue;
             }
+            if text.is_ascii() && !has_tabs {
+                for start in (0..text.len()).step_by(cols) {
+                    self.visual.push((line, start, (start + cols).min(text.len())));
+                }
+                continue;
+            }
+            let mut start = 0;
+            let mut width = 0;
+            for (byte, grapheme) in text.grapheme_indices(true) {
+                let columns = if grapheme == "\t" { 4 } else { 1 };
+                if width + columns > cols {
+                    self.visual.push((line, start, byte));
+                    start = byte;
+                    width = 0;
+                }
+                width += columns;
+            }
+            self.visual.push((line, start, text.len()));
         }
     }
 
@@ -257,16 +298,16 @@ impl Viewer {
             return;
         }
         let needle = self.find.to_lowercase();
-        let start = self.found.map(|(l, _)| l).unwrap_or(self.top.min(self.lines.len().saturating_sub(1)));
+        let start = self.found.map_or_else(|| self.visual.get(self.top).map_or(0, |row| row.0), |(pos, _)| pos.line);
         let n = self.lines.len();
         for k in 1..=n {
             let i = if backwards { (start + n - k % n) % n } else { (start + k) % n };
             let i = if self.found.is_none() && k == 1 && !backwards { start } else { i };
-            if let Some(pos) = self.lines[i].to_lowercase().find(&needle) {
-                let col = self.lines[i][..pos.min(self.lines[i].len())].chars().count();
-                self.found = Some((i, col));
-                self.sel = Some((i, i));
-                if let Some(v) = self.visual.iter().position(|&(li, s, e)| li == i && col >= s && col <= e.max(s)) {
+            if let Some(range) = find_match(&self.lines[i], &needle) {
+                let selection = (TextPosition { line: i, byte: range.start }, TextPosition { line: i, byte: range.end });
+                self.found = Some(selection);
+                self.sel = Some(selection);
+                if let Some(v) = self.visual.iter().position(|&(li, s, e)| li == i && (s..e).contains(&range.start)) {
                     self.top = v.saturating_sub(5);
                 }
                 self.message.clear();
@@ -274,6 +315,30 @@ impl Viewer {
             }
         }
         self.message = format!("\"{}\" not found", self.find);
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (anchor, head) = self.sel?;
+        let (start, end) = (anchor.min(head), anchor.max(head));
+        if start == end {
+            return None;
+        }
+        if start.line == end.line {
+            return Some(self.lines[start.line][start.byte..end.byte].to_owned());
+        }
+        let first = &self.lines[start.line][start.byte..];
+        let last = &self.lines[end.line][..end.byte];
+        let middle = &self.lines[start.line + 1..end.line];
+        let capacity = first.len() + last.len() + middle.iter().map(String::len).sum::<usize>() + 2 * (end.line - start.line);
+        let mut text = String::with_capacity(capacity);
+        text.push_str(first);
+        for line in middle {
+            text.push_str("\r\n");
+            text.push_str(line);
+        }
+        text.push_str("\r\n");
+        text.push_str(last);
+        Some(text)
     }
 
     fn close(&mut self, ctx: &egui::Context) {
@@ -287,6 +352,7 @@ impl Viewer {
         let pal = &self.pal.clone();
         {
             let ctx = ui.ctx().clone();
+            let copy = !self.find_focus && !ctx.text_edit_focused() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.close(&ctx);
                 return;
@@ -315,6 +381,9 @@ impl Viewer {
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
             });
+            if copy && let Some(text) = self.selected_text() {
+                ctx.copy_text(text);
+            }
         }
     }
 
@@ -361,15 +430,8 @@ impl Viewer {
         if pressed(Key::F3) {
             self.find_next(mods.shift);
         }
-        if mods.ctrl && pressed(Key::A) {
-            self.sel = Some((0, self.lines.len().saturating_sub(1)));
-        }
-        if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
-            if let Some((a, b)) = self.sel {
-                let (a, b) = (a.min(b), a.max(b));
-                let text = self.lines[a..=b.min(self.lines.len() - 1)].join("\r\n");
-                ctx.copy_text(text);
-            }
+        if mods.ctrl && pressed(Key::A) && let Some(last) = self.lines.last() {
+            self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
         }
         if pressed(Key::F) && !mods.ctrl && self.mode == Mode::Image {
             self.fit = !self.fit;
@@ -457,39 +519,86 @@ impl Viewer {
         let total = self.visual.len();
         let content = self.scroll(ui, rect, rows, total, lh, pal);
         let inner = inner.intersect(content);
-        let resp = ui.interact(content, egui::Id::unique(("lister-text", self.id)), Sense::click_and_drag());
+        let resp = ui.interact(content, egui::Id::unique(("lister-text", self.id)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Text);
+        self.update_text_selection(ui, &resp, inner, &font, lh);
         let painter = ui.painter().with_clip_rect(inner);
         let sel = self.sel.map(|(a, b)| (a.min(b), a.max(b)));
         for r in 0..=rows {
             let vi = self.top + r;
-            let Some(&(li, s, e)) = self.visual.get(vi) else { break };
+            let Some(&(line, start, end)) = self.visual.get(vi) else { break };
             let y = inner.top() + r as f32 * lh;
-            if sel.is_some_and(|(a, b)| li >= a && li <= b) {
-                painter.rect_filled(Rect::from_min_size(pos2(inner.left(), y), vec2(inner.width(), lh)), 0.0, pal.cursor_fill);
-            }
-            let line: String = self.lines[li].chars().skip(s).take(e - s).collect();
-            if let Some((fl, fc)) = self.found {
-                if fl == li && fc >= s && fc < e.max(s + 1) {
-                    let x = inner.left() + (fc - s) as f32 * cw;
-                    let w = self.find.chars().count() as f32 * cw;
-                    painter.rect_filled(Rect::from_min_size(pos2(x, y), vec2(w, lh)), 1.0, Color32::from_rgb(0xFF, 0xD8, 0x4A));
-                }
-            }
-            painter.text(pos2(inner.left(), y), Align2::LEFT_TOP, line, font.clone(), pal.text);
-        }
-        // Line selection with the mouse.
-        if let Some(p) = resp.interact_pointer_pos() {
-            let vi = self.top + ((p.y - inner.top()) / lh).floor().max(0.0) as usize;
-            if let Some(&(li, _, _)) = self.visual.get(vi.min(total.saturating_sub(1))) {
-                if resp.drag_started() || resp.clicked() {
-                    self.sel = Some((li, li));
-                } else if resp.dragged() {
-                    if let Some((a, _)) = self.sel {
-                        self.sel = Some((a, li));
+            let text = &self.lines[line][start..end];
+            let galley = painter.layout_no_wrap(text.to_owned(), font.clone(), pal.text);
+            let row_start = TextPosition { line, byte: start };
+            let row_end = TextPosition { line, byte: end };
+            for (range, color, extend_newline) in [(sel, pal.cursor_fill, true), (self.found, Color32::from_rgb(0xFF, 0xD8, 0x4A), false)] {
+                if let Some((a, b)) = range && a <= row_end && b > row_start {
+                    let x = |byte| inner.left() + galley.pos_from_cursor(egui::text::CCursor::new(text[..byte - start].chars().count())).left();
+                    let left = x(a.max(row_start).byte);
+                    let newline = extend_newline && b.line > line && end == self.lines[line].len();
+                    let right = x(b.min(row_end).byte) + if newline { cw } else { 0.0 };
+                    if right > left {
+                        painter.rect_filled(Rect::from_min_max(pos2(left, y), pos2(right, y + lh)), 0.0, color);
                     }
                 }
             }
+            painter.galley(pos2(inner.left(), y), galley, pal.text);
         }
+    }
+
+    fn update_text_selection(&mut self, ui: &egui::Ui, resp: &egui::Response, inner: Rect, font: &FontId, lh: f32) {
+        let primary = PointerButton::Primary;
+        let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.button_pressed(primary));
+        let dragged = resp.dragged_by(primary) || resp.drag_stopped_by(primary);
+        let double_clicked = resp.double_clicked_by(primary);
+        if !pressed && !dragged && !double_clicked && !resp.clicked_by(primary) {
+            return;
+        }
+        let Some(pointer) = resp.interact_pointer_pos() else { return };
+        let Some(current) = self.text_position_at(ui, pointer, inner, font, lh, double_clicked) else { return };
+        if double_clicked {
+            self.sel = self.lines[current.line].split_word_bound_indices()
+                .find(|(s, word)| (*s..*s + word.len()).contains(&current.byte))
+                .map(|(byte, word)| (TextPosition { byte, ..current }, TextPosition { byte: byte + word.len(), ..current }));
+        } else if pressed || dragged {
+            let anchor = if pressed {
+                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                if origin == pointer { current } else { self.text_position_at(ui, origin, inner, font, lh, false).unwrap_or(current) }
+            } else {
+                self.sel.map_or(current, |(anchor, _)| anchor)
+            };
+            self.sel = Some((anchor, current));
+        } else {
+            self.sel = None;
+        }
+    }
+
+    fn text_position_at(&self, ui: &egui::Ui, pointer: egui::Pos2, inner: Rect, font: &FontId, lh: f32, word: bool) -> Option<TextPosition> {
+        let row = ((pointer.y - inner.top()).clamp(0.0, inner.height().max(0.0)) / lh) as usize;
+        let &(line, start, end) = self.visual.get((self.top + row).min(self.visual.len().saturating_sub(1)))?;
+        let text = &self.lines[line][start..end];
+        let galley = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), self.pal.text);
+        let mut byte = 0;
+        if let Some(row) = galley.rows.first() {
+            let x = pointer.x - inner.left() - row.pos.x;
+            if word && !(0.0..row.size.x).contains(&x) {
+                return None;
+            }
+            let mut column = row.char_at(x);
+            if word && row.x_offset(column) > x {
+                column.0 = column.0.saturating_sub(1);
+            }
+            byte = text.char_indices().nth(column.0).map_or(text.len(), |(byte, _)| byte);
+            if !word
+                && let Some((left, grapheme)) = text.grapheme_indices(true).take_while(|(left, _)| *left < byte).last()
+                && byte < left + grapheme.len()
+            {
+                let right = left + grapheme.len();
+                let x_at = |byte| row.x_offset(egui::text::CharIndex(text[..byte].chars().count()));
+                byte = if x < (x_at(left) + x_at(right)) / 2.0 { left } else { right };
+            }
+        }
+        Some(TextPosition { line, byte: start + byte })
     }
 
     fn scroll(&mut self, ui: &mut egui::Ui, rect: Rect, rows: usize, total: usize, lh: f32, pal: &Palette) -> Rect {
@@ -605,11 +714,110 @@ impl Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Modifiers, RawInput};
+
+    fn frame(viewer: &mut Viewer, ctx: &egui::Context, screen: Rect, scale: f32, events: Vec<Event>) -> egui::FullOutput {
+        let mut input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+        let mut output = ctx.run_ui(input, |ui| viewer.ui(ui));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn char_position(frame: &egui::FullOutput, text: &str, chars: usize) -> egui::Pos2 {
+        let shape = frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t),
+            _ => None,
+        }).unwrap();
+        let cursor = shape.galley.pos_from_cursor(egui::text::CCursor::new(chars));
+        shape.pos + cursor.center().to_vec2()
+    }
+
+    fn mouse_button(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    fn key_press(key: Key, modifiers: Modifiers) -> Vec<Event> {
+        [true, false].into_iter().map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }).collect()
+    }
+
+    #[test]
+    fn lister_selects_partial_lines_and_unicode_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        let first = "alpha Привет delta";
+        let second = "\tline TWO end";
+        std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
+        let ctx = egui::Context::default();
+        let pal = Palette::light();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, pal.clone());
+        viewer.wrap = false;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(580.0, 340.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.5, events);
+        let output = draw(&mut viewer, vec![]);
+        let a = char_position(&output, first, 2);
+        let b = char_position(&output, second, 7);
+
+        for (start, end) in [(a, b), (b, a)] {
+            draw(&mut viewer, vec![Event::PointerMoved(start), mouse_button(start, true)]);
+            draw(&mut viewer, vec![Event::PointerMoved(end)]);
+            let selected = draw(&mut viewer, vec![mouse_button(end, false)]);
+            let expected = "pha Привет delta\r\n\tline T";
+            assert_eq!(viewer.selected_text().as_deref(), Some(expected));
+            assert!(selected.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == pal.cursor_fill && (r.rect.left() - a.x).abs() < 0.7 && r.rect.y_range().contains(a.y))));
+            assert!(selected.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == pal.cursor_fill && (r.rect.right() - b.x).abs() < 0.7 && r.rect.y_range().contains(b.y))));
+            let copied = draw(&mut viewer, vec![Event::Copy]);
+            assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == expected)));
+        }
+        draw(&mut viewer, vec![Event::PointerMoved(a), mouse_button(a, true), Event::PointerMoved(b)]);
+        draw(&mut viewer, vec![mouse_button(b, false)]);
+        assert_eq!(viewer.selected_text().as_deref(), Some("pha Привет delta\r\n\tline T"));
+
+        let word = char_position(&output, first, 9);
+        for _ in 0..2 {
+            draw(&mut viewer, vec![Event::PointerMoved(word), mouse_button(word, true)]);
+            draw(&mut viewer, vec![mouse_button(word, false)]);
+        }
+        assert_eq!(viewer.selected_text().as_deref(), Some("Привет"));
+
+        let copied = draw(&mut viewer, [Event::ModifiersChanged(Modifiers::CTRL)].into_iter().chain(key_press(Key::A, Modifiers::CTRL)).chain([Event::Copy]).collect());
+        let expected = format!("{first}\r\n{second}\r\n");
+        assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text == &expected)));
+    }
+
+    #[test]
+    fn lister_copies_across_visual_wraps_without_adding_newlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wrapped.txt");
+        let text: String = (0..12).map(|i| format!("e\u{301}🧪 alpha{i:02} ")).collect();
+        std::fs::write(&path, &text).unwrap();
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, Palette::light());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(450.0, 340.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 2.0, events);
+        let output = draw(&mut viewer, vec![]);
+        let (_, start, wrap_at) = viewer.visual[0];
+        let (_, next_start, next_end) = viewer.visual[1];
+        assert_eq!(wrap_at, next_start);
+        let first = &text[start..wrap_at];
+        let second = &text[next_start..next_end];
+        let point = char_position(&output, first, 2);
+        let stop = second.grapheme_indices(true).nth(5).unwrap().0;
+        let last = char_position(&output, second, second[..stop].chars().count());
+        draw(&mut viewer, vec![Event::PointerMoved(point), mouse_button(point, true)]);
+        draw(&mut viewer, vec![Event::PointerMoved(last)]);
+        draw(&mut viewer, vec![mouse_button(last, false)]);
+
+        let end = next_start + stop;
+        assert_eq!(viewer.selected_text().as_deref(), Some(&text["e\u{301}".len()..end]));
+        let line = "İ 🧪 Привет";
+        assert_eq!(&line[find_match(line, "привет").unwrap()], "Привет");
+    }
 
     #[test]
     fn lister_scrollbar_drags_text_and_hex_without_selecting_lines() {
-        use egui::{Event, Modifiers, PointerButton, RawInput, ViewportId};
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preview.txt");
         std::fs::write(&path, "A line in the file\n".repeat(1_000)).unwrap();
@@ -620,18 +828,11 @@ mod tests {
             let ctx = egui::Context::default();
             let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), pal.clone());
             viewer.mode = mode;
-            viewer.sel = Some((1, 3));
-            let frame = |viewer: &mut Viewer, events| {
-                let mut input = RawInput { screen_rect: Some(screen), events, ..Default::default() };
-                input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
-                let mut output = ctx.run_ui(input, |ui| viewer.ui(ui));
-                output.textures_delta.clear();
-                output
-            };
-            let key = |key| {
-                [true, false].into_iter().map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE }).collect()
-            };
-            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let selection = Some((TextPosition { line: 1, byte: 0 }, TextPosition { line: 3, byte: 2 }));
+            viewer.sel = selection;
+            let frame = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, scale, events);
+            let key = |key| key_press(key, Modifiers::NONE);
+            let button = mouse_button;
 
             frame(&mut viewer, key(Key::End));
             let last = viewer.top;
@@ -660,7 +861,7 @@ mod tests {
             frame(&mut viewer, vec![Event::PointerMoved(outside)]);
             assert_eq!(viewer.top, last);
             frame(&mut viewer, vec![button(outside, false)]);
-            assert_eq!(viewer.sel, Some((1, 3)));
+            assert_eq!(viewer.sel, selection);
 
             let wheel_at = track.center();
             frame(&mut viewer, vec![

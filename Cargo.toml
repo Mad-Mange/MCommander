@@ -18,6 +18,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "ico", "webp", "tiff"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 encoding_rs = "0.8"
+unicode-segmentation = "1"
 regex = "1"
 notify = { version = "8", default-features = false }
 sha2 = "0.10"
