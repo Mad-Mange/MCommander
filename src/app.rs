@@ -1227,6 +1227,8 @@ impl App {
         let mut escape = false;
         let quick_open = self.quick.is_some();
         let cmd_active = self.cmd_active;
+        let cmdline_visible = self.cfg.show_cmdline;
+        let mut typing_into_cmdline = !kc.cmdline_empty || cmd_active;
 
         ctx.input_mut(|i| {
             i.events.retain(|ev| match ev {
@@ -1293,6 +1295,9 @@ impl App {
                         return false;
                     }
                     if let Some(c) = map_key(key, *m, kc) {
+                        if cmdline_visible && typing_into_cmdline && (c == Cmd::SelectAll || key == Key::Delete) {
+                            return true;
+                        }
                         if c == Cmd::FocusCmdLine && !letters_mode {
                             return true;
                         }
@@ -1317,7 +1322,6 @@ impl App {
                         quick_chars.push_str(t);
                         return false;
                     }
-                    let typing_into_cmdline = !kc.cmdline_empty || cmd_active;
                     if letters_mode && !typing_into_cmdline && !quick_chars.is_empty() {
                         quick_chars.push_str(t);
                         return false;
@@ -1331,6 +1335,11 @@ impl App {
                     if !quick_chars.is_empty() && qs_mode == QuickSearchMode::CtrlAlt {
                         return false;
                     }
+                    typing_into_cmdline |= !t.is_empty();
+                    true
+                }
+                Event::Paste(text) => {
+                    typing_into_cmdline |= !text.is_empty();
                     true
                 }
                 _ => true,

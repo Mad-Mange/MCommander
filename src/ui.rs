@@ -373,22 +373,22 @@ fn command_line_menu(ui: &mut Ui, can_undo: bool, selected: bool, has_text: bool
     use egui::{Event, Modifiers};
 
     let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    let mut action = ui.add_enabled(can_undo, egui::Button::new("Undo")).clicked().then(|| key(Key::Z, Modifiers::COMMAND));
+    let mut action = ui.add_enabled(can_undo, egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked().then(|| key(Key::Z, Modifiers::COMMAND));
     ui.separator();
-    if ui.add_enabled(selected, egui::Button::new("Cut")).clicked() {
+    if ui.add_enabled(selected, egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
         action = Some(Event::Cut);
     }
-    if ui.add_enabled(selected, egui::Button::new("Copy")).clicked() {
+    if ui.add_enabled(selected, egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
         action = Some(Event::Copy);
     }
-    if ui.add_enabled(crate::win::clipboard_has_text(), egui::Button::new("Paste")).clicked() {
+    if ui.add_enabled(crate::win::clipboard_has_text(), egui::Button::new("Paste").shortcut_text("Ctrl+V")).clicked() {
         action = crate::win::clipboard_text().map(|text| Event::Paste(text.replace("\r\n", "\n")));
     }
-    if ui.add_enabled(selected, egui::Button::new("Delete")).clicked() {
+    if ui.add_enabled(selected, egui::Button::new("Delete").shortcut_text("Del")).clicked() {
         action = Some(key(Key::Delete, Modifiers::NONE));
     }
     ui.separator();
-    if ui.add_enabled(has_text, egui::Button::new("Select All")).clicked() {
+    if ui.add_enabled(has_text, egui::Button::new("Select All").shortcut_text("Ctrl+A")).clicked() {
         action = Some(key(Key::A, Modifiers::COMMAND));
     }
     if action.is_some() {
@@ -3181,8 +3181,10 @@ mod tests {
         let current_selection = || egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
 
         let frame = right_click(&mut app);
-        for label in ["Undo", "Cut", "Copy", "Paste", "Delete", "Select All"] {
-            dialog_label(&frame, label);
+        for (label, shortcut) in [("Undo", "Ctrl+Z"), ("Cut", "Ctrl+X"), ("Copy", "Ctrl+C"), ("Paste", "Ctrl+V"), ("Delete", "Del"), ("Select All", "Ctrl+A")] {
+            let item = dialog_label(&frame, label);
+            let hint = dialog_label(&frame, shortcut);
+            assert!(hint.x > item.x && (hint.y - item.y).abs() < 1.0);
         }
         assert_eq!(current_selection(), selection);
         let copied = click_item(&mut app, &frame, "Copy");
@@ -3218,6 +3220,49 @@ mod tests {
         ctx.data_mut(|data| data.insert_temp(id.with("context-edit"), Some((Some(word), Event::Paste("вставка".into())))));
         render(&mut app, vec![]);
         assert_eq!(app.cmdline, "echo вставка");
+    }
+
+    #[test]
+    fn ctrl_a_selects_the_command_text_when_editing_and_files_when_idle() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), b"test").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let ctrl_a = || [true, false].map(|pressed| Event::Key { key: Key::A, physical_key: Some(Key::A), pressed, repeat: false, modifiers });
+        let files_selected = |app: &App| app.atab().entries.iter().any(|entry| entry.selected);
+        let id = egui::Id::unique("cmdline");
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, ctrl_a().into());
+        assert!(files_selected(&app));
+        app.exec(&ctx, Cmd::UnselectAll);
+
+        for same_frame in [false, true] {
+            let text = Event::Text("echo Привет".into());
+            let mut keys = ctrl_a().to_vec();
+            if same_frame {
+                keys.insert(0, text);
+            } else {
+                draw_frame(&mut app, &ctx, vec![text]);
+            }
+            draw_frame(&mut app, &ctx, keys);
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            assert_eq!(state.cursor.char_range().unwrap().slice_str(&app.cmdline), "echo Привет");
+            assert!(!files_selected(&app));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+
+        let pos = ctx.read_response(id).unwrap().rect.center();
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(pos, pressed, Modifiers::NONE));
+        }
+        assert!(app.cmd_active);
+        draw_frame(&mut app, &ctx, ctrl_a().into());
+        assert!(!files_selected(&app));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+        assert!(app.dialog.is_none());
+        assert!(app.jobs.is_empty());
     }
 
     #[test]
