@@ -3213,6 +3213,45 @@ mod tests {
     }
 
     #[test]
+    fn divider_menu_applies_and_saves_split_and_updates_vertical_bar_action() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.show_middle_bar = false;
+        let open_menu = |app: &mut App| {
+            draw_frame(app, &ctx, vec![]);
+            let [left, right] = app.panel_rects;
+            let pos = pos2((left.right() + right.left()) * 0.5, left.bottom() - 24.0);
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+
+        open_menu(&mut app);
+        let popup = app.popup.as_ref().unwrap();
+        let labels: Vec<_> = popup.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["20/80", "30/70", "40/60", "50/50", "60/40", "70/30", "80/20", "",
+            "Change vertical button bar...", "Show vertical button bar"]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        draw_frame(&mut app, &ctx, vec![]);
+        let [left, right] = app.panel_rects;
+        assert!((left.width() - 0.2 * (left.width() + right.width())).abs() <= 0.5);
+        assert_eq!(crate::config::Config::load(app.cfg.file.clone()).divider, 0.2);
+
+        open_menu(&mut app);
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowUp));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.cfg.show_middle_bar);
+        open_menu(&mut app);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.items[6].label, "80/20");
+        assert_eq!(popup.items.last().unwrap().label, "Hide vertical button bar");
+    }
+
+    #[test]
     fn panel_header_menu_switches_only_the_clicked_panels_view() {
         use egui::{Event, Modifiers, PointerButton};
 

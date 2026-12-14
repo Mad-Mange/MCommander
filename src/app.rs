@@ -2316,6 +2316,10 @@ impl App {
                 *flag = !*flag;
                 self.save_config();
             }
+            SetPanelSplit(percent) => {
+                self.cfg.divider = f32::from(percent) / 100.0;
+                self.save_config();
+            }
             MenuOpen(i) => {
                 let i = i % crate::commands::MENU_COUNT;
                 self.menu_focus = Some(i);

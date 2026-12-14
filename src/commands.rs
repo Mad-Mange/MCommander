@@ -151,6 +151,8 @@ pub enum Cmd {
     DeleteBarButton(crate::buttonbar::BarKind, usize),
     /// Show or hide a button bar.
     ToggleBar(crate::buttonbar::BarKind),
+    /// Set the left file panel's share of the available width, in percent.
+    SetPanelSplit(u8),
     /// Open main menu number n (0 = Files ... 7 = Help) as a keyboard menu.
     MenuOpen(usize),
 }

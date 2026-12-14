@@ -288,10 +288,21 @@ impl App {
             items.push(PopupItem { label: "Change...".into(), detail: String::new(), cmd: Some(Cmd::EditBarButton(kind, i)) });
             items.push(PopupItem { label: "Delete".into(), detail: String::new(), cmd: Some(Cmd::DeleteBarButton(kind, i)) });
             items.push(PopupItem { label: String::new(), detail: String::new(), cmd: None });
+        } else if kind == BarKind::Vertical {
+            items.extend((20..=80).step_by(10).map(|left| PopupItem {
+                label: format!("{left}/{}", 100 - left),
+                detail: String::new(),
+                cmd: Some(Cmd::SetPanelSplit(left)),
+            }));
+            items.push(PopupItem { label: String::new(), detail: String::new(), cmd: None });
         }
-        let what = if kind == BarKind::Main { "button bar" } else { "vertical button bar" };
+        let (what, visible) = match kind {
+            BarKind::Main => ("button bar", self.cfg.show_toolbar),
+            BarKind::Vertical => ("vertical button bar", self.cfg.show_middle_bar),
+        };
+        let action = if visible { "Hide" } else { "Show" };
         items.push(PopupItem { label: format!("Change {what}..."), detail: String::new(), cmd: Some(Cmd::ConfigureBar(kind)) });
-        items.push(PopupItem { label: format!("Hide {what}"), detail: String::new(), cmd: Some(Cmd::ToggleBar(kind)) });
+        items.push(PopupItem { label: format!("{action} {what}"), detail: String::new(), cmd: Some(Cmd::ToggleBar(kind)) });
         self.open_popup_at(items, at);
     }
 }
@@ -442,7 +453,7 @@ pub fn draw_vertical(app: &mut App, ui: &mut Ui, rect: Rect, top: f32) {
     }
 }
 
-/// Right-click on the panel divider: the vertical bar's menu.
+/// Right-click on the panel divider: split presets and vertical bar actions.
 pub fn vertical_bar_menu(app: &mut App, at: Pos2) {
     app.bar_menu(BarKind::Vertical, None, at);
 }
