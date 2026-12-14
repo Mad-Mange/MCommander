@@ -3293,17 +3293,20 @@ mod tests {
         assert_eq!(app.cmdline, "echo Привет");
         assert!(!command_line_menu_open(&ctx));
 
-        let shift_f10 = [true, false].map(|pressed| Event::Key {
-            key: Key::F10, physical_key: Some(Key::F10), pressed, repeat: false, modifiers: Modifiers::SHIFT,
-        });
-        render(&mut app, shift_f10.into());
-        render(&mut app, vec![]);
-        assert!(command_line_menu_open(&ctx));
-        render(&mut app, dialog_key(Key::Escape));
-        assert!(!command_line_menu_open(&ctx));
-        assert!(ctx.memory(|m| m.has_focus(id)));
-        assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
-        assert_eq!(app.cmdline, "echo Привет");
+        for key in [Key::Menu, Key::F10] {
+            let shifted = [true, false].map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::SHIFT,
+            });
+            render(&mut app, shifted.into());
+            render(&mut app, vec![]);
+            assert!(command_line_menu_open(&ctx));
+            assert!(app.popup.is_none());
+            render(&mut app, dialog_key(Key::Escape));
+            assert!(!command_line_menu_open(&ctx));
+            assert!(ctx.memory(|m| m.has_focus(id)));
+            assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
+            assert_eq!(app.cmdline, "echo Привет");
+        }
     }
 
     #[test]

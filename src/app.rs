@@ -1296,7 +1296,7 @@ impl App {
                         return false;
                     }
                     if let Some(c) = map_key(key, *m, kc) {
-                        if c == Cmd::ContextMenu {
+                        if matches!(c, Cmd::ContextMenu { .. }) {
                             if cmdline_visible && typing_into_cmdline {
                                 open_cmdline_menu |= !repeat;
                                 return false;
@@ -1429,7 +1429,7 @@ impl App {
         ctx.input_mut(|i| {
             let mods = i.modifiers;
             i.events.retain(|ev| match ev {
-                Event::Key { key, pressed: true, modifiers: m, .. } => {
+                Event::Key { key, pressed: true, repeat, modifiers: m, .. } => {
                     let (none, shift, alt) = (!m.any(), m.shift_only(), m.alt && !m.ctrl && !m.shift);
                     let action = match key {
                         Key::ArrowUp if none && quick_open => A::QuickStep(-1),
@@ -1462,7 +1462,7 @@ impl App {
                         Key::F6 if shift => A::Rename,
                         Key::F7 if none => A::MkDir,
                         Key::F2 if none => A::Reload,
-                        Key::Menu if none && !editing_command => A::ContextMenu { at: None, extended: false },
+                        Key::Menu if (none || shift) && !editing_command => A::ContextMenu { at: None, extended: shift },
                         Key::F10 if shift && !editing_command => A::ContextMenu { at: None, extended: true },
                         _ => {
                             // Ctrl+Alt+letter / Alt+letter quick search, as in the panels.
@@ -1480,7 +1480,9 @@ impl App {
                             }
                         }
                     };
-                    actions.push(action);
+                    if !*repeat || !matches!(action, A::ContextMenu { .. }) {
+                        actions.push(action);
+                    }
                     false
                 }
                 Event::Text(text) => {
@@ -2260,7 +2262,7 @@ impl App {
                     _ => self.toast("No files on the clipboard"),
                 }
             }
-            ContextMenu => self.open_context_menu(None, false, win::shift_down()),
+            ContextMenu { extended } => self.open_context_menu(None, false, extended),
             PointerContextMenu { at, background, extended } => self.open_context_menu(Some(at), background, extended),
             OpenTerminal => {
                 if let Some(dir) = self.atab().loc.host_dir() {
@@ -3640,6 +3642,48 @@ pub fn setup_font_style(ctx: &egui::Context, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_context_menu_uses_press_modifiers_in_the_panel_and_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), separate_tree: 1, ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+
+        for tree_focus in [false, true] {
+            app.tree_focus = tree_focus;
+            for (key, modifiers, extended) in [
+                (Key::Menu, Modifiers::NONE, false),
+                (Key::Menu, Modifiers::SHIFT, true),
+                (Key::F10, Modifiers::SHIFT, true),
+            ] {
+                let key_event = |pressed| Event::Key {
+                    key, physical_key: Some(key), pressed, repeat: false, modifiers: if pressed { modifiers } else { Modifiers::NONE },
+                };
+                let events = vec![
+                    Event::ModifiersChanged(modifiers),
+                    key_event(true),
+                    key_event(true),
+                    Event::ModifiersChanged(Modifiers::NONE),
+                    key_event(false),
+                ];
+                ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| {
+                    app.handle_input(&ctx, &[]);
+                }).textures_delta.clear();
+
+                if tree_focus {
+                    assert_eq!(std::mem::take(&mut app.tree_actions), [TreeAction::ContextMenu { at: None, extended }]);
+                    assert!(app.pending.is_empty());
+                } else {
+                    assert_eq!(std::mem::take(&mut app.pending), [Cmd::ContextMenu { extended }]);
+                    assert!(app.tree_actions.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn open_drive_menu_updates_when_an_inactive_drive_is_loaded() {
