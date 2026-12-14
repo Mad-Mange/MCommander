@@ -1282,8 +1282,17 @@ impl App {
         win::PANEL_KEYS.store(file_keys, Ordering::Relaxed);
 
         let in_tree = panel_mode && self.focused_tree().is_some();
+        let history_input_allowed = ctx.input(|i| i.focused)
+            && !self.drag.as_ref().is_some_and(|drag| drag.active);
         for &rk in raw_keys {
             if !panel_mode {
+                continue;
+            }
+            if matches!(rk, win::RawKey::BROWSER_BACK | win::RawKey::BROWSER_FORWARD) {
+                if history_input_allowed {
+                    self.quick = None;
+                    self.pending.push(if rk == win::RawKey::BROWSER_BACK { Cmd::HistoryBack } else { Cmd::HistoryForward });
+                }
                 continue;
             }
             let shift_delete = file_keys && rk.is_shift_delete();
@@ -1429,6 +1438,9 @@ impl App {
                         return false;
                     }
                     if let Some(c) = map_key(key, *m, kc) {
+                        if matches!(key, Key::BrowserBack | Key::BrowserForward) && (*repeat || !history_input_allowed) {
+                            return false;
+                        }
                         if let Cmd::ContextMenu { extended } = c {
                             if *repeat {
                                 return false;
@@ -1457,6 +1469,13 @@ impl App {
                         return false;
                     }
                     true
+                }
+                Event::PointerButton { button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2), pressed, .. } => {
+                    if !pressed && history_input_allowed {
+                        close_quick = true;
+                        cmds.push(if *button == egui::PointerButton::Extra1 { Cmd::HistoryBack } else { Cmd::HistoryForward });
+                    }
+                    false
                 }
                 Event::Text(t) => {
                     if eat_space && t == " " {

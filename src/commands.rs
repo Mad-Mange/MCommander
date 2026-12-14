@@ -388,6 +388,8 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::ArrowDown if ctrl => CmdHistory,
         Key::ArrowLeft if alt => HistoryBack,
         Key::ArrowRight if alt => HistoryForward,
+        Key::BrowserBack if none => HistoryBack,
+        Key::BrowserForward if none => HistoryForward,
         Key::ArrowDown if alt => HistoryMenu,
         Key::Insert if none => Select,
         Key::Space if none && empty => SelectSpace,

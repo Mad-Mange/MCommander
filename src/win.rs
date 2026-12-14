@@ -26,8 +26,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_ADD, VK_APPS, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
+    GetKeyState, VK_ADD, VK_APPS, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
 };
 use windows::Win32::UI::Shell::{
     DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
@@ -35,8 +36,8 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
-    WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
+    WM_APPCOMMAND, WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
     WM_MEASUREITEM, WM_MENUCHAR, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 use windows::core::PCWSTR;
@@ -567,6 +568,8 @@ pub struct RawKey {
 
 impl RawKey {
     pub(crate) const MENU_TOGGLE: Self = Self { vk: VK_MENU.0, ctrl: false, shift: false, alt: false };
+    pub(crate) const BROWSER_BACK: Self = Self { vk: VK_BROWSER_BACK.0, ctrl: false, shift: false, alt: false };
+    pub(crate) const BROWSER_FORWARD: Self = Self { vk: VK_BROWSER_FORWARD.0, ctrl: false, shift: false, alt: false };
 
     pub fn is_shift_delete(self) -> bool {
         self.vk == VK_DELETE.0 && self.shift && !self.ctrl && !self.alt
@@ -602,6 +605,17 @@ pub fn shift_down() -> bool {
     down(VK_SHIFT.0)
 }
 
+fn browser_app_command(lparam: LPARAM) -> Option<RawKey> {
+    let command = (lparam.0 as u32 >> 16) & !FAPPCOMMAND_MASK;
+    if command == APPCOMMAND_BROWSER_BACKWARD.0 {
+        Some(RawKey::BROWSER_BACK)
+    } else if command == APPCOMMAND_BROWSER_FORWARD.0 {
+        Some(RawKey::BROWSER_FORWARD)
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -617,6 +631,16 @@ unsafe extern "system" fn subclass_proc(
         }
     }
     match msg {
+        WM_APPCOMMAND => {
+            // Some mouse drivers send this directly instead of an XBUTTON event.
+            if let Some(key) = browser_app_command(lparam) {
+                push_raw_key(key);
+                if let Some(ctx) = EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+                return LRESULT(1);
+            }
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             SWALLOW_CHAR.store(false, Ordering::Relaxed);
             let vk = wparam.0 as u16;
@@ -1235,6 +1259,15 @@ mod tests {
         let mut exit_code = 0;
         unsafe { GetExitCodeProcess(handle, &mut exit_code) }.unwrap();
         assert_eq!(exit_code, 0);
+    }
+
+    #[test]
+    fn browser_app_command_decodes_both_directions_and_ignores_other_commands() {
+        use windows::Win32::UI::WindowsAndMessaging::FAPPCOMMAND_MOUSE;
+        let message = |command: u32| LPARAM(((command | FAPPCOMMAND_MOUSE) << 16 | 0x0008) as isize);
+        assert_eq!(browser_app_command(message(APPCOMMAND_BROWSER_BACKWARD.0)), Some(RawKey::BROWSER_BACK));
+        assert_eq!(browser_app_command(message(APPCOMMAND_BROWSER_FORWARD.0)), Some(RawKey::BROWSER_FORWARD));
+        assert_eq!(browser_app_command(message(3)), None);
     }
 
     #[test]

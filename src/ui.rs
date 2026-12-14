@@ -3300,6 +3300,51 @@ mod tests {
     }
 
     #[test]
+    fn mouse_back_and_forward_walk_the_active_tabs_folder_history() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = first.join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for side in [Side::Left, Side::Right] {
+            app.go(side, Location::fs(&first), None);
+            app.go(side, Location::fs(&second), None);
+        }
+        for (side, other) in [(Side::Left, Side::Right), (Side::Right, Side::Left)] {
+            app.active = side;
+            draw_frame(&mut app, &ctx, vec![]);
+            let pos = app.list_rects[other.index()].center();
+            let button_event = |button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            let click = |app: &mut App, button| {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), button_event(button, true), button_event(button, false)]);
+            };
+
+            draw_frame(&mut app, &ctx, vec![Event::PointerMoved(pos), button_event(PointerButton::Extra1, true)]);
+            assert_eq!(app.atab().loc, Location::fs(&second));
+            draw_frame(&mut app, &ctx, vec![button_event(PointerButton::Extra1, false)]);
+            assert_eq!(app.atab().loc, Location::fs(&first));
+            assert_eq!(app.atab().cursor_entry().unwrap().name, "second");
+            assert_eq!(app.tab(other).loc, Location::fs(&second));
+            click(&mut app, PointerButton::Extra1);
+            click(&mut app, PointerButton::Extra1);
+            assert_eq!(app.atab().loc, Location::fs(dir.path()));
+            click(&mut app, PointerButton::Extra2);
+            assert_eq!(app.atab().loc, Location::fs(&first));
+            draw_frame(&mut app, &ctx, dialog_key(Key::BrowserForward));
+            assert_eq!(app.atab().loc, Location::fs(&second));
+            click(&mut app, PointerButton::Extra2);
+            assert_eq!(app.atab().loc, Location::fs(&second));
+
+            app.error("Modal");
+            click(&mut app, PointerButton::Extra1);
+            assert_eq!(app.atab().loc, Location::fs(&second));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+    }
+
+    #[test]
     fn command_line_cd_opens_a_unc_computer_in_the_active_panel() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _ctx) = test_app(dir.path(), ViewMode::Brief);
