@@ -75,6 +75,14 @@ pub struct PopupItem {
     pub cmd: Option<Cmd>,
 }
 
+impl PopupItem {
+    fn drive(side: Side, letter: char, extra: Option<&DriveExtra>) -> Self {
+        let label = extra.and_then(|e| e.label.as_deref()).unwrap_or_default();
+        let detail = extra.and_then(|e| e.space).map(|(free, _)| format!("{} free", crate::format::kilo(free))).unwrap_or_default();
+        Self { label: format!("{}:  {label}", letter.to_ascii_lowercase()), detail, cmd: Some(Cmd::GotoDrive(side, letter)) }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PopupPlacement {
     Point(Pos2),
@@ -850,7 +858,14 @@ impl App {
                     }
                 }
                 BgMsg::DriveInfo { letter, label, space } => {
-                    self.drive_extra.insert(letter, DriveExtra { label, space });
+                    let extra = DriveExtra { label, space };
+                    if let Some(popup) = &mut self.popup
+                        && let PopupPlacement::Drive(side) = popup.placement
+                        && let Some(item) = popup.items.iter_mut().find(|item| item.cmd == Some(Cmd::GotoDrive(side, letter)))
+                    {
+                        *item = PopupItem::drive(side, letter, Some(&extra));
+                    }
+                    self.drive_extra.insert(letter, extra);
                 }
                 BgMsg::Occupied { bytes, files, dirs } => {
                     if let Some(Dialog::Occupied { result, .. }) = &mut self.dialog {
@@ -2701,14 +2716,7 @@ impl App {
         let items: Vec<PopupItem> = self
             .drives
             .iter()
-            .map(|d| {
-                let extra = self.drive_extra.get(&d.letter).cloned().unwrap_or_default();
-                PopupItem {
-                    label: format!("{}:  {}", d.letter.to_ascii_lowercase(), extra.label.unwrap_or_default()),
-                    detail: extra.space.map(|(f, _)| format!("{} free", crate::format::kilo(f))).unwrap_or_default(),
-                    cmd: Some(Cmd::GotoDrive(side, d.letter)),
-                }
-            })
+            .map(|d| PopupItem::drive(side, d.letter, self.drive_extra.get(&d.letter)))
             .collect();
         for d in self.drives.clone() {
             self.request_drive_info(d.letter);
@@ -3415,6 +3423,37 @@ pub fn setup_font_style(ctx: &egui::Context, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_drive_menu_updates_when_an_inactive_drive_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        app.drives = ['D', 'E'].map(|letter| win::DriveInfo { letter, kind: win::DriveKind::Fixed }).to_vec();
+        app.tab_mut(Side::Left).loc = Location::Fs(r"D:\folder".into());
+        // Simulate requests still in flight at the moment the popup opens.
+        app.drive_requested.extend(['D', 'E'].map(|letter| (letter, Instant::now())));
+        app.open_drive_menu(Side::Left);
+        let popup = app.popup.as_ref().unwrap();
+        let opened = popup.opened;
+        assert_eq!(popup.sel, 0);
+        assert_eq!(popup.items[1].label.trim_end(), "e:");
+
+        app.bg_tx.send(BgMsg::DriveInfo { letter: 'E', label: Some("Works".into()), space: Some((1024, 4096)) }).unwrap();
+        app.poll_background(&ctx);
+
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.opened, opened);
+        assert_eq!(popup.sel, 0);
+        assert_eq!(popup.items[1].label, "e:  Works");
+        assert_eq!(popup.items[1].detail, "1 k free");
+        assert_eq!(popup.items[1].cmd, Some(Cmd::GotoDrive(Side::Left, 'E')));
+        assert_eq!(app.atab().loc.drive_letter(), Some('D'));
+    }
 
     #[test]
     fn native_shift_delete_opens_permanent_confirmation_in_the_file_panel() {

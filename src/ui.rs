@@ -24,6 +24,8 @@ const FILE_ICON_W: f32 = 16.0;
 const FILE_ICON_INSET: f32 = 3.0;
 const FILE_NAME_PAD: f32 = 4.0;
 const FILE_NAME_INSET: f32 = FILE_ICON_INSET + FILE_ICON_W + FILE_NAME_PAD;
+const DRIVE_ICON_SIZE: f32 = 16.0;
+const DRIVE_MENU_ICON_COLUMN: f32 = DRIVE_ICON_SIZE + 6.0;
 /// Gap between a separate tree and what is beside it (drag to resize).
 const TREE_SPLIT: f32 = 5.0;
 
@@ -406,6 +408,14 @@ fn tree_splitter(app: &mut App, ui: &mut Ui, rect: Rect, id: usize) {
     }
 }
 
+fn paint_drive_icon(icons: &mut crate::icons::IconCache, painter: &egui::Painter, letter: char, rect: Rect, color: Color32) {
+    if let Some(tex) = icons.for_drive(letter) {
+        painter.image(tex, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    } else {
+        paint_icons::paint(painter, rect, Icon::File, color);
+    }
+}
+
 fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let pal = app.pal.clone();
     ui.painter().rect_filled(rect, 0.0, pal.bar);
@@ -423,13 +433,8 @@ fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 2.0, pal.hover);
         }
-        let icon_r = Rect::from_min_size(pos2(r.left() + 3.0, r.center().y - 8.0), vec2(16.0, 16.0));
-        match app.icons.for_drive(d.letter) {
-            Some(tex) => {
-                ui.painter().image(tex, icon_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            }
-            None => paint_icons::paint(ui.painter(), icon_r, Icon::File, pal.text),
-        }
+        let icon_r = Rect::from_min_size(pos2(r.left() + 3.0, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
+        paint_drive_icon(&mut app.icons, ui.painter(), d.letter, icon_r, pal.text);
         ui.painter().text(pos2(icon_r.right() + 5.0, r.center().y), Align2::LEFT_CENTER, label, font(app), pal.text);
         if resp.clicked() {
             app.pending.push(Cmd::GotoDrive(side, d.letter));
@@ -1890,6 +1895,8 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let margin = frame.total_margin().sum();
     let row_h = app_row_height(&fnt);
     let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
+    let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
+    let icon_column = if drive_menu { DRIVE_MENU_ICON_COLUMN } else { 0.0 };
     let anchor = match popup.placement {
         PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
         PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline")),
@@ -1901,7 +1908,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         let measure = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), fnt.clone(), pal.text)).size().x;
         let label_w = popup.items.iter().map(|i| measure(&i.label)).fold(0.0, f32::max);
         let detail_w = popup.items.iter().map(|i| measure(&i.detail)).fold(0.0, f32::max);
-        (label_w + detail_w + 48.0).clamp(200.0, (screen.width() - 20.0).max(200.0))
+        (label_w + detail_w + icon_column + 48.0).clamp(200.0, (screen.width() - 20.0).max(200.0))
     }.min((screen.width() - margin.x).max(1.0));
 
     let mut render_items = |ui: &mut Ui, max_h: f32| {
@@ -1926,7 +1933,12 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                     }
                 }
                 let color = if item.cmd.is_some() { pal.text } else { pal.text_dim };
-                ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, &item.label, fnt.clone(), color);
+                let left = r.left() + 8.0;
+                if drive_menu && let Some(Cmd::GotoDrive(_, letter)) = item.cmd {
+                    let icon_r = Rect::from_min_size(pos2(left, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
+                    paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color);
+                }
+                ui.painter().text(pos2(left + icon_column, r.center().y), Align2::LEFT_CENTER, &item.label, fnt.clone(), color);
                 if !item.detail.is_empty() {
                     ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, &item.detail, fnt.clone(), color);
                 }
