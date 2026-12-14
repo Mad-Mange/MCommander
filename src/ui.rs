@@ -2395,6 +2395,49 @@ mod tests {
     }
 
     #[test]
+    fn pack_dialog_resolves_the_archive_name_from_the_source_panel() {
+        use crate::dialogs::Dialog;
+        use std::io::Read;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("other panel");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(dir.path().join("sample.txt"), b"Pack contents").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&target_dir), None);
+        app.active = Side::Left;
+        let suffix = dir.path().file_name().unwrap().to_string_lossy();
+        let name = format!("Новый архив {}", suffix.trim_start_matches('.'));
+        let absolute = target_dir.join("explicit archive.zip");
+        let cases = [
+            (name.clone(), dir.path().join(format!("{name}.zip"))),
+            (absolute.to_string_lossy().into_owned(), absolute),
+        ];
+
+        for (input, expected) in cases {
+            let sample = app.atab().index_of("sample.txt").unwrap();
+            app.atab_mut().set_cursor(sample);
+            app.exec(&ctx, Cmd::Pack);
+            let Some(Dialog::Pack { target, .. }) = &mut app.dialog else { panic!("Expected pack dialog") };
+            assert_eq!(Path::new(target.as_str()), target_dir.join("sample.zip"));
+            *target = input;
+
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            let job = app.jobs.last().unwrap();
+            wait_for_job(job, |progress| progress.finished);
+            assert!(job.progress().errors.is_empty(), "{:?}", job.progress().errors);
+            let mut archive = crate::archive::open_archive(&expected).unwrap_or_else(|e| panic!("{}: {e}", expected.display()));
+            let mut data = String::new();
+            archive.by_name("sample.txt").unwrap().read_to_string(&mut data).unwrap();
+            assert_eq!(data, "Pack contents");
+        }
+        assert!(!target_dir.join(format!("{name}.zip")).exists());
+    }
+
+    #[test]
     fn overwrite_dialog_defaults_to_skip_and_right_selects_skip_all_without_tab() {
         for use_arrow in [false, true] {
             let dir = tempfile::tempdir().unwrap();

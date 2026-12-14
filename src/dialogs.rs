@@ -58,7 +58,7 @@ pub enum Dialog {
     Confirm { title: String, text: String, action: ConfirmAction },
     Input { kind: InputKind, prompt: String, text: String, history: Vec<String>, init: bool },
     Transfer { mv: bool, sources: Vec<Source>, label: String, target: String, src_dir: Option<PathBuf>, init: bool },
-    Pack { label: String, sources: Vec<Source>, target: String, move_files: bool, init: bool },
+    Pack { label: String, sources: Vec<Source>, target: String, src_dir: PathBuf, move_files: bool, init: bool },
     Unpack { archives: Vec<PathBuf>, target: String, separate: bool, init: bool },
     Attributes(AttrState),
     Occupied { what: String, result: Option<(u64, u64, u64)> },
@@ -360,7 +360,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 _ => true,
             }
         }
-        Dialog::Pack { label, sources, target, move_files, init } => {
+        Dialog::Pack { label, sources, target, src_dir, move_files, init } => {
             let first = std::mem::take(init);
             let (r, esc) = modal(ctx, "dlg-pack", "Pack files", &pal, 520.0, |ui| {
                 ui.label(label.as_str());
@@ -390,11 +390,15 @@ pub fn draw(app: &mut App, ctx: &Context) {
             match (r, esc) {
                 (Some(0), _) => {
                     let mut archive = PathBuf::from(crate::vfs::expand_env(target.trim().trim_matches('"')));
+                    if archive.file_name().is_none() {
+                        app.error("No archive name specified.");
+                        return;
+                    }
                     if archive.extension().is_none() {
                         archive.set_extension("zip");
                     }
                     let req = OpRequest {
-                        kind: OpKind::Pack { archive, move_files: *move_files },
+                        kind: OpKind::Pack { archive: src_dir.join(archive), move_files: *move_files },
                         sources: std::mem::take(sources),
                         dest: None,
                         mask: "*.*".into(),

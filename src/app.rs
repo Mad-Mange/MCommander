@@ -2393,16 +2393,12 @@ impl App {
     fn pack_dialog(&mut self) {
         let side = self.active;
         let sources: Vec<Source> = self.sources(side).into_iter().filter(|s| matches!(s, Source::Fs(_))).collect();
-        if sources.is_empty() {
-            return;
-        }
-        let base = match self.tab(side.other()).loc.fs_path() {
-            Some(p) => p.to_path_buf(),
-            None => self.atab().loc.host_dir().unwrap_or_default(),
-        };
+        let Some(Source::Fs(first)) = sources.first() else { return };
+        let Some(src_dir) = self.atab().loc.host_dir().or_else(|| first.parent().map(Path::to_path_buf)) else { return };
+        let base = self.tab(side.other()).loc.fs_path().unwrap_or(&src_dir);
         let name = if sources.len() == 1 {
             let n = sources[0].name();
-            let stem = if matches!(&sources[0], Source::Fs(p) if p.is_dir()) { n } else { crate::format::split_ext(&n, false).0.to_string() };
+            let stem = if first.is_dir() { n } else { crate::format::split_ext(&n, false).0.to_string() };
             format!("{stem}.zip")
         } else {
             format!("{}.zip", self.atab().loc.caption())
@@ -2411,6 +2407,7 @@ impl App {
             label: format!("Pack {} to archive:", self.describe(side)),
             sources,
             target: base.join(name).to_string_lossy().into_owned(),
+            src_dir,
             move_files: false,
             init: true,
         });
