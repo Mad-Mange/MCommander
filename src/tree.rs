@@ -123,6 +123,13 @@ impl TreeDialog {
                 self.scroll_to_selected = 2;
             }
         }
+        // The tree handles arrows before any dialog button has keyboard focus.
+        if (left || right) && ui.memory(|m| m.focused().is_none()) {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
+            });
+        }
         let row_h = 18.0;
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
             egui::ScrollArea::vertical().max_height(420.0).auto_shrink([false, false]).show(ui, |ui| {

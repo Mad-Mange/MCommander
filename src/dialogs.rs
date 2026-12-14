@@ -145,22 +145,50 @@ pub(crate) fn action_button<'a>(ui: &Ui, label: &'a str, width: f32, default: bo
     }
 }
 
-/// A focused control handles Enter first. The default is used only if Enter is still unhandled.
-fn clicked_button(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<(usize, egui::Response)> {
-    ui.add_space(10.0);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let mut clicked = None;
-        for (i, label) in labels.iter().enumerate().rev() {
-            let button = action_button(ui, label, 84.0, default == Some(i));
-            let response = ui.add(button);
-            if response.clicked() {
-                clicked = Some((i, response));
-            }
-        }
-        clicked
-    }).inner
+/// With no focused control, the first arrow moves from the visual default.
+fn initial_button_focus(ui: &Ui, count: usize, default: Option<usize>) -> Option<usize> {
+    let default = default?;
+    if count < 2 || !ui.is_visible() || ui.memory(|m| m.focused().is_some()) || egui::Popup::is_any_open(ui.ctx()) {
+        return None;
+    }
+    ui.input(|i| i.events.iter().rev().find_map(|event| match event {
+        egui::Event::Key { key, pressed: true, modifiers, .. } if modifiers.is_none() => match key {
+            Key::ArrowLeft => Some((default + count - 1) % count),
+            Key::ArrowRight => Some((default + 1) % count),
+            _ => None,
+        },
+        _ => None,
+    }))
 }
 
+fn button_choices(ui: &mut Ui, labels: &[&str], width: f32, default: Option<usize>) -> Option<(usize, egui::Response)> {
+    let initial_focus = initial_button_focus(ui, labels.len(), default);
+    let rtl = ui.layout().main_dir == egui::Direction::RightToLeft;
+    let mut clicked = None;
+    for offset in 0..labels.len() {
+        let i = if rtl { labels.len() - 1 - offset } else { offset };
+        let response = ui.add(action_button(ui, labels[i], width, default == Some(i)));
+        if initial_focus == Some(i) {
+            // egui resolves arrow focus at the end of the frame. This first move already picked its target.
+            ui.memory_mut(|m| {
+                m.request_focus(response.id);
+                m.move_focus(egui::FocusDirection::None);
+            });
+            ui.ctx().request_repaint();
+        }
+        if response.clicked() {
+            clicked = Some((i, response));
+        }
+    }
+    clicked
+}
+
+fn clicked_button(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<(usize, egui::Response)> {
+    ui.add_space(10.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| button_choices(ui, labels, 84.0, default)).inner
+}
+
+/// A focused control handles Enter first. The default is used only if Enter is still unhandled.
 pub(crate) fn buttons(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<usize> {
     clicked_button(ui, labels, default).map(|(i, _)| i).or_else(|| default.filter(|_| default_enter(ui)))
 }
@@ -965,25 +993,21 @@ fn draw_job(app: &mut App, ctx: &Context) {
                 c.src_time.map(format::datetime_secs).unwrap_or_default()
             ));
             ui.add_space(10.0);
-            let mut choice = None;
-            ui.horizontal_wrapped(|ui| {
-                for (label, d) in [
-                    ("Overwrite", Decision::Overwrite),
-                    ("Overwrite all", Decision::OverwriteAll),
-                    ("Skip", Decision::Skip),
-                    ("Skip all", Decision::SkipAll),
-                    ("Overwrite all older", Decision::OverwriteOlder),
-                    ("Rename copied", Decision::AutoRename),
-                    ("Auto-rename all", Decision::AutoRenameAll),
-                    ("Cancel", Decision::Cancel),
-                ] {
-                    let button = action_button(ui, label, 96.0, d == Decision::Skip);
-                    if ui.add(button).clicked() {
-                        choice = Some(d);
-                    }
-                }
-            });
-            choice.or_else(|| default_enter(ui).then_some(Decision::Skip))
+            let choices = [
+                ("Overwrite", Decision::Overwrite),
+                ("Overwrite all", Decision::OverwriteAll),
+                ("Skip", Decision::Skip),
+                ("Skip all", Decision::SkipAll),
+                ("Overwrite all older", Decision::OverwriteOlder),
+                ("Rename copied", Decision::AutoRename),
+                ("Auto-rename all", Decision::AutoRenameAll),
+                ("Cancel", Decision::Cancel),
+            ];
+            let labels = choices.map(|(label, _)| label);
+            let default = choices.iter().position(|&(_, decision)| decision == Decision::Skip);
+            ui.horizontal_wrapped(|ui| button_choices(ui, &labels, 96.0, default)).inner
+                .map(|(i, _)| choices[i].1)
+                .or_else(|| default_enter(ui).then_some(Decision::Skip))
         });
         if let Some(d) = if esc { Some(Decision::Cancel) } else { r } {
             if d == Decision::Cancel {

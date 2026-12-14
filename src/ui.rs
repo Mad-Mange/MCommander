@@ -2241,6 +2241,45 @@ mod tests {
     }
 
     #[test]
+    fn delete_dialog_arrows_move_from_the_default_without_tab() {
+        use crate::config::ThemeMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, b"Keep me").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.cfg.confirm_delete = true;
+        app.cfg.use_recycle_bin = true;
+        app.atab_mut().set_cursor(1);
+
+        for (theme, first_arrow) in [(ThemeMode::Light, Key::ArrowLeft), (ThemeMode::Dark, Key::ArrowRight)] {
+            app.cfg.theme = theme;
+            app.reapply_theme();
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            assert!(ctx.memory(|m| m.focused().is_none()));
+            let focused = || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+
+            draw_frame(&mut app, &ctx, dialog_key(first_arrow));
+            let yes = dialog_label(&frame, "Yes");
+            let no = dialog_label(&frame, "No");
+            assert!(focused().rect.contains(yes));
+            let focused_frame = draw_frame(&mut app, &ctx, vec![]);
+            assert!(focused_frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == app.pal.pressed && r.rect.contains(yes) && !r.rect.contains(no))));
+            draw_frame(&mut app, &ctx, dialog_key(Key::ArrowRight));
+            assert!(focused().rect.contains(no));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.dialog.is_none());
+            assert!(app.jobs.is_empty());
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
     fn shift_bypasses_the_recycle_bin_when_opening_or_confirming_delete() {
         use crate::dialogs::{ConfirmAction, Dialog};
         use egui::{Event, Modifiers};
@@ -2336,32 +2375,41 @@ mod tests {
         draw_frame(&mut app, &ctx, vec![]);
         draw_frame(&mut app, &ctx, vec![]);
         assert_eq!(ctx.memory(|m| m.focused()), Some(egui::Id::unique("dlg-input-text")));
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowLeft));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("x-".into())]);
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
         assert!(app.dialog.is_none());
-        assert!(dir.path().join("via-enter").is_dir());
+        assert!(dir.path().join("x-via-enter").is_dir());
     }
 
     #[test]
-    fn overwrite_dialog_enter_without_button_focus_keeps_the_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("source.txt");
-        let destination = dir.path().join("destination.txt");
-        std::fs::write(&source, b"Source content").unwrap();
-        std::fs::write(&destination, b"Keep destination content").unwrap();
-        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
-        ctx.all_styles_mut(|style| style.animation_time = 0.0);
-        app.start_transfer(false, vec![crate::ops::Source::Fs(source)], destination.to_str().unwrap(), None);
-        wait_for_job(&app.jobs[0], |progress| progress.conflict.is_some());
+    fn overwrite_dialog_defaults_to_skip_and_right_selects_skip_all_without_tab() {
+        for use_arrow in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.txt");
+            let destination = dir.path().join("destination.txt");
+            std::fs::write(&source, b"Source content").unwrap();
+            std::fs::write(&destination, b"Keep destination content").unwrap();
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            app.start_transfer(false, vec![crate::ops::Source::Fs(source)], destination.to_str().unwrap(), None);
+            wait_for_job(&app.jobs[0], |progress| progress.conflict.is_some());
 
-        draw_frame(&mut app, &ctx, vec![]);
-        let frame = draw_frame(&mut app, &ctx, vec![]);
-        let skip = dialog_label(&frame, "Skip");
-        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-            if r.stroke.color == app.pal.accent && r.rect.contains(skip))));
-        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
-        wait_for_job(&app.jobs[0], |progress| progress.finished);
-        assert!(!app.jobs[0].progress().cancelled);
-        assert_eq!(std::fs::read(&destination).unwrap(), b"Keep destination content");
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let skip = dialog_label(&frame, "Skip");
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.stroke.color == app.pal.accent && r.rect.contains(skip))));
+            if use_arrow {
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowRight));
+                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+                assert!(focus.rect.contains(dialog_label(&frame, "Skip all")));
+            }
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            wait_for_job(&app.jobs[0], |progress| progress.finished);
+            assert!(!app.jobs[0].progress().cancelled);
+            assert_eq!(std::fs::read(&destination).unwrap(), b"Keep destination content");
+        }
     }
 
     #[test]
