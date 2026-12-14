@@ -35,6 +35,7 @@ pub enum Cmd {
     GotoDrive(Side, char),
     GotoPath(String),
     NetworkDrives,
+    BrowseNetwork(Side),
     MapNetworkDrive,
     DisconnectNetworkDrive,
     /// Saved FTP/SFTP connections (Ctrl+F).

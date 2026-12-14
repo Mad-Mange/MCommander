@@ -87,6 +87,61 @@ pub fn drives() -> Vec<DriveInfo> {
         .collect()
 }
 
+/// Returns the UNC path of an existing Windows drive mapping.
+pub fn mapped_drive_path(letter: char) -> Option<String> {
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    use windows::core::PWSTR;
+
+    let local = wide(&format!("{letter}:"));
+    let mut buffer = vec![0u16; 260];
+    let mut len = buffer.len() as u32;
+    let mut status = unsafe { WNetGetConnectionW(pcwstr(&local), Some(PWSTR(buffer.as_mut_ptr())), &mut len) };
+    if status == ERROR_MORE_DATA {
+        buffer.resize(len as usize, 0);
+        status = unsafe { WNetGetConnectionW(pcwstr(&local), Some(PWSTR(buffer.as_mut_ptr())), &mut len) };
+    }
+    (status == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buffer[..buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len())]))
+}
+
+/// Lists network folders exposed by Windows Shell. Call on a listing thread.
+pub fn shell_network_folders(host: Option<&str>) -> Result<Vec<String>, String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN};
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_NetworkFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+        SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.message())?;
+        let result = (|| -> windows::core::Result<Vec<String>> {
+            let folder: IShellItem = match host {
+                Some(host) => SHCreateItemFromParsingName(pcwstr(&wide(&format!(r"\\{host}"))), None)?,
+                None => SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?,
+            };
+            let children: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+            let mut paths = Vec::new();
+            loop {
+                let mut next = [None];
+                children.Next(&mut next, None)?;
+                let [Some(item)] = next else { break };
+                if item.GetAttributes(SFGAO_FOLDER | SFGAO_HIDDEN).ok() != Some(SFGAO_FOLDER) {
+                    continue;
+                }
+                if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH).or_else(|_| item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)) {
+                    let path = name.to_string();
+                    CoTaskMemFree(Some(name.0.cast()));
+                    paths.extend(path.ok());
+                }
+            }
+            Ok(paths)
+        })();
+        CoUninitialize();
+        result.map_err(|e| e.message())
+    }
+}
+
 /// Volume label; may block on slow or disconnected drives, so call it off the UI thread.
 pub fn volume_label(root: &Path) -> Option<String> {
     let w = wide_path(root);

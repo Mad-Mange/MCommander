@@ -1,5 +1,5 @@
 //! Virtual file system: local directories, the inside of archives, search
-//! result lists ("feed to listbox") and directories on FTP/SFTP servers,
+//! result lists ("feed to listbox"), Windows Network and directories on FTP/SFTP servers,
 //! presented as one kind of listing.
 
 use crate::archive::ArchiveIndex;
@@ -16,6 +16,8 @@ pub enum Location {
     Archive { archive: PathBuf, inner: String },
     /// A flat list of search results.
     Results { title: String, items: Arc<Vec<PathBuf>> },
+    /// Windows Network, or the shared folders on a selected computer.
+    Network(Option<String>),
     /// A directory on an FTP/SFTP server; `path` is absolute and uses `/`.
     Remote { conn: Arc<crate::remote::Connection>, path: String },
 }
@@ -39,6 +41,8 @@ impl Location {
                 s
             }
             Location::Results { title, .. } => format!("{title}\\"),
+            Location::Network(None) => r"\\Network\".into(),
+            Location::Network(Some(host)) => format!("\\\\{host}\\"),
             Location::Remote { conn, path } => format!("{}{}", conn.url_prefix(), if path.ends_with('/') { path.clone() } else { format!("{path}/") }),
         }
     }
@@ -58,6 +62,7 @@ impl Location {
                     .unwrap_or_default(),
             },
             Location::Results { title, .. } => title.clone(),
+            Location::Network(host) => host.clone().unwrap_or_else(|| "Network".into()),
             Location::Remote { conn, path } => match crate::remote::split(path) {
                 Some((_, name)) => name,
                 None => conn.params.host.clone(),
@@ -72,13 +77,17 @@ impl Location {
         }
     }
 
+    pub fn is_windows_network(&self) -> bool {
+        matches!(self, Location::Network(_)) || self.fs_path().is_some_and(|p| p.to_string_lossy().starts_with(r"\\"))
+    }
+
     /// The real directory backing this location (for archives: the folder
     /// containing the archive), used for the command line and free space.
     pub fn host_dir(&self) -> Option<PathBuf> {
         match self {
             Location::Fs(p) => Some(p.clone()),
             Location::Archive { archive, .. } => archive.parent().map(Path::to_path_buf),
-            Location::Results { .. } | Location::Remote { .. } => None,
+            Location::Results { .. } | Location::Network(_) | Location::Remote { .. } => None,
         }
     }
 
@@ -95,7 +104,7 @@ impl Location {
         let p = match self {
             Location::Fs(p) => p.as_path(),
             Location::Archive { archive, .. } => archive.as_path(),
-            Location::Results { .. } | Location::Remote { .. } => return None,
+            Location::Results { .. } | Location::Network(_) | Location::Remote { .. } => return None,
         };
         let s = p.to_string_lossy();
         let mut chars = s.chars();
@@ -110,6 +119,11 @@ impl Location {
     pub fn parent(&self) -> Option<(Location, String)> {
         match self {
             Location::Fs(p) => {
+                if let Some((host, share)) = unc_parts(&p.to_string_lossy())
+                    && !share.is_empty() && !share.contains('\\')
+                {
+                    return Some((Location::Network(Some(host.to_owned())), share.to_owned()));
+                }
                 let parent = p.parent()?;
                 let name = p.file_name()?.to_string_lossy().into_owned();
                 Some((Location::Fs(normalize_dir(parent)), name))
@@ -127,7 +141,8 @@ impl Location {
                     Some((Location::Archive { archive: archive.clone(), inner: up }, name))
                 }
             }
-            Location::Results { .. } => None,
+            Location::Results { .. } | Location::Network(None) => None,
+            Location::Network(Some(host)) => Some((Location::Network(None), host.clone())),
             Location::Remote { conn, path } => {
                 let (up, name) = crate::remote::split(path)?;
                 Some((Location::Remote { conn: conn.clone(), path: up }, name))
@@ -140,6 +155,7 @@ impl Location {
             Location::Fs(p) => Location::Fs(root_of(p)),
             Location::Archive { archive, .. } => Location::Fs(root_of(archive)),
             Location::Results { .. } => self.clone(),
+            Location::Network(_) => Location::Network(None),
             Location::Remote { conn, .. } => Location::Remote { conn: conn.clone(), path: "/".into() },
         }
     }
@@ -152,6 +168,8 @@ impl Location {
                 inner: if inner.is_empty() { name.to_string() } else { format!("{inner}/{name}") },
             },
             Location::Results { .. } => self.clone(),
+            Location::Network(None) => Location::Network(Some(name.to_owned())),
+            Location::Network(Some(host)) => Location::fs(format!(r"\\{host}\{name}\")),
             Location::Remote { conn, path } => Location::Remote { conn: conn.clone(), path: crate::remote::join(path, name) },
         }
     }
@@ -175,6 +193,13 @@ impl Location {
             _ => None,
         }
     }
+}
+
+/// Splits a UNC path into a computer name and the part below that computer.
+pub fn unc_parts(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(r"\\")?.trim_end_matches('\\');
+    let (host, child) = rest.split_once('\\').unwrap_or((rest, ""));
+    (!host.is_empty() && !matches!(host, "?" | "." | "..")).then_some((host, child))
 }
 
 fn with_trailing_sep(s: &str) -> String {
@@ -366,7 +391,8 @@ pub struct ListOptions {
 pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>> {
     use std::os::windows::fs::MetadataExt;
     let mut out = Vec::new();
-    let is_root = dir.parent().is_none();
+    let is_unc_share = unc_parts(&dir.to_string_lossy()).is_some_and(|(_, share)| !share.is_empty() && !share.contains('\\'));
+    let is_root = dir.parent().is_none() && !is_unc_share;
     if !is_root || opts.show_parent_in_root {
         let meta = std::fs::metadata(dir).ok();
         out.push(FileEntry::parent_entry(
@@ -575,6 +601,19 @@ pub fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_navigation_connects_computers_and_unc_share_roots() {
+        let network = Location::Network(None);
+        let computer = network.child_dir("Office");
+        let share = computer.child_dir("Documents");
+        assert_eq!(computer, Location::Network(Some("Office".into())));
+        assert_eq!(computer.parent(), Some((network, "Office".into())));
+        assert_eq!(share, Location::fs(r"\\Office\Documents\"));
+        assert_eq!(share.parent(), Some((computer, "Documents".into())));
+        assert_eq!(unc_parts(r"\\Office"), Some(("Office", "")));
+        assert_eq!(unc_parts(r"\\Office\"), Some(("Office", "")));
+    }
 
     fn e(name: &str, is_dir: bool, size: u64) -> FileEntry {
         FileEntry {

@@ -91,12 +91,53 @@ pub fn read_remote(conn: &crate::remote::Connection, path: &str, opts: ListOptio
     Ok((out, None))
 }
 
+pub fn read_network(host: Option<&str>, mapped: &[String]) -> Listing {
+    let shell = crate::win::shell_network_folders(host);
+    let paths = shell.iter().flatten().chain(mapped).map(String::as_str);
+    let entries = network_entries(host, paths);
+    if entries.len() == 1 && host.is_some() {
+        shell.map_err(|e| format!("{}: {e}", Location::Network(host.map(str::to_owned)).display()))?;
+    }
+    Ok((entries, None))
+}
+
+pub fn network_entries<'a>(host: Option<&str>, paths: impl IntoIterator<Item = &'a str>) -> Vec<FileEntry> {
+    let mut names = HashSet::new();
+    let mut entries = vec![FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY)];
+    for path in paths {
+        let Some((computer, child)) = vfs::unc_parts(path) else { continue };
+        let name = match host {
+            None => computer,
+            Some(host) if computer.eq_ignore_ascii_case(host) => child.split('\\').next().unwrap_or_default(),
+            _ => continue,
+        };
+        if name.is_empty() || matches!(name, "." | "..") || !names.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        entries.push(FileEntry {
+            name: name.to_owned(),
+            is_dir: true,
+            is_parent: false,
+            size: 0,
+            modified: None,
+            attrs: crate::format::ATTR_DIRECTORY,
+            selected: false,
+            dir_size: None,
+            full_path: None,
+            display: None,
+            mode: None,
+        });
+    }
+    entries
+}
+
 pub struct Tab {
     /// Stable identity, used to route results of background listings.
     pub id: u64,
     /// Location being read in the background (slow drives, servers); the
     /// old entries stay visible meanwhile.
     pub loading: Option<Location>,
+    pub listing_generation: u64,
     /// History to restore once a background history jump has finished.
     pub pending_history: Option<(Vec<Location>, usize)>,
     pub loc: Location,
@@ -131,6 +172,7 @@ impl Tab {
         Tab {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             loading: None,
+            listing_generation: 0,
             pending_history: None,
             history: vec![loc.clone()],
             loc,
@@ -163,6 +205,7 @@ impl Tab {
                 Ok((vfs::list_archive(&idx, inner), Some(idx)))
             }
             Location::Results { items, .. } => Ok((vfs::list_results(items), None)),
+            Location::Network(host) => read_network(host.as_deref(), &[]),
             Location::Remote { conn, path } => read_remote(conn, path, opts),
         }
     }
@@ -501,6 +544,14 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_entries_include_mapped_computers_and_only_the_selected_computers_shares() {
+        let paths = [r"\\Office", r"\\office\Documents\subdir", r"\\Office\Documents", r"\\Office\Images", r"\\Backup\Data", "::{shell-folder}"];
+        let names = |host| network_entries(host, paths).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(None), ["..", "Office", "Backup"]);
+        assert_eq!(names(Some("Office")), ["..", "Documents", "Images"]);
+    }
 
     fn tab_with_files() -> (tempfile::TempDir, Tab, ArchiveCache) {
         let dir = tempfile::tempdir().unwrap();

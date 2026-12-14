@@ -119,7 +119,9 @@ pub enum BgMsg {
     Message { title: String, text: String, error: bool },
     Refresh,
     /// A background directory listing finished (slow drives, servers).
-    Listed { tab_id: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool },
+    Listed { tab_id: u64, generation: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool },
+    /// Mapped resources found while Windows is still discovering the network.
+    NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry> },
     /// A connection attempt finished (session and login directory).
     Connected {
         attempt: u64,
@@ -423,13 +425,10 @@ impl App {
     /// Locations whose listing may take long (network shares, removable and
     /// optical drives); these are read on a worker thread.
     pub fn is_slow(&self, loc: &Location) -> bool {
-        if let Location::Remote { .. } = loc {
+        if matches!(loc, Location::Remote { .. }) || loc.is_windows_network() {
             return true;
         }
-        let Location::Fs(p) = loc else { return false };
-        if p.to_string_lossy().starts_with("\\\\") {
-            return true;
-        }
+        let Location::Fs(_) = loc else { return false };
         loc.drive_letter().is_some_and(|l| {
             self.drives.iter().any(|d| {
                 d.letter == l && matches!(d.kind, win::DriveKind::Network | win::DriveKind::Removable | win::DriveKind::Cdrom | win::DriveKind::Unknown)
@@ -439,13 +438,21 @@ impl App {
 
     /// Reads `loc` for tab `index` of `side` in the background.
     pub fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, refresh: bool) {
-        if !matches!(loc, Location::Fs(_) | Location::Remote { .. }) {
+        if !matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Network(_)) {
             return;
         }
+        let mapped: Vec<char> = if matches!(loc, Location::Network(_)) {
+            self.drives.iter().filter(|d| d.kind == win::DriveKind::Network).map(|d| d.letter).collect()
+        } else {
+            Vec::new()
+        };
         let opts = self.list_opts();
         let tab = &mut self.panels[side.index()].tabs[index];
         let branch = tab.branch && loc == tab.loc;
         tab.loading = Some(loc.clone());
+        tab.pending_history = None;
+        tab.listing_generation = tab.listing_generation.wrapping_add(1);
+        let generation = tab.listing_generation;
         let tab_id = tab.id;
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
@@ -453,24 +460,39 @@ impl App {
             let listing = match &loc {
                 Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts),
                 Location::Fs(path) => crate::panel::read_fs(path, branch, opts),
+                Location::Network(host) => {
+                    let mapped: Vec<String> = mapped.into_iter().filter_map(win::mapped_drive_path).collect();
+                    let entries = crate::panel::network_entries(host.as_deref(), mapped.iter().map(String::as_str));
+                    if entries.len() > 1 {
+                        let _ = tx.send(BgMsg::NetworkSeed { tab_id, generation, entries });
+                        ctx.request_repaint();
+                    }
+                    crate::panel::read_network(host.as_deref(), &mapped)
+                }
                 _ => return,
             };
-            let _ = tx.send(BgMsg::Listed { tab_id, loc, listing, focus, refresh });
+            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, listing, focus, refresh });
             ctx.request_repaint();
         });
     }
 
-    fn finish_listing(&mut self, tab_id: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool) {
+    fn finish_listing(&mut self, request: (u64, u64), loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool) {
+        let (tab_id, generation) = request;
         let lo = self.list_opts();
         let mut failed = None;
         for side in [Side::Left, Side::Right] {
             let Some(tab) = self.panels[side.index()].tabs.iter_mut().find(|t| t.id == tab_id) else { continue };
-            if tab.loading.as_ref() != Some(&loc) {
+            if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
             }
             tab.loading = None;
             if refresh {
                 tab.finish_refresh(listing, lo, &mut self.zips);
+                if matches!(tab.loc, Location::Network(_)) && tab.cursor == 0
+                    && let Some(i) = focus.as_deref().and_then(|name| tab.index_of(name))
+                {
+                    tab.set_cursor(i);
+                }
             } else {
                 let history = tab.pending_history.take();
                 match tab.finish_go(loc, listing, focus.as_deref()) {
@@ -500,12 +522,28 @@ impl App {
 
     pub fn go(&mut self, side: Side, loc: Location, focus: Option<&str>) {
         let lo = self.list_opts();
-        if self.is_slow(&loc) && !self.tab(side).locked {
+        let tab = self.tab(side);
+        let network = matches!(loc, Location::Network(_));
+        let network_navigation = network || matches!(tab.loc, Location::Network(_));
+        if self.is_slow(&loc) && (!tab.locked || network_navigation) {
             if self.rename.as_ref().is_some_and(|r| r.side == side) {
                 self.rename = None;
             }
-            let index = self.panels[side.index()].active;
-            self.spawn_listing(side, index, loc, focus.map(str::to_string), false);
+            let panel = &mut self.panels[side.index()];
+            if panel.tab().locked && panel.tab().loc != loc {
+                let tab = Tab::new(loc.clone(), panel.tab().sort, panel.tab().view);
+                panel.tabs.insert(panel.active + 1, tab);
+                panel.active += 1;
+            }
+            if network && (panel.tab().loc != loc || panel.tab().entries.is_empty()) {
+                // Start in the requested view while Windows discovers resources.
+                let entries = crate::panel::network_entries(None, []);
+                let _ = panel.tab_mut().finish_go(loc.clone(), Ok((entries, None)), None);
+            }
+            self.spawn_listing(side, self.panels[side.index()].active, loc, focus.map(str::to_string), network);
+            if network {
+                self.update_watches();
+            }
             return;
         }
         let tab = self.panels[side.index()].tab_mut();
@@ -617,7 +655,7 @@ impl App {
                 }
             }
             Location::Remote { .. } => self.fetch_then(side, index, "open"),
-            Location::Results { .. } => {}
+            Location::Results { .. } | Location::Network(_) => {}
         }
     }
 
@@ -641,7 +679,7 @@ impl App {
         }
         if let Some((up, name)) = self.tab(side).loc.parent() {
             self.go(side, up, Some(&name));
-        } else if let Location::Results { .. } = self.tab(side).loc {
+        } else if matches!(self.tab(side).loc, Location::Results { .. } | Location::Network(None)) {
             self.history_step(side, -1);
         }
     }
@@ -661,8 +699,9 @@ impl App {
             let index = self.panels[side.index()].active;
             let tab = self.panels[side.index()].tab_mut();
             let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
-            tab.pending_history = Some((tab.history.clone(), target.0));
+            let history = tab.history.clone();
             self.spawn_listing(side, index, target.1, focus, false);
+            self.tab_mut(side).pending_history = Some((history, target.0));
             return;
         }
         let tab = self.panels[side.index()].tab_mut();
@@ -722,7 +761,7 @@ impl App {
                         size: e.size,
                         modified: e.modified,
                     }),
-                    Location::Results { .. } => None,
+                    Location::Results { .. } | Location::Network(_) => None,
                 }
             })
             .collect()
@@ -876,7 +915,16 @@ impl App {
                     self.dialog = Some(Dialog::Message { title, text, error });
                 }
                 BgMsg::Refresh => self.refresh_all(),
-                BgMsg::Listed { tab_id, loc, listing, focus, refresh } => self.finish_listing(tab_id, loc, listing, focus, refresh),
+                BgMsg::Listed { tab_id, generation, loc, listing, focus, refresh } => self.finish_listing((tab_id, generation), loc, listing, focus, refresh),
+                BgMsg::NetworkSeed { tab_id, generation, entries } => {
+                    let opts = self.list_opts();
+                    if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
+                        && tab.listing_generation == generation && tab.loading.as_ref() == Some(&tab.loc)
+                        && tab.entries.iter().all(|e| e.is_parent)
+                    {
+                        tab.finish_refresh(Ok((entries, None)), opts, &mut self.zips);
+                    }
+                }
                 BgMsg::Connected { attempt, req, result } => self.finish_connect(attempt, *req, result),
                 BgMsg::RemoteDone { side, focus, error } => {
                     if let Some(e) = error {
@@ -1475,6 +1523,12 @@ impl App {
             };
         }
         let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+        // A bare UNC computer is a Shell location, not a file-system directory.
+        let network_path = vfs::expand_env(text).replace('/', "\\");
+        if let Some((host, "")) = vfs::unc_parts(&network_path) {
+            self.go(side, Location::Network(Some(host.to_owned())), None);
+            return true;
+        }
         let target = vfs::resolve_input_path(&base, text);
         if target.is_dir() {
             self.go(side, Location::fs(target), None);
@@ -1560,7 +1614,7 @@ impl App {
                 .map(|t| match &t.loc {
                     Location::Fs(p) => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
-                    Location::Remote { .. } => Panel::last_local(t)
+                    Location::Remote { .. } | Location::Network(_) => Panel::last_local(t)
                         .and_then(|l| l.fs_path().map(|p| p.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "C:\\".into()),
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
@@ -1705,6 +1759,15 @@ impl App {
             HistoryMenu => self.open_history_menu(side),
             DriveMenu(s) => self.open_drive_menu(s),
             GotoDrive(s, letter) => self.goto_drive(s, letter),
+            BrowseNetwork(s) => {
+                self.active = s;
+                self.tree_focus = false;
+                if self.tab(s).loc == Location::Network(None) {
+                    self.refresh(s);
+                } else {
+                    self.go(s, Location::Network(None), None);
+                }
+            }
             GotoPath(p) => {
                 self.goto_typed_path(side, &vfs::expand_env(&p));
             }
@@ -1946,7 +2009,7 @@ impl App {
             Copy | Move | CopySame => self.transfer_dialog(cmd == Move, cmd == CopySame),
             Rename => self.start_rename(),
             MkDir => {
-                if matches!(self.atab().loc, Location::Results { .. }) {
+                if matches!(self.atab().loc, Location::Results { .. } | Location::Network(_)) {
                     return;
                 }
                 self.dialog = Some(Dialog::input(InputKind::MkDir, "New folder (directory):", String::new(), Vec::new()));
@@ -2205,7 +2268,7 @@ impl App {
             self.atab().loc.display()
         } else {
             match &self.tab(side.other()).loc {
-                Location::Results { .. } => self.atab().loc.display(),
+                Location::Results { .. } | Location::Network(_) => self.atab().loc.display(),
                 other => other.display(),
             }
         };
@@ -2709,12 +2772,14 @@ impl App {
 
     fn open_drive_menu(&mut self, side: Side) {
         let current = self.tab(side).loc.drive_letter();
-        let selected = self.drives.iter().position(|drive| Some(drive.letter) == current).unwrap_or(0);
-        let items: Vec<PopupItem> = self
+        let selected = self.drives.iter().position(|drive| Some(drive.letter) == current)
+            .unwrap_or(if self.tab(side).loc.is_windows_network() { self.drives.len() } else { 0 });
+        let mut items: Vec<PopupItem> = self
             .drives
             .iter()
             .map(|d| PopupItem::drive(side, d.letter, self.drive_extra.get(&d.letter)))
             .collect();
+        items.push(PopupItem { label: "\\  Network Neighborhood".into(), detail: String::new(), cmd: Some(Cmd::BrowseNetwork(side)) });
         for d in self.drives.clone() {
             self.request_drive_info(d.letter);
         }
@@ -2979,7 +3044,7 @@ impl App {
             A::Delete { permanent } if !is_root => self.confirm_delete(vec![Source::Fs(p)], format!("the folder \"{name}\""), permanent),
             A::Transfer { mv } if !(mv && is_root) => {
                 let target = match &self.tab(side.other()).loc {
-                    Location::Results { .. } => return,
+                    Location::Results { .. } | Location::Network(_) => return,
                     other => format!("{}*.*", other.display()),
                 };
                 self.dialog = Some(Dialog::Transfer {
@@ -3091,6 +3156,13 @@ impl App {
         let side = self.active;
         let background = std::mem::take(&mut self.context_background);
         let tab = self.atab();
+        if matches!(tab.loc, Location::Network(_)) {
+            self.open_popup(vec![
+                PopupItem { label: "Open".into(), detail: "Enter".into(), cmd: Some(Open) },
+                PopupItem { label: "Refresh".into(), detail: "F2".into(), cmd: Some(Reread) },
+            ]);
+            return;
+        }
         if let (Some(hwnd), true) = (self.hwnd, matches!(tab.loc, Location::Fs(_) | Location::Results { .. })) {
             let mut paths: Vec<PathBuf> = if background {
                 Vec::new()

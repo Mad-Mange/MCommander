@@ -441,17 +441,18 @@ fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         }
         x += w + 1.0;
     }
-    // Network drives button.
+    // Windows Network.
     let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(34.0, rect.height() - 4.0));
     let resp = ui.interact(r, egui::Id::unique(("netdrive", side.index())), Sense::click());
-    if resp.hovered() {
+    if app.tab(side).loc.is_windows_network() {
+        ui.painter().rect_filled(r, 2.0, pal.pressed);
+    } else if resp.hovered() {
         ui.painter().rect_filled(r, 2.0, pal.hover);
     }
     paint_icons::paint(ui.painter(), Rect::from_min_size(pos2(r.left() + 2.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Network, pal.text);
     ui.painter().text(pos2(r.left() + 21.0, r.center().y), Align2::LEFT_CENTER, "\\", font(app), pal.text);
-    if resp.on_hover_text("Network drives").clicked() {
-        app.active = side;
-        app.pending.push(Cmd::NetworkDrives);
+    if resp.on_hover_text("Network Neighborhood").clicked() {
+        app.pending.push(Cmd::BrowseNetwork(side));
     }
 }
 
@@ -476,12 +477,20 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         app.pending.push(Cmd::DriveMenu(side));
     }
     // Volume label and free space.
-    if loc.remote().is_some() {
+    let network = loc.is_windows_network();
+    if loc.remote().is_some() || network {
         let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
         paint_icons::paint(ui.painter(), icon_r, Icon::Network, pal.text);
+        if network {
+            ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, "\\", font(app), pal.text);
+        }
     }
     let text = match (&loc, letter) {
         (Location::Results { title, .. }, _) => title.clone(),
+        (Location::Network(None), _) if app.tab(side).loading.is_none() && app.tab(side).entries.iter().all(|e| e.is_parent) => {
+            "No network computers found".into()
+        }
+        (Location::Network(_), _) => loc.caption(),
         (Location::Remote { conn, .. }, _) => {
             let who = if conn.params.user.is_empty() { "anonymous".to_string() } else { conn.params.user.clone() };
             let name = if conn.name == conn.params.host { String::new() } else { format!("  -  {}", conn.name) };
@@ -872,9 +881,13 @@ fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: 
     width.min(available)
 }
 
-fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>) {
+fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>, network_root: bool) {
     if e.is_parent {
         paint_icons::paint(ui.painter(), r, Icon::ParentDir, app.pal.text);
+        return;
+    }
+    if network_root {
+        paint_icons::paint(ui.painter(), r, Icon::Network, app.pal.text);
         return;
     }
     match app.icons.for_entry(e, full.as_deref()) {
@@ -1185,7 +1198,7 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         }
         let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
         let icon_r = Rect::from_min_size(pos2(row_rect.left() + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
-        draw_icon(app, ui, icon_r, &e, loc.child_path(&e));
+        draw_icon(app, ui, icon_r, &e, loc.child_path(&e), matches!(loc, Location::Network(None)));
         let name_x = row_rect.left() + FILE_NAME_INSET;
         if renaming == Some(i) {
             continue;
@@ -1448,7 +1461,7 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         None => {
             // Still loading (or no preview): the small icon, centred.
             let icon = Rect::from_center_size(image_box.center(), vec2(32.0, 32.0));
-            draw_icon(app, ui, icon, e, full.clone());
+            draw_icon(app, ui, icon, e, full.clone(), matches!(loc, Location::Network(None)));
         }
     }
     if renaming {
@@ -1934,9 +1947,13 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                 }
                 let color = if item.cmd.is_some() { pal.text } else { pal.text_dim };
                 let left = r.left() + 8.0;
-                if drive_menu && let Some(Cmd::GotoDrive(_, letter)) = item.cmd {
+                if drive_menu {
                     let icon_r = Rect::from_min_size(pos2(left, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
-                    paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color);
+                    match item.cmd {
+                        Some(Cmd::GotoDrive(_, letter)) => paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color),
+                        Some(Cmd::BrowseNetwork(_)) => paint_icons::paint(ui.painter(), icon_r, Icon::Network, color),
+                        _ => {}
+                    }
                 }
                 ui.painter().text(pos2(left + icon_column, r.center().y), Align2::LEFT_CENTER, &item.label, fnt.clone(), color);
                 if !item.detail.is_empty() {
@@ -2616,6 +2633,7 @@ mod tests {
             assert!(matches!(popup.placement, PopupPlacement::Drive(side) if side == panel), "Alt+{shortcut:?} should open the {panel:?} drive list");
             assert_eq!(app.active, panel);
             assert!(matches!(popup.items[popup.sel].cmd, Some(Cmd::GotoDrive(side, drive)) if side == panel && drive == letter));
+            assert_eq!(popup.items.last().unwrap().cmd, Some(Cmd::BrowseNetwork(panel)));
             for _ in 0..3 {
                 draw_frame(&mut app, &ctx, Vec::new());
             }
@@ -2626,6 +2644,38 @@ mod tests {
 
         draw_frame(&mut app, &ctx, press(Key::Escape, egui::Modifiers::NONE));
         assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn network_discovery_shows_mapped_computers_before_it_completes() {
+        use crate::app::BgMsg;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let loc = Location::Network(None);
+        let tab = app.atab_mut();
+        tab.loc = loc.clone();
+        tab.loading = Some(loc.clone());
+        tab.listing_generation = 2;
+        tab.entries = crate::panel::network_entries(None, []);
+        let tab_id = tab.id;
+
+        for (generation, path) in [(1, r"\\Old\Data"), (2, r"\\Office\Data")] {
+            let entries = crate::panel::network_entries(None, [path]);
+            app.bg_tx.send(BgMsg::NetworkSeed { tab_id, generation, entries }).unwrap();
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.atab().index_of("Old").is_none());
+        let office = app.atab().index_of("Office").unwrap();
+        assert_eq!(app.atab().loading.as_ref(), Some(&loc));
+        app.atab_mut().set_cursor(office);
+
+        let entries = crate::panel::network_entries(None, [r"\\Backup", r"\\Office\Data"]);
+        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, listing: Ok((entries, None)), focus: None, refresh: true }).unwrap();
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.atab().loading.is_none());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Office");
+        assert!(app.atab().index_of("Backup").is_some());
     }
 
     #[test]
