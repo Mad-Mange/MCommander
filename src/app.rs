@@ -955,16 +955,17 @@ impl App {
 
     // ---- input ---------------------------------------------------------------------
 
-    fn handle_input(&mut self, ctx: &egui::Context) {
+    fn handle_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) {
         let panel_mode = self.panel_keys_active();
         let file_keys = panel_mode && self.cmdline.is_empty() && !self.cmd_active;
         win::PANEL_KEYS.store(file_keys, Ordering::Relaxed);
 
         let in_tree = panel_mode && self.focused_tree().is_some();
-        for rk in win::take_raw_keys() {
+        for &rk in raw_keys {
             if !panel_mode {
                 continue;
             }
+            let shift_delete = file_keys && rk.is_shift_delete();
             if in_tree {
                 let action = match rk.vk {
                     win::VK_NUM_PLUS if !rk.ctrl && !rk.alt => Some(TreeAction::Expand),
@@ -972,6 +973,7 @@ impl App {
                     0x43 => Some(TreeAction::ClipCopy),
                     0x58 => Some(TreeAction::ClipCut),
                     0x56 => Some(TreeAction::ClipPaste),
+                    _ if shift_delete => Some(TreeAction::Delete { permanent: true }),
                     _ => None,
                 };
                 self.tree_actions.extend(action);
@@ -989,6 +991,7 @@ impl App {
                 0x43 => Some(Cmd::ClipCopy),
                 0x58 => Some(Cmd::ClipCut),
                 0x56 => Some(Cmd::ClipPaste),
+                _ if shift_delete => Some(Cmd::DeleteNow),
                 _ => None,
             };
             if let Some(c) = cmd {
@@ -3166,7 +3169,7 @@ impl eframe::App for App {
             }
         });
         self.poll_background(&ctx);
-        self.handle_input(&ctx);
+        self.handle_input(&ctx, &win::take_raw_keys());
         self.bar_hits.clear();
         crate::ui::draw(self, ui);
         crate::dialogs::draw(self, &ctx);
@@ -3404,6 +3407,46 @@ pub fn setup_font_style(ctx: &egui::Context, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_shift_delete_opens_permanent_confirmation_in_the_file_panel() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, b"Keep me until confirmed").unwrap();
+        let mut cfg = Config {
+            file: dir.path().join("mcommander.ini"),
+            use_recycle_bin: true,
+            confirm_delete: true,
+            ..Default::default()
+        };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let index = app.atab().index_of("keep.txt").unwrap();
+        app.atab_mut().set_cursor(index);
+        let shift_delete = win::RawKey { vk: VK_DELETE.0, ctrl: false, shift: true, alt: false };
+        let press = |app: &mut App| {
+            ctx.run_ui(Default::default(), |_| app.handle_input(&ctx, &[shift_delete])).textures_delta.clear();
+        };
+
+        app.cmd_active = true;
+        press(&mut app);
+        assert!(app.pending.is_empty());
+
+        app.cmd_active = false;
+        press(&mut app);
+        assert_eq!(app.pending.as_slice(), &[Cmd::DeleteNow]);
+        for cmd in std::mem::take(&mut app.pending) {
+            app.exec(&ctx, cmd);
+        }
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm { title, action: ConfirmAction::Delete(_, false), .. }) if title == "Permanently delete"));
+        assert!(app.jobs.is_empty());
+        assert!(path.is_file());
+    }
 
     #[test]
     fn program_splitting() {

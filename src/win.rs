@@ -22,7 +22,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ADD, VK_CONTROL, VK_DIVIDE, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ADD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT};
 use windows::Win32::UI::Shell::{
     DROPFILES, DefSubclassProc, DragQueryFileW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
     FOF_SILENT, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW,
@@ -480,8 +480,8 @@ pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
 // Keyboard hook on the main window.
 //
 // egui-winit maps NumpadAdd/NumpadSubtract to the same keys as the main
-// keyboard and turns Ctrl+C/X/V into text clipboard events (with no event at
-// all when the clipboard holds files). Total Commander gives these keys
+// keyboard and turns Ctrl+C/X/V and Shift+Delete into clipboard events
+// (with no paste event when the clipboard holds files). Total Commander gives these keys
 // file-panel meanings, so we intercept them natively while the file panel
 // has the keyboard.
 
@@ -491,6 +491,12 @@ pub struct RawKey {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+}
+
+impl RawKey {
+    pub fn is_shift_delete(self) -> bool {
+        self.vk == VK_DELETE.0 && self.shift && !self.ctrl && !self.alt
+    }
 }
 
 pub const VK_NUM_PLUS: u16 = VK_ADD.0;
@@ -543,9 +549,14 @@ unsafe extern "system" fn subclass_proc(
                 let key = RawKey { vk, ctrl: down(VK_CONTROL.0), shift: down(VK_SHIFT.0), alt: down(VK_MENU.0) };
                 let numpad = matches!(vk, v if v == VK_ADD.0 || v == VK_SUBTRACT.0 || v == VK_MULTIPLY.0 || v == VK_DIVIDE.0);
                 let clip = key.ctrl && !key.alt && matches!(vk, 0x43 | 0x58 | 0x56); // C X V
-                if numpad || clip {
-                    RAW_KEYS.lock().unwrap().push(key);
-                    SWALLOW_CHAR.store(true, Ordering::Relaxed);
+                let shift_delete = key.is_shift_delete();
+                // A held Delete key must not reopen the confirmation after it is dismissed.
+                if shift_delete && lparam.0 & (1 << 30) != 0 {
+                    return LRESULT(0);
+                }
+                if numpad || clip || shift_delete {
+                    push_raw_key(key);
+                    SWALLOW_CHAR.store(numpad || clip, Ordering::Relaxed);
                     if let Some(ctx) = EGUI_CTX.get() {
                         ctx.request_repaint();
                     }
