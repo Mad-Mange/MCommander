@@ -465,17 +465,7 @@ impl Worker {
                 if !zip_sources.is_empty() {
                     return Err("Copying between archives is not supported; unpack first.".into());
                 }
-                self.add_to_zip(&archive, &inner, &fs_sources, &req.mask)?;
-                if is_move && !self.cancelled() && self.sh.progress.lock().unwrap().errors.is_empty() {
-                    for s in &fs_sources {
-                        self.remove_fs(s)?;
-                    }
-                }
-                let names: Vec<String> = fs_sources
-                    .iter()
-                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .collect();
-                self.update(|p| p.done_sources.extend(names));
+                self.add_to_zip(&archive, &inner, &fs_sources, &req.mask, is_move)?;
             }
         }
         Ok(())
@@ -793,9 +783,10 @@ impl Worker {
         }
     }
 
-    fn add_to_zip(&mut self, archive_path: &Path, inner: &str, sources: &[PathBuf], mask: &str) -> R<()> {
+    fn add_to_zip(&mut self, archive_path: &Path, inner: &str, sources: &[PathBuf], mask: &str, moving: bool) -> R<()> {
         Self::require_writable(archive_path)?;
-        let mut add = archive::expand_sources(sources, inner);
+        let mut add = archive::expand_sources(sources, inner).map_err(|e| e.to_string())?;
+        let mut skipped = HashSet::new();
         if mask != "*.*" && !mask.is_empty() {
             // The mask renames top-level files only.
             for item in add.iter_mut().filter(|a| a.source.is_file() && sources.contains(&a.source)) {
@@ -816,7 +807,11 @@ impl Worker {
                     let pseudo = archive_path.join(item.name.replace('/', "\\"));
                     match self.resolve_archive(&pseudo, size, meta.and_then(|m| m.modified().ok())) {
                         Resolution::Write => keep.push(item),
-                        Resolution::Skip => self.skip_file(size),
+                        Resolution::Skip => {
+                            self.skip_file(size);
+                            // Never recursively delete a source tree containing skipped entries.
+                            skipped.extend(item.source.ancestors().map(Path::to_path_buf));
+                        }
                         Resolution::RenameTo(_) => keep.push(AddItem { name: auto_rename_inner(&item.name, &existing), ..item }),
                         Resolution::Cancel => return Err(CANCELLED.into()),
                     }
@@ -831,9 +826,43 @@ impl Worker {
             p.bytes_total = total;
             p.target = archive_path.to_string_lossy().into_owned();
         });
-        let mut progress = self.archive_progress();
-        archive::rebuild(archive_path, &|_| true, &add, &mut progress, &self.sh.cancel)
-            .map_err(|e| if self.cancelled() { CANCELLED.to_string() } else { format!("{}: {e}", archive_path.display()) })
+        if !add.is_empty() {
+            self.pack_archive(archive_path, &add)?;
+        }
+        self.finish_pack(sources, moving, &skipped)
+    }
+
+    fn pack_archive(&self, path: &Path, add: &[AddItem]) -> R<()> {
+        let error = |e: std::io::Error| {
+            if self.cancelled() { CANCELLED.to_string() } else { format!("{}: {e}", path.display()) }
+        };
+        let parent = path.parent().unwrap_or(Path::new("."));
+        // Only a denied destination can trigger elevation. All input and compression
+        // stay in this process, even when updating a protected ZIP.
+        let ((out, tmp), denied) = match archive::temp_output(parent) {
+            Ok(output) => (output, None),
+            Err(e) if Action::SaveArchive(&std::env::temp_dir(), path).can_retry(&e) => {
+                (archive::temp_output(&std::env::temp_dir()).map_err(error)?, Some(e))
+            }
+            Err(e) => return Err(error(e)),
+        };
+        archive::write_pack(out, path, add, &mut self.archive_progress(), &self.sh.cancel).map_err(error)?;
+        if self.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        let denied = match denied {
+            Some(e) => e,
+            None => match std::fs::rename(&tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            },
+        };
+        self.retry_denied(Err(denied), Action::SaveArchive(&tmp, path))?;
+        // A skipped replacement must never authorize removal of the originals.
+        if compare_files(&tmp, path).map_err(error)?.is_some() {
+            return Err(format!("{}: the saved archive differs from the packed file.", path.display()));
+        }
+        Ok(())
     }
 
     /// Like [`Worker::resolve`] but for a member that only exists inside an archive.
@@ -897,25 +926,33 @@ impl Worker {
         });
         let format = archive::format_of(&archive_path.to_string_lossy()).unwrap_or(archive::Format::Zip);
         if format.writable() {
-            self.add_to_zip(archive_path, "", &fs, "*.*")?;
-        } else {
-            // 7z and tar archives are written in one go.
-            if archive_path.exists() {
-                return Err(format!("{} already exists and {} archives cannot be updated; choose a new name.", archive_path.display(), format.label()));
-            }
-            self.update(|p| p.target = archive_path.to_string_lossy().into_owned());
-            let add = archive::expand_sources(&fs, "");
-            let mut progress = self.archive_progress();
-            archive::create(archive_path, &add, &mut progress, &self.sh.cancel)
-                .map_err(|e| if self.cancelled() { CANCELLED.to_string() } else { format!("{}: {e}", archive_path.display()) })?;
+            return self.add_to_zip(archive_path, "", &fs, "*.*", move_files);
         }
-        if move_files && !self.cancelled() && self.sh.progress.lock().unwrap().errors.is_empty() {
-            for s in &fs {
-                self.remove_fs(s)?;
+        // 7z and tar archives are written in one go.
+        if archive_path.try_exists().map_err(|e| format!("{}: {e}", archive_path.display()))? {
+            return Err(format!("{} already exists and {} archives cannot be updated; choose a new name.", archive_path.display(), format.label()));
+        }
+        self.update(|p| p.target = archive_path.to_string_lossy().into_owned());
+        let add = archive::expand_sources(&fs, "").map_err(|e| e.to_string())?;
+        self.pack_archive(archive_path, &add)?;
+        self.finish_pack(&fs, move_files, &HashSet::new())
+    }
+
+    fn finish_pack(&mut self, sources: &[PathBuf], moving: bool, skipped: &HashSet<PathBuf>) -> R<()> {
+        if !self.sh.progress.lock().unwrap().errors.is_empty() {
+            return Ok(());
+        }
+        for src in sources {
+            if self.cancelled() {
+                return Err(CANCELLED.into());
+            }
+            if skipped.contains(src) || (moving && !self.remove_fs(src)?) {
+                continue;
+            }
+            if let Some(name) = src.file_name() {
+                self.update(|p| p.done_sources.push(name.to_string_lossy().into_owned()));
             }
         }
-        let names: Vec<String> = sources.iter().map(Source::name).collect();
-        self.update(|p| p.done_sources.extend(names));
         Ok(())
     }
 
@@ -1044,6 +1081,40 @@ impl Worker {
 
 // ---- helpers -----------------------------------------------------------------
 
+pub fn compare_files(a: &Path, b: &Path) -> std::io::Result<Option<u64>> {
+    use std::io::Read;
+    let mut fa = std::io::BufReader::new(std::fs::File::open(a)?);
+    let mut fb = std::io::BufReader::new(std::fs::File::open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; 65536], vec![0u8; 65536]);
+    let mut offset = 0u64;
+    loop {
+        let na = read_full(&mut fa, &mut ba)?;
+        let nb = read_full(&mut fb, &mut bb)?;
+        let n = na.min(nb);
+        if ba[..n] != bb[..n] && let Some(i) = (0..n).find(|&i| ba[i] != bb[i]) {
+            return Ok(Some(offset + i as u64));
+        }
+        if na != nb {
+            return Ok(Some(offset + n as u64));
+        }
+        if na == 0 {
+            return Ok(None);
+        }
+        offset += na as u64;
+    }
+    fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            let k = r.read(&mut buf[n..])?;
+            if k == 0 {
+                break;
+            }
+            n += k;
+        }
+        Ok(n)
+    }
+}
+
 fn same_path(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(x), Ok(y)) => x == y,
@@ -1146,12 +1217,16 @@ mod tests {
     use std::time::Duration;
 
     fn run(req: OpRequest) -> Progress {
+        run_with_conflict(req, Decision::OverwriteAll)
+    }
+
+    fn run_with_conflict(req: OpRequest, decision: Decision) -> Progress {
         let job = Job::start(1, req, egui::Context::default(), None);
         let t0 = Instant::now();
         loop {
             let p = job.progress();
             if p.conflict.is_some() {
-                job.decide(Decision::OverwriteAll);
+                job.decide(decision);
             }
             if p.finished {
                 return p;
@@ -1252,6 +1327,81 @@ mod tests {
             mask: "*.*".into(),
         });
         assert!(!p.errors.is_empty());
+    }
+
+    #[test]
+    fn moving_into_zip_retains_a_tree_with_skipped_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("existing.zip");
+        let tree = dir.path().join("folder");
+        std::fs::create_dir(&tree).unwrap();
+        let child = tree.join("conflict.txt");
+        std::fs::write(&child, b"old").unwrap();
+        let add = archive::expand_sources(std::slice::from_ref(&tree), "").unwrap();
+        archive::rebuild(&zip, &|_| true, &add, &mut |_, _| true, &AtomicBool::new(false)).unwrap();
+        std::fs::write(&child, b"new").unwrap();
+        let other = dir.path().join("other.txt");
+        std::fs::write(&other, b"added").unwrap();
+        let p = run_with_conflict(OpRequest {
+            kind: OpKind::Pack { archive: zip.clone(), move_files: true },
+            sources: vec![Source::Fs(tree), Source::Fs(other.clone())],
+            dest: None,
+            mask: "*.*".into(),
+        }, Decision::SkipAll);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(std::fs::read(&child).unwrap(), b"new");
+        assert!(!other.exists());
+        assert_eq!(p.done_sources, ["other.txt"]);
+        let index = ArchiveIndex::open(&zip).unwrap();
+        archive::extract_one(&index, "folder/conflict.txt", &other).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"old");
+        archive::extract_one(&index, "other.txt", &other).unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"added");
+    }
+
+    #[test]
+    fn cancelling_archive_replacement_preserves_originals_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("Архив с пробелами.zip");
+        let src = dir.path().join("new.txt");
+        std::fs::write(&src, b"source").unwrap();
+        archive::rebuild(&zip, &|_| true, &[], &mut |_, _| true, &AtomicBool::new(false)).unwrap();
+        let original = std::fs::read(&zip).unwrap();
+        let mut permissions = zip.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&zip, permissions).unwrap();
+        let denied = std::io::ErrorKind::PermissionDenied.into();
+        let can_retry = Action::SaveArchive(&src, &zip).can_retry(&denied);
+        let req = OpRequest {
+            kind: OpKind::Pack { archive: zip.clone(), move_files: true },
+            sources: vec![Source::Fs(src.clone())],
+            dest: None,
+            mask: "*.*".into(),
+        };
+        let job = Job::start(1, req, egui::Context::default(), None);
+        let started = Instant::now();
+        let mut prompted = false;
+        loop {
+            let p = job.progress();
+            if let Some(request) = p.admin_request {
+                assert!(request.contains(&zip.to_string_lossy()[..]));
+                prompted = true;
+                job.cancel();
+            }
+            if p.finished {
+                assert_eq!(prompted, can_retry, "{:?}", p.errors);
+                assert_eq!(p.cancelled, prompted);
+                assert_eq!(p.errors.is_empty(), prompted);
+                assert!(p.done_sources.is_empty());
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        clear_readonly(&zip);
+        assert_eq!(std::fs::read(&zip).unwrap(), original);
+        assert_eq!(std::fs::read(&src).unwrap(), b"source");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 
     #[test]

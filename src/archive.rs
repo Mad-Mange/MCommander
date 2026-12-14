@@ -453,31 +453,33 @@ pub struct AddItem {
 }
 
 /// Recursively expands sources into archive items under `prefix`.
-pub fn expand_sources(sources: &[PathBuf], prefix: &str) -> Vec<AddItem> {
+pub fn expand_sources(sources: &[PathBuf], prefix: &str) -> io::Result<Vec<AddItem>> {
     let mut out = Vec::new();
     for src in sources {
-        let Some(name) = src.file_name() else { continue };
+        let name = src.file_name().ok_or_else(|| io::Error::other(format!("Cannot pack {}", src.display())))?;
         let base = if prefix.is_empty() {
             name.to_string_lossy().into_owned()
         } else {
             format!("{prefix}/{}", name.to_string_lossy())
         };
-        walk_add(src, &base, &mut out);
+        walk_add(src, &base, &mut out)?;
     }
-    out
+    Ok(out)
 }
 
-fn walk_add(path: &Path, name: &str, out: &mut Vec<AddItem>) {
+fn walk_add(path: &Path, name: &str, out: &mut Vec<AddItem>) -> io::Result<()> {
     out.push(AddItem { source: path.to_path_buf(), name: name.to_string() });
     if path.is_dir() {
-        if let Ok(rd) = std::fs::read_dir(path) {
-            let mut children: Vec<_> = rd.flatten().collect();
-            children.sort_by_key(|e| e.file_name());
-            for c in children {
-                walk_add(&c.path(), &format!("{name}/{}", c.file_name().to_string_lossy()), out);
-            }
+        // A partial listing cannot be treated as a successful move into an archive.
+        let mut children = std::fs::read_dir(path)
+            .and_then(|rd| rd.collect::<io::Result<Vec<_>>>())
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        children.sort_by_key(|e| e.file_name());
+        for c in children {
+            walk_add(&c.path(), &format!("{name}/{}", c.file_name().to_string_lossy()), out)?;
         }
     }
+    Ok(())
 }
 
 /// Progress callback: (current name, bytes just processed). Returns false to abort.
@@ -501,20 +503,10 @@ impl Read for ProgressReader<'_, '_> {
     }
 }
 
-/// Writes `archive` to a temporary file next to it and moves it into place
-/// only when `write` succeeded.
-fn write_atomically(archive: &Path, write: impl FnOnce(File) -> io::Result<()>) -> io::Result<()> {
-    let tmp = archive.with_extension("mc_tmp");
-    let result = File::create(&tmp).and_then(write);
-    match result {
-        Ok(()) => std::fs::rename(&tmp, archive).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        }),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+/// Use a unique file with normal attributes, including when the Shell will copy it.
+pub fn temp_output(dir: &Path) -> io::Result<(File, tempfile::TempPath)> {
+    let tmp = tempfile::Builder::new().prefix("mc-").suffix(".tmp").make_in(dir, |path| File::create_new(path))?;
+    Ok(tmp.into_parts())
 }
 
 /// Rewrites a ZIP `archive` keeping every entry for which `keep` returns true
@@ -527,50 +519,61 @@ pub fn rebuild(
     progress: &mut ProgressFn,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    write_atomically(archive, |out| {
-        let mut writer = zip::ZipWriter::new(io::BufWriter::new(out));
-        let replaced: HashSet<&str> = add.iter().map(|a| a.name.as_str()).collect();
-        if archive.exists() {
-            let mut zip = open_archive(archive)?;
-            for i in 0..zip.len() {
-                let f = zip.by_index_raw(i).map_err(other)?;
-                let name = f.name().map_err(other)?.into_owned();
-                let norm = normalize_inner(&name).unwrap_or_default();
-                if !keep(&norm) || replaced.contains(norm.as_str()) {
-                    continue;
-                }
-                writer.raw_copy_file(f).map_err(other)?;
-            }
-        }
-        for item in add {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            let meta = std::fs::metadata(&item.source)?;
-            let mtime = meta.modified().map(system_to_zip_time).unwrap_or_default();
-            let opts = SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Deflated)
-                .last_modified_time(mtime)
-                .large_file(meta.len() > u32::MAX as u64);
-            if meta.is_dir() {
-                writer.add_directory(format!("{}/", item.name), opts).map_err(other)?;
-                continue;
-            }
-            writer.start_file(item.name.as_str(), opts).map_err(other)?;
-            let mut reader = ProgressReader { inner: File::open(&item.source)?, name: &item.name, progress, cancel };
-            io::copy(&mut reader, &mut writer)?;
-        }
-        writer.finish().map_err(other)?.flush()
-    })
+    let (out, tmp) = temp_output(archive.parent().unwrap_or(Path::new(".")))?;
+    write_zip(out, archive, keep, add, progress, cancel)?;
+    std::fs::rename(tmp, archive)
 }
 
-/// Creates a new 7z or tar archive (format from the file name) from `add`.
-pub fn create(archive: &Path, add: &[AddItem], progress: &mut ProgressFn, cancel: &AtomicBool) -> io::Result<()> {
+fn write_zip(
+    out: File,
+    archive: &Path,
+    keep: &dyn Fn(&str) -> bool,
+    add: &[AddItem],
+    progress: &mut ProgressFn,
+    cancel: &AtomicBool,
+) -> io::Result<()> {
+    let mut writer = zip::ZipWriter::new(io::BufWriter::new(out));
+    let replaced: HashSet<&str> = add.iter().map(|a| a.name.as_str()).collect();
+    if archive.try_exists()? {
+        let mut zip = open_archive(archive)?;
+        for i in 0..zip.len() {
+            let f = zip.by_index_raw(i).map_err(other)?;
+            let name = f.name().map_err(other)?.into_owned();
+            let norm = normalize_inner(&name).unwrap_or_default();
+            if !keep(&norm) || replaced.contains(norm.as_str()) {
+                continue;
+            }
+            writer.raw_copy_file(f).map_err(other)?;
+        }
+    }
+    for item in add {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let meta = std::fs::metadata(&item.source)?;
+        let mtime = meta.modified().map(system_to_zip_time).unwrap_or_default();
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(mtime)
+            .large_file(meta.len() > u32::MAX as u64);
+        if meta.is_dir() {
+            writer.add_directory(format!("{}/", item.name), opts).map_err(other)?;
+            continue;
+        }
+        writer.start_file(item.name.as_str(), opts).map_err(other)?;
+        let mut reader = ProgressReader { inner: File::open(&item.source)?, name: &item.name, progress, cancel };
+        io::copy(&mut reader, &mut writer)?;
+    }
+    writer.finish().map_err(other)?.flush()
+}
+
+/// Write into a staging file while reading existing ZIP entries from the real destination.
+pub fn write_pack(out: File, archive: &Path, add: &[AddItem], progress: &mut ProgressFn, cancel: &AtomicBool) -> io::Result<()> {
     let format = format_of(&archive.to_string_lossy()).unwrap_or(Format::Zip);
     match format {
-        Format::Zip => rebuild(archive, &|_| true, add, progress, cancel),
+        Format::Zip => write_zip(out, archive, &|_| true, add, progress, cancel),
         Format::Rar => Err(io::Error::other("RAR archives can only be read, not created.")),
-        Format::SevenZ => write_atomically(archive, |out| {
+        Format::SevenZ => {
             let mut writer = sevenz_rust2::ArchiveWriter::new(out).map_err(other)?;
             for item in add {
                 let mut entry = sevenz_rust2::ArchiveEntry::from_path(&item.source, item.name.clone());
@@ -583,8 +586,8 @@ pub fn create(archive: &Path, add: &[AddItem], progress: &mut ProgressFn, cancel
                 }
             }
             writer.finish().map(|_| ())
-        }),
-        Format::Tar(c) => write_atomically(archive, |out| {
+        }
+        Format::Tar(c) => {
             let out = io::BufWriter::new(out);
             let mut sink: Box<dyn Write> = match c {
                 Compression::None => Box::new(out),
@@ -612,7 +615,7 @@ pub fn create(archive: &Path, add: &[AddItem], progress: &mut ProgressFn, cancel
             // The boxed encoders finish their stream when dropped.
             drop(sink);
             Ok(())
-        }),
+        }
     }
 }
 
@@ -654,7 +657,7 @@ mod tests {
         std::fs::write(src.join("sub").join("b.txt"), b"beta!").unwrap();
         let zip = dir.path().join("t.zip");
         let cancel = AtomicBool::new(false);
-        let items = expand_sources(&[src.join("a.txt"), src.join("sub")], "");
+        let items = expand_sources(&[src.join("a.txt"), src.join("sub")], "").unwrap();
         rebuild(&zip, &|_| true, &items, &mut |_, _| true, &cancel).unwrap();
 
         let idx = ArchiveIndex::open(&zip).unwrap();
@@ -669,7 +672,7 @@ mod tests {
         // Delete "sub" and add a file into a nested folder.
         let extra = dir.path().join("c.md");
         std::fs::write(&extra, b"gamma").unwrap();
-        let add = expand_sources(&[extra], "docs");
+        let add = expand_sources(&[extra], "docs").unwrap();
         rebuild(&zip, &|p| !(p == "sub" || p.starts_with("sub/")), &add, &mut |_, _| true, &cancel).unwrap();
         let idx = ArchiveIndex::open(&zip).unwrap();
         let names: Vec<_> = idx.children("").into_iter().map(|e| e.name).collect();
@@ -691,10 +694,10 @@ mod tests {
         std::fs::write(src.join("sub").join("\u{e5}\u{e4}\u{f6} \u{20ac} \u{65e5}\u{672c}.txt"), b"unicode name").unwrap();
         std::fs::write(src.join("zero.bin"), b"").unwrap();
         let cancel = AtomicBool::new(false);
-        let add = expand_sources(&[src.clone()], "");
+        let add = expand_sources(std::slice::from_ref(&src), "").unwrap();
         for name in ["t.7z", "t.tar", "t.tar.gz", "t.tar.xz", "t.tar.bz2"] {
             let path = dir.path().join(name);
-            create(&path, &add, &mut |_, _| true, &cancel).unwrap_or_else(|e| panic!("{name}: {e}"));
+            write_pack(File::create_new(&path).unwrap(), &path, &add, &mut |_, _| true, &cancel).unwrap_or_else(|e| panic!("{name}: {e}"));
             let idx = ArchiveIndex::open(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(idx.format, format_of(name).unwrap());
             let root: Vec<_> = idx.children("data").into_iter().map(|e| e.name).collect();

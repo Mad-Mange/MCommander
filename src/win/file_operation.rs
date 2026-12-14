@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE};
 use windows::Win32::UI::Shell::{
     COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_CANCELLED, COPYENGINE_E_REQUIRES_ELEVATION,
-    COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+    COPYENGINE_E_USER_CANCELLED, FILEOPERATION_FLAGS, FOF_NO_CONNECTED_ELEMENTS, FOF_NOCONFIRMATION, FOF_NOCOPYSECURITYATTRIBS, FOF_NOERRORUI, FOF_SILENT,
     FOF_WANTNUKEWARNING, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FOFX_REQUIREELEVATION, FOFX_SHOWELEVATIONPROMPT, FileOperation,
     IFileOperation, IShellItem, SHCreateItemFromParsingName,
 };
@@ -21,6 +21,7 @@ use windows::core::{HRESULT, PCWSTR};
 pub enum Action<'a> {
     CreateDir(&'a Path),
     Copy(&'a Path, &'a Path),
+    SaveArchive(&'a Path, &'a Path),
     Move(&'a Path, &'a Path),
     Delete(&'a Path, bool),
 }
@@ -73,6 +74,7 @@ impl Action<'_> {
         }
         match self {
             Self::CreateDir(p) | Self::Delete(p, _) => local(p),
+            Self::SaveArchive(src, dst) => local(src) && local(dst) && crate::archive::is_archive_name(&dst.to_string_lossy()),
             Self::Copy(src, dst) | Self::Move(src, dst) => local(src) && local(dst),
         }
     }
@@ -81,6 +83,7 @@ impl Action<'_> {
         match self {
             Self::CreateDir(p) => format!("Create folder:\n{}", p.display()),
             Self::Copy(a, b) => format!("Copy:\n{}\nTo:\n{}", a.display(), b.display()),
+            Self::SaveArchive(_, dst) => format!("Save archive:\n{}", dst.display()),
             Self::Move(a, b) => format!("Move or rename:\n{}\nTo:\n{}", a.display(), b.display()),
             Self::Delete(p, true) => format!("Move to the recycle bin:\n{}", p.display()),
             Self::Delete(p, false) => format!("Permanently delete:\n{}", p.display()),
@@ -93,6 +96,9 @@ impl Action<'_> {
             flags |= FOFX_SHOWELEVATIONPROMPT | FOFX_REQUIREELEVATION;
         } else {
             flags |= FOF_SILENT;
+        }
+        if matches!(self, Self::SaveArchive(..)) {
+            flags |= FOF_NOCOPYSECURITYATTRIBS;
         }
         // Never answer overwrite prompts automatically on a privileged retry.
         if let Self::Delete(_, recycle) = self {
@@ -142,13 +148,13 @@ impl Action<'_> {
             op.SetOperationFlags(self.flags(approved))?;
             match self {
                 Self::Delete(path, _) => op.DeleteItem(&item(path)?, None)?,
-                Self::CreateDir(dst) | Self::Copy(_, dst) | Self::Move(_, dst) => {
+                Self::CreateDir(dst) | Self::Copy(_, dst) | Self::SaveArchive(_, dst) | Self::Move(_, dst) => {
                     let parent = dst.parent().ok_or(E_INVALIDARG)?;
                     let name = wide_path(Path::new(dst.file_name().ok_or(E_INVALIDARG)?));
                     let name = pcwstr(&name);
                     match self {
                         Self::CreateDir(_) => op.NewItem(&item(parent)?, FILE_ATTRIBUTE_DIRECTORY.0, name, PCWSTR::null(), None)?,
-                        Self::Copy(src, _) => op.CopyItem(&item(src)?, &item(parent)?, name, None)?,
+                        Self::Copy(src, _) | Self::SaveArchive(src, _) => op.CopyItem(&item(src)?, &item(parent)?, name, None)?,
                         Self::Move(src, _) if src.parent() == Some(parent) => op.RenameItem(&item(src)?, name, None)?,
                         Self::Move(src, _) => op.MoveItem(&item(src)?, &item(parent)?, name, None)?,
                         Self::Delete(..) => unreachable!(),
@@ -202,6 +208,22 @@ mod tests {
         Action::Delete(&moved, false).perform(0, false).unwrap();
         assert!(!moved.exists());
         assert_eq!(std::fs::read(&source).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn shell_saves_staged_archive_with_requested_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Файл.txt");
+        std::fs::write(&src, b"payload").unwrap();
+        let archive = dir.path().join("Проверка 1.zip");
+        let (out, tmp) = crate::archive::temp_output(dir.path()).unwrap();
+        let add = crate::archive::expand_sources(&[src], "").unwrap();
+        crate::archive::write_pack(out, &archive, &add, &mut |_, _| true, &false.into()).unwrap();
+        let action = Action::SaveArchive(&tmp, &archive);
+        assert!(!action.flags(true).contains(FOF_NOCONFIRMATION));
+        action.perform(0, false).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), std::fs::read(&tmp).unwrap());
+        assert_eq!(crate::archive::test_archive(&archive).unwrap(), 1);
     }
 
     #[test]

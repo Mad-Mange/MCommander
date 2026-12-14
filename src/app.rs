@@ -6,7 +6,7 @@ use crate::config::{Config, QuickSearchMode, ThemeMode, ViewMode};
 use crate::dialogs::{ConfirmAction, Dialog, InputKind};
 use crate::fonts;
 use crate::icons::IconCache;
-use crate::ops::{Dest, Job, OpKind, OpRequest, Source};
+use crate::ops::{Dest, Job, OpKind, OpRequest, Source, compare_files};
 use crate::panel::{FileFilter, Panel, Side, Tab, ArchiveCache};
 use crate::septree::{self, TreeAction};
 use crate::theme::Palette;
@@ -3565,40 +3565,6 @@ pub fn parse_target(text: &str, src_dir: Option<&Path>, n_sources: usize) -> Res
         Ok((Dest::Dir(parent), last))
     } else {
         Ok((Dest::Dir(full), "*.*".into()))
-    }
-}
-
-fn compare_files(a: &Path, b: &Path) -> std::io::Result<Option<u64>> {
-    use std::io::Read;
-    let mut fa = std::io::BufReader::new(std::fs::File::open(a)?);
-    let mut fb = std::io::BufReader::new(std::fs::File::open(b)?);
-    let (mut ba, mut bb) = (vec![0u8; 65536], vec![0u8; 65536]);
-    let mut offset = 0u64;
-    loop {
-        let na = read_full(&mut fa, &mut ba)?;
-        let nb = read_full(&mut fb, &mut bb)?;
-        let n = na.min(nb);
-        if let Some(i) = (0..n).find(|&i| ba[i] != bb[i]) {
-            return Ok(Some(offset + i as u64));
-        }
-        if na != nb {
-            return Ok(Some(offset + n as u64));
-        }
-        if na == 0 {
-            return Ok(None);
-        }
-        offset += na as u64;
-    }
-    fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut n = 0;
-        while n < buf.len() {
-            let k = r.read(&mut buf[n..])?;
-            if k == 0 {
-                break;
-            }
-            n += k;
-        }
-        Ok(n)
     }
 }
 
