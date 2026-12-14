@@ -799,10 +799,15 @@ mod tests {
     /// examples/fake_es.rs stands in for es.exe, since Everything can't be
     /// assumed on the machine. It does not prove what the real es.exe accepts.
     fn fake_es() -> PathBuf {
+        // Examples land in <target>/debug/examples. The test binary is in
+        // <target>/debug/deps, or in <target>/debug/build/<pkg>/<hash>/out
+        // with the build-dir layout of newer Cargo versions.
         let exe = std::env::current_exe().unwrap();
-        let fake = exe.parent().unwrap().parent().unwrap().join("examples").join("fake_es.exe");
-        assert!(fake.is_file(), "{} is missing: cargo test builds it", fake.display());
-        fake
+        exe.ancestors()
+            .skip(1)
+            .map(|d| d.join("examples").join("fake_es.exe"))
+            .find(|f| f.is_file())
+            .unwrap_or_else(|| panic!("examples\\fake_es.exe not found above {}: cargo test builds it", exe.display()))
     }
 
     /// Runs a search through the stand-in; lines are the paths it printed.
