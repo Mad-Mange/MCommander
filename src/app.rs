@@ -220,6 +220,7 @@ pub struct App {
     pub context_background: bool,
     /// Screen rectangles of the main menu titles (for keyboard menus).
     pub menu_rects: Vec<egui::Rect>,
+    pub(crate) menu_focus: Option<usize>,
     /// A modal loop (OLE drag, shell context menu) swallowed this button's
     /// mouse-up: synthesize it next frame.
     pub release_pointer: Option<egui::PointerButton>,
@@ -335,6 +336,7 @@ impl App {
             context_at: None,
             context_background: false,
             menu_rects: Vec::new(),
+            menu_focus: None,
             release_pointer: None,
             ppp: 1.0,
             connecting: None,
@@ -1019,7 +1021,87 @@ impl App {
 
     // ---- input ---------------------------------------------------------------------
 
+    fn handle_menu_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) -> bool {
+        let open = self.popup.as_ref().and_then(|popup| popup.menu);
+        if !ctx.input(|i| i.focused) {
+            self.menu_focus = None;
+            if open.is_some() {
+                self.popup = None;
+            }
+            return false;
+        }
+        if open.is_none() && !self.panel_keys_active() {
+            self.menu_focus = None;
+            return false;
+        }
+
+        let mut f10 = false;
+        ctx.input_mut(|i| i.events.retain(|event| {
+            if let Event::Key { key: Key::F10, modifiers, pressed: true, repeat, .. } = event
+                && modifiers.is_none()
+            {
+                f10 |= !repeat;
+                return false;
+            }
+            true
+        }));
+        let alt_tapped = raw_keys.iter().filter(|&&key| key == win::RawKey::MENU_TOGGLE).count() % 2 != 0;
+        if alt_tapped || f10 {
+            let active = self.menu_focus.is_some() || open.is_some();
+            self.popup = None;
+            self.menu_focus = (!active).then_some(0);
+        }
+        if self.popup.is_some() || self.menu_focus.is_some() {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        if self.popup.is_some() {
+            return false;
+        }
+        let Some(index) = self.menu_focus else { return alt_tapped || f10 };
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.menu_focus = None;
+            return false;
+        }
+
+        let mut focus = Some(index);
+        let mut show = None;
+        ctx.input_mut(|i| i.events.retain(|event| match event {
+            Event::Key { key, modifiers, pressed: true, .. } => {
+                if let Some(index) = focus {
+                    if modifiers.is_none() {
+                        let count = crate::commands::MENU_COUNT;
+                        match key {
+                            Key::ArrowLeft => focus = Some((index + count - 1) % count),
+                            Key::ArrowRight => focus = Some((index + 1) % count),
+                            Key::ArrowUp | Key::ArrowDown | Key::Enter => show = Some(index),
+                            Key::Escape => focus = None,
+                            _ => show = letter_of(*key).and_then(crate::commands::menu_accelerator),
+                        }
+                    } else if modifiers.alt && !modifiers.ctrl && !modifiers.shift {
+                        show = letter_of(*key).and_then(crate::commands::menu_accelerator);
+                    }
+                }
+                false
+            }
+            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => false,
+            _ => true,
+        }));
+        self.menu_focus = focus;
+        if let Some(index) = show.filter(|_| focus.is_some()) {
+            self.open_main_menu(index);
+        }
+        true
+    }
+
     fn handle_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) {
+        if self.handle_menu_input(ctx, raw_keys) {
+            win::PANEL_KEYS.store(false, Ordering::Relaxed);
+            return;
+        }
         let panel_mode = self.panel_keys_active();
         let file_keys = panel_mode && self.cmdline.is_empty() && !self.cmd_active;
         win::PANEL_KEYS.store(file_keys, Ordering::Relaxed);
@@ -2234,7 +2316,11 @@ impl App {
                 *flag = !*flag;
                 self.save_config();
             }
-            MenuOpen(i) => self.open_main_menu(i % crate::commands::MENU_COUNT),
+            MenuOpen(i) => {
+                let i = i % crate::commands::MENU_COUNT;
+                self.menu_focus = Some(i);
+                self.open_main_menu(i);
+            }
             FtpConnect => self.dialog = Some(Dialog::Sites { sel: 0 }),
             FtpNew => self.dialog = Some(Dialog::QuickConnect { text: self.cfg.ftp_history.first().cloned().unwrap_or_default(), error: None, init: true }),
             FtpDisconnect => self.disconnect(side),
@@ -2756,7 +2842,10 @@ impl App {
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
-    fn open_main_menu(&mut self, index: usize) {
+    pub(crate) fn open_main_menu(&mut self, index: usize) {
+        if self.menu_focus.is_some() {
+            self.menu_focus = Some(index);
+        }
         let mut menus = crate::commands::main_menu();
         let items = if index < menus.len() { menus.swap_remove(index).1 } else { crate::commands::help_menu() };
         let items: Vec<PopupItem> = items
@@ -3556,6 +3645,55 @@ mod tests {
         assert_eq!(popup.items[1].detail, "1 k free");
         assert_eq!(popup.items[1].cmd, Some(Cmd::GotoDrive(Side::Left, 'E')));
         assert_eq!(app.atab().loc.drive_letter(), Some('D'));
+    }
+
+    #[test]
+    fn bare_alt_focuses_menu_and_keeps_arrows_out_of_the_file_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), b"test").unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let render = |app: &mut App, keys: &[Key], raw: &[win::RawKey]| {
+            let events = keys.iter().flat_map(|&key| [true, false].map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+            })).collect();
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.handle_input(&ctx, raw);
+                crate::ui::draw(app, ui);
+                crate::ui::draw_popup(app, &ctx);
+                for cmd in std::mem::take(&mut app.pending) {
+                    app.exec(&ctx, cmd);
+                }
+            }).textures_delta.clear();
+        };
+        render(&mut app, &[], &[]);
+        let original_cursor = app.atab().cursor;
+        render(&mut app, &[], &[win::RawKey::MENU_TOGGLE]);
+        assert_eq!(app.menu_focus, Some(0));
+        assert!(app.popup.is_none());
+
+        render(&mut app, &[Key::ArrowRight], &[]);
+        assert_eq!(app.menu_focus, Some(1));
+        assert!(app.popup.is_none());
+        render(&mut app, &[Key::ArrowDown], &[]);
+        assert_eq!(app.popup.as_ref().and_then(|popup| popup.menu), Some(1));
+        render(&mut app, &[Key::ArrowRight], &[]);
+        assert_eq!(app.popup.as_ref().and_then(|popup| popup.menu), Some(2));
+        render(&mut app, &[Key::Escape], &[]);
+        assert!(app.menu_focus.is_none());
+        assert!(app.popup.is_none());
+        assert_eq!(app.atab().cursor, original_cursor);
+
+        render(&mut app, &[Key::F10], &[]);
+        assert_eq!(app.menu_focus, Some(0));
+        render(&mut app, &[], &[win::RawKey::MENU_TOGGLE]);
+        assert!(app.menu_focus.is_none());
+        render(&mut app, &[Key::ArrowDown], &[]);
+        assert_ne!(app.atab().cursor, original_cursor);
     }
 
     #[test]

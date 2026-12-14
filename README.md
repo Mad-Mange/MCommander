@@ -96,7 +96,7 @@ The release build is a single self-contained `mcommander.exe`; copy it anywhere 
 | <kbd>Alt</kbd>+<kbd>F1</kbd> / <kbd>F2</kbd> | Choose drive | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Swap panels |
 | <kbd>Alt</kbd>+<kbd>F10</kbd> | Directory tree | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Branch view (all subfolder files) |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F8</kbd> | Separate tree: one, two, none | <kbd>Shift</kbd>+<kbd>Tab</kbd> | Between the file list and its separate tree |
-| <kbd>F9</kbd> / <kbd>F10</kbd> | Main menu (also <kbd>Alt</kbd>+underlined letter) | <kbd>Shift</kbd>+<kbd>F10</kbd> | Explorer context menu |
+| <kbd>Alt</kbd> / <kbd>F10</kbd> | Focus the menu bar. <kbd>F9</kbd> opens the Files menu. | <kbd>Shift</kbd>+<kbd>F10</kbd> | Explorer context menu |
 | <kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd> | Back / forward | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> | File clipboard (works with Explorer) |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Connect to a saved FTP/SFTP server | <kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | New connection by URL / disconnect |
 

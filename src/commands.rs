@@ -412,7 +412,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F7 if alt => Search,
         Key::F8 if alt => CmdHistory,
         Key::F10 if alt => CdTree,
-        Key::F9 | Key::F10 if none => MenuOpen(0),
+        Key::F9 if none => MenuOpen(0),
         Key::F1 if ctrl => Brief,
         Key::F2 if ctrl => Full,
         Key::F1 if ctrl_shift => Thumbnails,
@@ -622,7 +622,8 @@ pub fn help_menu() -> Vec<MenuItem> {
 
 /// Text for the F1 keyboard reference dialog.
 pub const KEYBOARD_HELP: &[(&str, &str)] = &[
-    ("F9 / F10, Alt+F/M/C/N/W/O/S/H", "Open the main menu (arrows to navigate)"),
+    ("Alt / F10", "Focus the main menu (arrow keys to navigate)"),
+    ("F9, Alt+F/M/C/N/W/O/S/H", "Open a main menu"),
     ("F2 / Ctrl+R", "Reread source window"),
     ("F3", "View file (Lister)"),
     ("F4", "Edit file"),

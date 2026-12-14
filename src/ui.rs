@@ -143,52 +143,56 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
     })
 }
 
-fn menu_items(app: &mut App, ui: &mut Ui, items: Vec<commands::MenuItem>) {
-    ui.set_min_width(260.0);
-    for it in items {
-        let Some(cmd) = it.cmd else {
-            ui.separator();
-            continue;
-        };
-        let check = checked(app, &cmd);
-        let label = match check {
-            Some(true) => format!("\u{2714}  {}", it.label),
-            Some(false) => format!("     {}", it.label),
-            None => format!("     {}", it.label),
-        };
-        let btn = egui::Button::new(label).shortcut_text(it.shortcut).frame_when_inactive(false);
-        if ui.add(btn).clicked() {
-            app.pending.push(cmd);
-            ui.close();
+fn menu_bar(app: &mut App, ui: &mut Ui) {
+    let mut rects = Vec::new();
+    let (fnt, color) = (font(app), app.pal.text);
+    let open = app.popup.as_ref().and_then(|popup| popup.menu);
+    let focused = open.or(app.menu_focus);
+    let alt = ui.input(|i| i.focused && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift);
+    let show_cues = app.menu_focus.is_some() || (alt && (open.is_some() || app.panel_keys_active()));
+    let moving = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO && !i.pointer.any_down() && !i.pointer.any_released());
+    let mut target = None;
+    let mut heading = |ui: &mut Ui, title, index| {
+        let label = accel_title(title, index, &fnt, color, show_cues);
+        let selected = focused == Some(index);
+        let response = ui.add(egui::Button::new(label).selected(selected).frame_when_inactive(selected));
+        if response.clicked() {
+            target = Some((index, true));
+        } else if open.is_some_and(|open| open != index) && response.hovered() && moving {
+            target = Some((index, false));
+        }
+        rects.push(response.rect);
+    };
+    egui::MenuBar::new().ui(ui, |ui| {
+        ui.spacing_mut().button_padding = vec2(7.0, 2.0);
+        for (index, (title, _)) in commands::main_menu().into_iter().enumerate() {
+            heading(ui, title, index);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            heading(ui, "Help", commands::MENU_COUNT - 1);
+        });
+    });
+    app.menu_rects = rects;
+    if let Some((index, clicked)) = target {
+        if clicked {
+            app.menu_focus = None;
+        }
+        if clicked && open == Some(index) {
+            app.popup = None;
+        } else {
+            app.open_main_menu(index);
         }
     }
 }
 
-fn menu_bar(app: &mut App, ui: &mut Ui) {
-    let mut rects = Vec::new();
-    let (fnt, color) = (font(app), app.pal.text);
-    egui::MenuBar::new().ui(ui, |ui| {
-        ui.spacing_mut().button_padding = vec2(7.0, 2.0);
-        for (i, (title, items)) in commands::main_menu().into_iter().enumerate() {
-            let label = accel_title(title, i, &fnt, color);
-            rects.push(ui.menu_button(label, |ui| menu_items(app, ui, items)).response.rect);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = accel_title("Help", commands::MENU_COUNT - 1, &fnt, color);
-            rects.push(ui.menu_button(label, |ui| menu_items(app, ui, commands::help_menu())).response.rect);
-        });
-    });
-    app.menu_rects = rects;
-}
-
 /// Menu title with its Alt accelerator underlined, like Windows menus ("Sho_w").
-fn accel_title(title: &str, menu_index: usize, font: &FontId, color: Color32) -> egui::text::LayoutJob {
+fn accel_title(title: &str, menu_index: usize, font: &FontId, color: Color32, show_cues: bool) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let accel = "fmcnwosh".chars().nth(menu_index).unwrap_or(' ');
     let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
     let underlined = TextFormat { underline: Stroke::new(1.0, color), ..plain.clone() };
     let mut job = LayoutJob::default();
-    match title.char_indices().find(|(_, c)| c.to_ascii_lowercase() == accel) {
+    match title.char_indices().find(|(_, c)| show_cues && c.to_ascii_lowercase() == accel) {
         Some((i, c)) => {
             job.append(&title[..i], 0.0, plain.clone());
             job.append(&title[i..i + c.len_utf8()], 0.0, underlined);
@@ -273,7 +277,7 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         }
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
         ui.painter().galley(pos2(r.right() - galley.size().x - 2.0, r.center().y - galley.size().y / 2.0), galley, app.pal.text);
-        let keys_free = app.panel_keys_active();
+        let keys_free = app.panel_keys_active() && app.menu_focus.is_none();
         let drive_menu = app.dialog.is_none() && app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_)));
         let pointer_action = (keys_free || drive_menu) && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
         let id = egui::Id::unique("cmdline");
@@ -1905,6 +1909,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let margin = frame.total_margin().sum();
     let row_h = app_row_height(&fnt);
     let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
+    let main_menu = popup.menu.is_some();
     let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
     let icon_column = if drive_menu { DRIVE_MENU_ICON_COLUMN } else { 0.0 };
     let anchor = match popup.placement {
@@ -1996,12 +2001,18 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     // Click outside closes (ignore the click that opened the popup).
     let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
         && popup.opened.elapsed() > std::time::Duration::from_millis(150)
-        && ctx.pointer_interact_pos().is_some_and(|p| area.as_ref().is_some_and(|a| !a.response.rect.contains(p)));
+        && ctx.pointer_interact_pos().is_some_and(|p| {
+            area.as_ref().is_some_and(|a| !a.response.rect.contains(p))
+                && !(main_menu && app.menu_rects.iter().any(|rect| rect.contains(p)))
+        });
     if clicked_outside {
         close = true;
     }
     if close {
         app.popup = None;
+        if main_menu {
+            app.menu_focus = None;
+        }
     }
     if let Some(c) = chosen {
         // Command history entries go back to the command line for editing.
@@ -2121,6 +2132,19 @@ mod tests {
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers },
         ]
+    }
+
+    #[test]
+    fn menu_underlines_only_the_accelerator_when_cues_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for (modifiers, visible) in [(egui::Modifiers::NONE, false), (egui::Modifiers::ALT, true), (egui::Modifiers::NONE, false)] {
+            let frame = draw_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(modifiers)]);
+            let (show, _) = painted_text(&frame, app.menu_rects[4]).find(|(text, _)| text.galley.text() == "Show").unwrap();
+            let underlined: Vec<_> = show.galley.job.sections.iter().filter(|section| !section.format.underline.is_empty())
+                .map(|section| &show.galley.text()[section.byte_range.start.0..section.byte_range.end.0]).collect();
+            assert_eq!(underlined, if visible { &["w"][..] } else { &[] });
+        }
     }
 
     #[test]

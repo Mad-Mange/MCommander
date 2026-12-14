@@ -31,8 +31,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
-    WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_MEASUREITEM, WM_MENUCHAR, WM_SYSCHAR,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MEASUREITEM, WM_MENUCHAR, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 use windows::core::PCWSTR;
 
@@ -550,6 +550,8 @@ pub struct RawKey {
 }
 
 impl RawKey {
+    pub(crate) const MENU_TOGGLE: Self = Self { vk: VK_MENU.0, ctrl: false, shift: false, alt: false };
+
     pub fn is_shift_delete(self) -> bool {
         self.vk == VK_DELETE.0 && self.shift && !self.ctrl && !self.alt
     }
@@ -563,6 +565,7 @@ pub const VK_NUM_SLASH: u16 = VK_DIVIDE.0;
 /// Set by the app every frame: true while keys belong to the file panel.
 pub static PANEL_KEYS: AtomicBool = AtomicBool::new(false);
 static SWALLOW_CHAR: AtomicBool = AtomicBool::new(false);
+static BARE_ALT: AtomicBool = AtomicBool::new(false);
 static RAW_KEYS: Mutex<Vec<RawKey>> = Mutex::new(Vec::new());
 static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 
@@ -600,8 +603,11 @@ unsafe extern "system" fn subclass_proc(
     match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             SWALLOW_CHAR.store(false, Ordering::Relaxed);
+            let vk = wparam.0 as u16;
+            if vk != VK_MENU.0 || lparam.0 & (1 << 30) == 0 {
+                BARE_ALT.store(vk == VK_MENU.0 && !down(VK_CONTROL.0) && !down(VK_SHIFT.0), Ordering::Relaxed);
+            }
             if PANEL_KEYS.load(Ordering::Relaxed) {
-                let vk = wparam.0 as u16;
                 let key = RawKey { vk, ctrl: down(VK_CONTROL.0), shift: down(VK_SHIFT.0), alt: down(VK_MENU.0) };
                 let numpad = matches!(vk, v if v == VK_ADD.0 || v == VK_SUBTRACT.0 || v == VK_MULTIPLY.0 || v == VK_DIVIDE.0);
                 let clip = key.ctrl && !key.alt && matches!(vk, 0x43 | 0x58 | 0x56); // C X V
@@ -623,11 +629,22 @@ unsafe extern "system" fn subclass_proc(
         WM_CHAR | WM_SYSCHAR if SWALLOW_CHAR.swap(false, Ordering::Relaxed) => return LRESULT(0),
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = wparam.0 as u16;
+            // egui exposes Alt as a modifier, so a press and release between frames
+            // would otherwise be invisible to the menu bar.
+            if vk == VK_MENU.0 && BARE_ALT.swap(false, Ordering::Relaxed) {
+                push_raw_key(RawKey::MENU_TOGGLE);
+                if let Some(ctx) = EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+            }
             if PANEL_KEYS.load(Ordering::Relaxed)
                 && (vk == VK_ADD.0 || vk == VK_SUBTRACT.0 || vk == VK_MULTIPLY.0 || vk == VK_DIVIDE.0)
             {
                 return LRESULT(0);
             }
+        }
+        WM_KILLFOCUS | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            BARE_ALT.store(false, Ordering::Relaxed);
         }
         // Alt or F10 alone would enter the (invisible) system menu loop and
         // freeze rendering; keep Alt+Space working.
