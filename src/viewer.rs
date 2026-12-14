@@ -2,6 +2,7 @@
 
 use crate::theme::Palette;
 use egui::{Align2, Color32, FontId, Key, PointerButton, Rect, Sense, Stroke, ViewportBuilder, ViewportId, pos2, vec2};
+use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
 
 const TEXT_CAP: u64 = 32 * 1024 * 1024;
+const HEX_ROW_BYTES: u64 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
@@ -21,6 +23,18 @@ pub enum Mode {
 struct TextPosition {
     line: usize,
     byte: usize,
+}
+
+#[derive(Clone, Copy)]
+enum CopyFormat {
+    Text,
+    Hex,
+}
+
+fn push_hex_byte(text: &mut String, byte: u8) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    text.push(DIGITS[(byte >> 4) as usize] as char);
+    text.push(DIGITS[(byte & 0x0F) as usize] as char);
 }
 
 fn find_match(line: &str, needle: &str) -> Option<Range<usize>> {
@@ -153,6 +167,7 @@ pub struct Viewer {
     visual_cols: usize,
     top: usize,
     sel: Option<(TextPosition, TextPosition)>,
+    hex_sel: Option<(u64, u64)>,
     image: Option<Result<(egui::TextureHandle, [usize; 2]), String>>,
     fit: bool,
     find: String,
@@ -182,6 +197,7 @@ impl Viewer {
             visual_cols: 0,
             top: 0,
             sel: None,
+            hex_sel: None,
             image: None,
             fit: true,
             find: String::new(),
@@ -205,6 +221,7 @@ impl Viewer {
         self.image = None;
         self.top = 0;
         self.sel = None;
+        self.hex_sel = None;
         self.found = None;
         self.mode = if is_image(&self.path) {
             Mode::Image
@@ -270,9 +287,9 @@ impl Viewer {
         }
     }
 
-    fn hex_bytes(&mut self, offset: u64, len: usize) -> Vec<u8> {
-        if offset + len as u64 <= self.head.len() as u64 {
-            return self.head[offset as usize..offset as usize + len].to_vec();
+    fn hex_bytes(&mut self, offset: u64, len: usize) -> &[u8] {
+        if offset.saturating_add(len as u64) <= self.head.len() as u64 {
+            return &self.head[offset as usize..offset as usize + len];
         }
         let block = offset / 65536 * 65536;
         if self.hex_cache.0 != block {
@@ -287,10 +304,7 @@ impl Viewer {
         }
         let start = (offset - block) as usize;
         let data = &self.hex_cache.1;
-        if start >= data.len() {
-            return Vec::new();
-        }
-        data[start..(start + len).min(data.len())].to_vec()
+        data.get(start..).map(|data| &data[..len.min(data.len())]).unwrap_or_default()
     }
 
     fn find_next(&mut self, backwards: bool) {
@@ -341,6 +355,67 @@ impl Viewer {
         Some(text)
     }
 
+    fn selected_hex_range(&self) -> Option<Range<u64>> {
+        let (a, b) = self.hex_sel?;
+        (a != b).then(|| a.min(b)..a.max(b))
+    }
+
+    fn read_hex_selection(&mut self, range: Range<u64>) -> std::io::Result<Cow<'_, [u8]>> {
+        if range.end <= self.head.len() as u64 {
+            return Ok(Cow::Borrowed(&self.head[range.start as usize..range.end as usize]));
+        }
+        let file = self.file.as_mut().ok_or_else(|| std::io::Error::other("File is unavailable"))?;
+        file.seek(SeekFrom::Start(range.start))?;
+        let mut bytes = vec![0; (range.end - range.start) as usize];
+        file.read_exact(&mut bytes)?;
+        Ok(Cow::Owned(bytes))
+    }
+
+    fn copy_hex_selection(&mut self, ctx: &egui::Context, format: CopyFormat) {
+        let Some(range) = self.selected_hex_range() else { return };
+        // The text clipboard requires one contiguous string, up to three times the raw size in Hex.
+        if range.end - range.start > TEXT_CAP {
+            self.message = "Select up to 32 MiB to copy".into();
+            ctx.request_repaint();
+            return;
+        }
+        let (encoding, bom_len) = encoding_rs::Encoding::for_bom(&self.head).unwrap_or_else(|| {
+            let encoding = if self.encoding == "UTF-8" { encoding_rs::UTF_8 } else { encoding_rs::WINDOWS_1252 };
+            (encoding, 0)
+        });
+        let starts_at_zero = range.start == 0;
+        let bytes = match self.read_hex_selection(range) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.message = format!("Could not copy selection ({error})");
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let text = match format {
+            CopyFormat::Hex => {
+                let mut text = String::with_capacity(bytes.len() * 3 - 1);
+                for (i, &byte) in bytes.iter().enumerate() {
+                    if i != 0 {
+                        text.push(' ');
+                    }
+                    push_hex_byte(&mut text, byte);
+                }
+                text
+            }
+            CopyFormat::Text => {
+                let bytes = if starts_at_zero && bytes.len() >= bom_len { &bytes[bom_len..] } else { &bytes };
+                let decoded = encoding.decode_without_bom_handling(bytes).0;
+                decoded.chars().map(|ch| if ch.is_control() && !matches!(ch, '\r' | '\n' | '\t') { '.' } else { ch }).collect()
+            }
+        };
+        ctx.copy_text(text);
+        if !self.message.is_empty() {
+            self.message.clear();
+            ctx.request_repaint();
+        }
+    }
+
     fn close(&mut self, ctx: &egui::Context) {
         self.closed = true;
         // The main window drops the viewport on its next frame.
@@ -352,7 +427,19 @@ impl Viewer {
         let pal = &self.pal.clone();
         {
             let ctx = ui.ctx().clone();
-            let copy = !self.find_focus && !ctx.text_edit_focused() && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+            let copy = if self.find_focus || ctx.text_edit_focused() {
+                None
+            } else {
+                ctx.input(|i| {
+                    if i.modifiers.ctrl && i.modifiers.shift && !i.modifiers.alt && i.key_pressed(Key::C) {
+                        Some(CopyFormat::Hex)
+                    } else if i.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
+                        Some(CopyFormat::Text)
+                    } else {
+                        None
+                    }
+                })
+            };
             if ctx.input(|i| i.viewport().close_requested()) {
                 self.close(&ctx);
                 return;
@@ -381,8 +468,14 @@ impl Viewer {
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
             });
-            if copy && let Some(text) = self.selected_text() {
-                ctx.copy_text(text);
+            match copy {
+                Some(format) if self.mode == Mode::Hex => self.copy_hex_selection(&ctx, format),
+                Some(CopyFormat::Text) => {
+                    if let Some(text) = self.selected_text() {
+                        ctx.copy_text(text);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -394,7 +487,7 @@ impl Viewer {
         let typing = ctx.text_edit_focused();
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
         let mods = ctx.input(|i| i.modifiers);
-        if pressed(Key::Escape) {
+        if pressed(Key::Escape) && !egui::Popup::is_any_open(ctx) {
             if self.find_open {
                 self.find_open = false;
             } else {
@@ -430,8 +523,12 @@ impl Viewer {
         if pressed(Key::F3) {
             self.find_next(mods.shift);
         }
-        if mods.ctrl && pressed(Key::A) && let Some(last) = self.lines.last() {
-            self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
+        if mods.ctrl && pressed(Key::A) {
+            if self.mode == Mode::Hex {
+                self.hex_sel = Some((0, self.size));
+            } else if let Some(last) = self.lines.last() {
+                self.sel = Some((TextPosition { line: 0, byte: 0 }, TextPosition { line: self.lines.len() - 1, byte: last.len() }));
+            }
         }
         if pressed(Key::F) && !mods.ctrl && self.mode == Mode::Image {
             self.fit = !self.fit;
@@ -647,27 +744,99 @@ impl Viewer {
 
     fn draw_hex(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
         let font = FontId::monospace(13.0);
-        let lh = ui.fonts_mut(|f| f.row_height(&font));
+        let (cw, lh) = ui.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
         let inner = rect.shrink2(vec2(6.0, 4.0));
         let rows = (inner.height() / lh).floor().max(1.0) as usize;
-        let total = self.size.div_ceil(16) as usize;
+        let total = self.size.div_ceil(HEX_ROW_BYTES) as usize;
         let inner = inner.intersect(self.scroll(ui, rect, rows, total, lh, pal));
+        if total == 0 || !inner.is_positive() {
+            return;
+        }
+
+        let address_width = (u64::BITS - (self.size - 1).leading_zeros()).div_ceil(4).max(8) as usize;
+        let hex_column = address_width + 2;
+        let ascii_column = hex_column + HEX_ROW_BYTES as usize * 3 + 2;
+        let hex_x = inner.left() + hex_column as f32 * cw;
+        let ascii_x = inner.left() + ascii_column as f32 * cw;
+        let data_rect = Rect::from_min_max(pos2(hex_x, inner.top()), pos2(ascii_x + HEX_ROW_BYTES as f32 * cw, inner.bottom())).intersect(inner);
+        if data_rect.is_positive() {
+            let response = ui.interact(data_rect, egui::Id::unique(("lister-hex", self.id)), Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::Text);
+            let primary = PointerButton::Primary;
+            let pressed = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.button_pressed(primary));
+            let dragging = response.dragged_by(primary) || response.drag_stopped_by(primary);
+            if (pressed || dragging) && let Some(pointer) = response.interact_pointer_pos() {
+                let byte_at = |point: egui::Pos2| {
+                    let row = ((point.y - inner.top()).clamp(0.0, inner.height()) / lh) as u64;
+                    let column = if point.x >= ascii_x {
+                        ((point.x - ascii_x) / cw).round()
+                    } else {
+                        (((point.x - hex_x) / cw + 2.0) / 3.0).floor()
+                    }.clamp(0.0, HEX_ROW_BYTES as f32) as u64;
+                    ((self.top as u64 + row) * HEX_ROW_BYTES).saturating_add(column).min(self.size)
+                };
+                let end = byte_at(pointer);
+                let anchor = if pressed || response.drag_started_by(primary) {
+                    byte_at(ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer))
+                } else {
+                    self.hex_sel.map_or(end, |(anchor, _)| anchor)
+                };
+                self.hex_sel = Some((anchor, end));
+            } else if response.clicked_by(primary) {
+                self.hex_sel = None;
+            }
+            response.context_menu(|ui| {
+                let has_selection = self.selected_hex_range().is_some();
+                for (label, shortcut, format) in [
+                    ("Copy as text", "Ctrl+C", CopyFormat::Text),
+                    ("Copy as hexadecimal", "Ctrl+Shift+C", CopyFormat::Hex),
+                ] {
+                    if ui.add_enabled(has_selection, egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+                        self.copy_hex_selection(ui.ctx(), format);
+                        ui.close();
+                    }
+                }
+            });
+        }
+
+        let selection = self.selected_hex_range();
         let painter = ui.painter().with_clip_rect(inner);
         for r in 0..=rows {
             let row = self.top + r;
             if row >= total {
                 break;
             }
-            let off = row as u64 * 16;
-            let bytes = self.hex_bytes(off, 16);
-            let mut hex = String::new();
+            let off = row as u64 * HEX_ROW_BYTES;
+            let bytes = self.hex_bytes(off, HEX_ROW_BYTES as usize);
+            let mut line = format!("{off:0address_width$X}  ");
             for (i, b) in bytes.iter().enumerate() {
-                hex.push_str(&format!("{b:02X}"));
-                hex.push(if i == 7 { '-' } else { ' ' });
+                push_hex_byte(&mut line, *b);
+                line.push(if i == 7 { '-' } else { ' ' });
             }
-            let ascii: String = bytes.iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }).collect();
-            let line = format!("{off:08X}  {hex:<48}  {ascii}");
-            painter.text(pos2(inner.left(), inner.top() + r as f32 * lh), Align2::LEFT_TOP, line, font.clone(), pal.text);
+            for _ in bytes.len()..HEX_ROW_BYTES as usize {
+                line.push_str("   ");
+            }
+            line.push_str("  ");
+            line.extend(bytes.iter().map(|&b| if (32..127).contains(&b) { b as char } else { '.' }));
+            let pos = pos2(inner.left(), inner.top() + r as f32 * lh);
+            let galley = painter.layout_no_wrap(line, font.clone(), pal.text);
+            if let Some(selected) = &selection {
+                let count = bytes.len() as u64;
+                let start = selected.start.saturating_sub(off).min(count) as usize;
+                let end = selected.end.saturating_sub(off).min(count) as usize;
+                if start < end {
+                    let x = |ch| pos.x + galley.pos_from_cursor(egui::text::CCursor::new(ch)).left();
+                    let highlight = |from, to| painter.rect_filled(
+                        Rect::from_min_max(pos2(x(from), pos.y), pos2(x(to), pos.y + lh)), 0.0, pal.cursor_fill,
+                    );
+                    for byte in start..end {
+                        let col = hex_column + 3 * byte;
+                        highlight(col, col + 2);
+                    }
+                    highlight(ascii_column + start, ascii_column + end);
+                }
+            }
+            painter.galley(pos, galley, pal.text);
         }
     }
 
@@ -739,6 +908,77 @@ mod tests {
 
     fn key_press(key: Key, modifiers: Modifiers) -> Vec<Event> {
         [true, false].into_iter().map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }).collect()
+    }
+
+    #[test]
+    fn lister_selects_and_copies_the_same_hex_bytes_from_either_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.bin");
+        let bytes = b"0123456789abcdefghijklmnopqrstuvwx";
+        std::fs::write(&path, bytes).unwrap();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 340.0));
+        let pal = Palette::light();
+        let byte_point = |frame: &egui::FullOutput, offset: usize, ascii: bool| {
+            let row = format!("{:08X}  ", offset / 16 * 16);
+            let shape = frame.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(&row) => Some(t),
+                _ => None,
+            }).unwrap();
+            let ch = if ascii { 60 + offset % 16 } else { 10 + 3 * (offset % 16) };
+            shape.pos + shape.galley.pos_from_cursor(egui::text::CCursor::new(ch)).center().to_vec2()
+        };
+
+        for (start_ascii, end_ascii, reverse, scale) in [
+            (false, false, false, 1.0), (true, true, true, 1.5), (true, false, false, 2.0), (false, true, true, 1.5),
+        ] {
+            let ctx = egui::Context::default();
+            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), pal.clone());
+            viewer.mode = Mode::Hex;
+            let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, scale, events);
+            let first = draw(&mut viewer, vec![]);
+            let (start, end) = if reverse { (22, 6) } else { (6, 22) };
+            let anchor = byte_point(&first, start, start_ascii);
+            let head = byte_point(&first, end, end_ascii);
+            draw(&mut viewer, vec![Event::PointerMoved(anchor), mouse_button(anchor, true)]);
+            draw(&mut viewer, vec![Event::PointerMoved(head)]);
+            let selected = draw(&mut viewer, vec![mouse_button(head, false)]);
+            assert_eq!(viewer.selected_hex_range(), Some(6..22));
+            for ascii in [false, true] {
+                let point = byte_point(&selected, 8, ascii) + vec2(1.0, 0.0);
+                assert!(selected.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                    if r.fill == pal.cursor_fill && r.rect.contains(point))), "selection in ascii={ascii}");
+            }
+
+            let copied = draw(&mut viewer, vec![Event::Copy]);
+            assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+                if text == "6789abcdefghijkl")));
+            let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
+            let copied = draw(&mut viewer, std::iter::once(Event::ModifiersChanged(mods)).chain(key_press(Key::C, mods)).collect());
+            assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+                if text == "36 37 38 39 61 62 63 64 65 66 67 68 69 6A 6B 6C")));
+        }
+    }
+
+    #[test]
+    fn lister_copies_hex_selection_outside_the_text_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.bin");
+        let offset = 65_534;
+        let mut bytes = vec![0; offset];
+        bytes.extend(b"caf\xe9\0\r\nLast");
+        std::fs::write(&path, &bytes).unwrap();
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, Palette::light());
+        viewer.head.truncate(16);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 340.0));
+        viewer.hex_sel = Some((viewer.size, offset as u64));
+        let copied = frame(&mut viewer, &ctx, screen, 1.0, vec![Event::Copy]);
+        assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+            if text == "café.\r\nLast")));
+
+        let select_all = std::iter::once(Event::ModifiersChanged(Modifiers::CTRL)).chain(key_press(Key::A, Modifiers::CTRL)).collect();
+        frame(&mut viewer, &ctx, screen, 1.0, select_all);
+        assert_eq!(viewer.selected_hex_range(), Some(0..bytes.len() as u64));
     }
 
     #[test]
@@ -830,6 +1070,10 @@ mod tests {
             viewer.mode = mode;
             let selection = Some((TextPosition { line: 1, byte: 0 }, TextPosition { line: 3, byte: 2 }));
             viewer.sel = selection;
+            let hex_selection = Some((12, 32));
+            if mode == Mode::Hex {
+                viewer.hex_sel = hex_selection;
+            }
             let frame = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, scale, events);
             let key = |key| key_press(key, Modifiers::NONE);
             let button = mouse_button;
@@ -863,6 +1107,7 @@ mod tests {
             assert_eq!(viewer.top, last);
             frame(&mut viewer, vec![button(outside, false)]);
             assert_eq!(viewer.sel, selection);
+            assert_eq!(viewer.hex_sel, if mode == Mode::Hex { hex_selection } else { None });
 
             let wheel_at = track.center();
             frame(&mut viewer, vec![
