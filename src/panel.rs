@@ -108,6 +108,8 @@ pub struct Tab {
     pub view: ViewMode,
     pub filter: FileFilter,
     pub quick_filter: Option<String>,
+    pub search_text: String,
+    search_hidden: Vec<(usize, FileEntry)>,
     pub branch: bool,
     pub history: Vec<Location>,
     pub hist_pos: usize,
@@ -141,6 +143,8 @@ impl Tab {
             view,
             filter: FileFilter::All,
             quick_filter: None,
+            search_text: String::new(),
+            search_hidden: Vec::new(),
             branch: false,
             hist_pos: 0,
             error: None,
@@ -186,6 +190,68 @@ impl Tab {
         }
         vfs::sort_entries(&mut entries, self.sort);
         self.entries = entries;
+        self.partition_search();
+    }
+
+    fn partition_search(&mut self) {
+        self.search_hidden.clear();
+        if self.search_text.is_empty() {
+            return;
+        }
+        let matches = quick_matcher(&self.search_text);
+        for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
+            if !entry.is_parent && matches(&entry.name) {
+                self.entries.push(entry);
+            } else {
+                self.search_hidden.push((index, entry));
+            }
+        }
+    }
+
+    fn restore_search_rows(&mut self) {
+        if self.search_hidden.is_empty() {
+            return;
+        }
+        let mut visible = std::mem::take(&mut self.entries).into_iter();
+        for (index, entry) in self.search_hidden.drain(..) {
+            self.entries.extend(visible.by_ref().take(index.saturating_sub(self.entries.len())));
+            self.entries.push(entry);
+        }
+        self.entries.extend(visible);
+    }
+
+    /// The whole listing in display order, including the rows a live search hides.
+    pub fn full_listing(&self) -> Vec<FileEntry> {
+        let mut out = Vec::with_capacity(self.entries.len() + self.search_hidden.len());
+        let mut visible = self.entries.iter();
+        for (index, entry) in &self.search_hidden {
+            out.extend(visible.by_ref().take(index.saturating_sub(out.len())).cloned());
+            out.push(entry.clone());
+        }
+        out.extend(visible.cloned());
+        out
+    }
+
+    /// The entry called `name`, also when a live search hides it.
+    pub fn entry_named_mut(&mut self, name: &str) -> Option<&mut FileEntry> {
+        match self.index_of(name) {
+            Some(i) => self.entries.get_mut(i),
+            None => self.search_hidden.iter_mut().map(|(_, e)| e).find(|e| e.name.eq_ignore_ascii_case(name)),
+        }
+    }
+
+    pub fn set_search_text(&mut self, text: String) {
+        if self.search_text == text {
+            return;
+        }
+        let focus = self.cursor_entry().map(key_of);
+        self.restore_search_rows();
+        self.search_text = text;
+        self.partition_search();
+        self.cursor = focus.and_then(|k| self.entries.iter().position(|e| key_of(e) == k)).unwrap_or(0);
+        self.top = 0;
+        self.anchor = None;
+        self.follow_cursor = true;
     }
 
     /// Changes to a new location. On failure the tab stays where it was.
@@ -207,6 +273,7 @@ impl Tab {
                 self.error = None;
                 if loc != self.loc {
                     self.quick_filter = None;
+                    self.search_text.clear();
                     self.history.truncate(self.hist_pos + 1);
                     if self.history.last() != Some(&loc) {
                         self.history.push(loc.clone());
@@ -238,9 +305,10 @@ impl Tab {
     /// Applies a re-read of the current location.
     pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) {
         let cursor_name = self.cursor_entry().map(|e| e.name.clone());
-        let selected: HashSet<String> = self.entries.iter().filter(|e| e.selected).map(|e| key_of(e)).collect();
+        let all = self.entries.iter().chain(self.search_hidden.iter().map(|(_, e)| e));
+        let selected: HashSet<String> = all.clone().filter(|e| e.selected).map(key_of).collect();
         let sizes: HashMap<String, u64> =
-            self.entries.iter().filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();
+            all.filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();
         let old_cursor = self.cursor;
         match listing {
             Ok((mut entries, zip)) => {
@@ -278,7 +346,9 @@ impl Tab {
     /// Re-sorts / re-filters without touching the disk.
     pub fn resort(&mut self) {
         let cursor_name = self.cursor_entry().map(|e| e.name.clone());
+        self.restore_search_rows();
         vfs::sort_entries(&mut self.entries, self.sort);
+        self.partition_search();
         self.cursor = cursor_name.and_then(|n| self.index_of(&n)).unwrap_or(0);
         self.follow_cursor = true;
     }
@@ -457,6 +527,15 @@ impl Tab {
     }
 }
 
+pub fn quick_matcher(text: &str) -> impl Fn(&str) -> bool {
+    let anywhere = text.starts_with('*');
+    let needle = text.trim_start_matches('*').to_lowercase();
+    move |name| {
+        let name = name.to_lowercase();
+        if anywhere { name.contains(&needle) } else { name.starts_with(&needle) }
+    }
+}
+
 fn key_of(e: &FileEntry) -> String {
     match &e.full_path {
         Some(p) => p.to_string_lossy().into_owned(),
@@ -556,6 +635,29 @@ mod tests {
         tab.refresh(opts, &mut zips);
         assert_eq!(tab.cursor_entry().unwrap().name, "d.md");
         assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected);
+    }
+
+    #[test]
+    fn live_search_narrows_and_restores_the_current_listing() {
+        let (_d, mut tab, mut zips) = tab_with_files();
+        tab.toggle(tab.index_of("a.rs").unwrap());
+        tab.set_search_text("Z".into());
+        assert_eq!(tab.entries.len(), 1);
+        assert_eq!(tab.cursor_entry().unwrap().name, "zdir");
+        tab.set_search_text("zz".into());
+        assert!(tab.targets().is_empty());
+        tab.refresh(ListOptions::default(), &mut zips);
+        tab.set_search_text("*TXT".into());
+        assert_eq!(tab.entries.len(), 2);
+        let all: Vec<_> = tab.full_listing().into_iter().map(|e| e.name).collect();
+        assert_eq!(all, ["..", "zdir", "a.rs", "b.txt", "c.TXT", "d.md"]);
+        tab.entry_named_mut("zdir").unwrap().dir_size = Some(7);
+        tab.set_cursor(1);
+        tab.set_search_text(String::new());
+        assert_eq!(tab.entries.len(), 6);
+        assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
+        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
+        assert_eq!(tab.entries[tab.index_of("zdir").unwrap()].dir_size, Some(7));
     }
 
     #[test]

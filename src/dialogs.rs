@@ -489,6 +489,13 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     let list_changed = new.show_hidden != app.cfg.show_hidden;
                     let tree_changed = new.separate_tree != app.cfg.separate_tree;
                     app.cfg = new;
+                    if !app.cfg.filter_while_searching || app.cfg.quick_search == QuickSearchMode::Disabled {
+                        for panel in &mut app.panels {
+                            for tab in &mut panel.tabs {
+                                tab.set_search_text(String::new());
+                            }
+                        }
+                    }
                     if tree_changed {
                         app.set_separate_tree(app.cfg.separate_tree);
                     }
@@ -821,10 +828,14 @@ fn options_ui(ui: &mut Ui, cfg: &mut Config) -> Option<usize> {
         ui.label(RichText::new("Operation").strong());
         ui.end_row();
         ui.label("Quick search");
-        egui::ComboBox::from_id_salt("qs").selected_text(cfg.quick_search.label()).show_ui(ui, |ui| {
-            for m in QuickSearchMode::ALL {
-                ui.selectable_value(&mut cfg.quick_search, m, m.label());
-            }
+        ui.vertical(|ui| {
+            egui::ComboBox::from_id_salt("qs").selected_text(cfg.quick_search.label()).show_ui(ui, |ui| {
+                for m in QuickSearchMode::ALL {
+                    ui.selectable_value(&mut cfg.quick_search, m, m.label());
+                }
+            });
+            let enabled = cfg.quick_search != QuickSearchMode::Disabled;
+            ui.add_enabled(enabled, egui::Checkbox::new(&mut cfg.filter_while_searching, "Hide non-matching files and folders"));
         });
         ui.end_row();
         ui.label("Mouse selection");

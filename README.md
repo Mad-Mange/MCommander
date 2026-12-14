@@ -102,6 +102,8 @@ The release build is a single self-contained `mcommander.exe`; copy it anywhere 
 
 Typing goes to the command line at the bottom (`cd`, `md`, `rd` and drive changes run internally; anything else starts in the current folder; launchers of Windows programs such as VS Code's `code .` start without a console window), unless you choose a letter-only quick search mode in the options, as in Total Commander.
 
+With **Configuration > Options > Quick search > Hide non-matching files and folders** turned on, quick search filters the panel as you type instead of jumping to the first match. Names match from the beginning, or anywhere when the text starts with `*`. Up/Down move through the matches, Backspace widens the filter, and Esc or changing folders clears it. Selected files that the filter hides are left out of file operations.
+
 ## Settings
 
 Settings live in `%APPDATA%\MCommander\mcommander.ini`. On the very first start MCommander looks for Total Commander's `wincmd.ini` (in `%COMMANDER_INI%`, `%APPDATA%\GHISLER` or the TC folder) and imports the parts that map one-to-one, plus the connections in `wcx_ftp.ini` (without passwords, which TC only scrambles). You can import again at any time with **Configuration > Import Total Commander Settings**, or **Import from TC** in the connection dialog. MCommander never writes to Total Commander's files.

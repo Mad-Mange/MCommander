@@ -543,6 +543,9 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if let Some(q) = &tab.quick_filter {
         suffix.push_str(&format!("  [filter: {q}]"));
     }
+    if !tab.search_text.is_empty() {
+        suffix.push_str(&format!("  [search: {}]", tab.search_text));
+    }
     // Left: tiny triangle like TC (opens history).
     let tri = Rect::from_min_size(rect.min, vec2(14.0, rect.height()));
     let tri_resp = ui.interact(tri, egui::Id::unique(("hdrhist", side.index())), Sense::click());
@@ -1060,10 +1063,14 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
 
     // Quick search box.
     if active_panel {
-        if let Some(q) = &app.quick {
+        // A quick search box, or the text of a live search filter.
+        let search = app.tab(side).search_text.as_str();
+        let text = app.quick.as_ref().map(|q| q.text.as_str()).or((!search.is_empty()).then_some(search));
+        if let Some(text) = text {
+            let label = format!("Search: {text}");
             let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(220.0, rh + 4.0));
             ui.painter().rect(r, 2.0, pal.input_bg, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
-            ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, format!("Search: {}", q.text), fnt.clone(), pal.text);
+            ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, label, fnt.clone(), pal.text);
         }
     }
 

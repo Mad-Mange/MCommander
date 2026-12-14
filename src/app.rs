@@ -830,10 +830,10 @@ impl App {
             match msg {
                 BgMsg::DirSize { side, loc, name, size } => {
                     let tab = self.tab_mut(side);
-                    if tab.loc == loc {
-                        if let Some(i) = tab.index_of(&name) {
-                            tab.entries[i].dir_size = Some(size);
-                        }
+                    if tab.loc == loc
+                        && let Some(e) = tab.entry_named_mut(&name)
+                    {
+                        e.dir_size = Some(size);
                     }
                 }
                 BgMsg::DriveInfo { letter, label, space } => {
@@ -1005,7 +1005,9 @@ impl App {
         let mut close_quick = false;
         let mut exec_cmdline: Option<bool> = None;
         let mut escape = false;
-        let quick_open = self.quick.is_some();
+        let live_filter = self.cfg.filter_while_searching && self.cmdline.is_empty() && !self.cmd_active && !in_tree;
+        let filtering = live_filter && !self.atab().search_text.is_empty();
+        let quick_open = self.quick.is_some() || filtering;
         let cmd_active = self.cmd_active;
 
         ctx.input_mut(|i| {
@@ -1028,6 +1030,9 @@ impl App {
                                 return false;
                             }
                             Key::Escape => {
+                                if filtering {
+                                    escape = true;
+                                }
                                 close_quick = true;
                                 return false;
                             }
@@ -1036,6 +1041,7 @@ impl App {
                                 cmds.push(Cmd::Open);
                                 return false;
                             }
+                            Key::Space if filtering && !m.any() => return false,
                             _ if letter_of(key).is_some() && (m.ctrl && m.alt || m.alt && !m.ctrl || !m.any() || m.shift_only()) => {}
                             _ => close_quick = true,
                         }
@@ -1057,6 +1063,7 @@ impl App {
                         };
                         if trigger {
                             quick_chars.push(c);
+                            eat_alt_text = Some(c);
                             return false;
                         }
                     }
@@ -1120,7 +1127,14 @@ impl App {
         if close_quick {
             self.quick = None;
         }
-        if quick_back {
+        if live_filter && (quick_back || !quick_chars.is_empty()) {
+            let mut text = self.atab().search_text.clone();
+            if quick_back {
+                text.pop();
+            }
+            text.push_str(&quick_chars);
+            self.atab_mut().set_search_text(text);
+        } else if quick_back {
             if let Some(q) = &mut self.quick {
                 q.text.pop();
                 q.last = Instant::now();
@@ -1129,7 +1143,7 @@ impl App {
                 }
             }
         }
-        if !quick_chars.is_empty() {
+        if !live_filter && !quick_chars.is_empty() {
             let sticky = !matches!(qs_mode, QuickSearchMode::Letters);
             let q = self.quick.get_or_insert(QuickSearch { text: String::new(), last: Instant::now(), sticky });
             q.text.push_str(&quick_chars);
@@ -1137,7 +1151,9 @@ impl App {
             let text = q.text.clone();
             self.quick_search_find(&text, 0);
         }
-        if quick_nav != 0 {
+        if filtering && quick_nav != 0 {
+            self.atab_mut().move_cursor(quick_nav);
+        } else if quick_nav != 0 {
             if let Some(q) = &mut self.quick {
                 q.last = Instant::now();
                 let text = q.text.clone();
@@ -1145,7 +1161,9 @@ impl App {
             }
         }
         if escape {
-            if self.atab().loading.is_some() {
+            if filtering {
+                self.atab_mut().set_search_text(String::new());
+            } else if self.atab().loading.is_some() {
                 // Stop waiting for a slow drive; the result will be ignored.
                 self.atab_mut().loading = None;
             } else if self.quick.is_some() {
@@ -1268,19 +1286,13 @@ impl App {
         if n == 0 || text.is_empty() {
             return;
         }
-        let needle = text.to_lowercase();
-        let anywhere = needle.starts_with('*');
-        let needle = needle.trim_start_matches('*').to_string();
-        let matches = |e: &FileEntry| {
-            let name = e.name.to_lowercase();
-            if anywhere { name.contains(&needle) } else { name.starts_with(&needle) }
-        };
+        let matches = crate::panel::quick_matcher(text);
         let start = tab.cursor as isize;
         let step = if dir < 0 { -1 } else { 1 };
         let first = if dir == 0 { 0 } else { step };
         for k in 0..n as isize {
             let i = (start + first + k * step).rem_euclid(n as isize) as usize;
-            if !tab.entries[i].is_parent && matches(&tab.entries[i]) {
+            if !tab.entries[i].is_parent && matches(&tab.entries[i].name) {
                 tab.set_cursor(i);
                 return;
             }
@@ -1749,7 +1761,7 @@ impl App {
                 let mut nt = Tab::new(t.loc.clone(), t.sort, t.view);
                 if self.is_slow(&t.loc) {
                     // Duplicate what is shown instead of re-reading a slow location.
-                    nt.entries = t.entries.iter().cloned().map(|mut e| {
+                    nt.entries = t.full_listing().into_iter().map(|mut e| {
                         e.selected = false;
                         e
                     }).collect();

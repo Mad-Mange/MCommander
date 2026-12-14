@@ -79,6 +79,7 @@ pub struct Config {
     pub file: PathBuf,
     pub theme: ThemeMode,
     pub quick_search: QuickSearchMode,
+    pub filter_while_searching: bool,
     pub show_hidden: bool,
     pub dir_brackets: bool,
     pub use_recycle_bin: bool,
@@ -134,6 +135,7 @@ impl Default for Config {
             file: default_config_path(),
             theme: ThemeMode::System,
             quick_search: QuickSearchMode::CtrlAlt,
+            filter_while_searching: false,
             show_hidden: false,
             dir_brackets: true,
             use_recycle_bin: true,
@@ -296,6 +298,7 @@ impl Config {
             quick_search: QuickSearchMode::from_i64(ini.get_i64("Configuration", "QuickSearch").unwrap_or(0)),
             show_hidden: b("ShowHidden", d.show_hidden),
             dir_brackets: b("DirBrackets", d.dir_brackets),
+            filter_while_searching: b("FilterWhileSearching", d.filter_while_searching),
             use_recycle_bin: b("UseRecycleBin", d.use_recycle_bin),
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
             space_calculates_dirs: b("SpaceCalculatesDirs", d.space_calculates_dirs),
@@ -358,6 +361,7 @@ impl Config {
         let flags = [
             ("ShowHidden", self.show_hidden),
             ("DirBrackets", self.dir_brackets),
+            ("FilterWhileSearching", self.filter_while_searching),
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
             ("SpaceCalculatesDirs", self.space_calculates_dirs),
@@ -623,6 +627,7 @@ PopupDelay=800
         let mut c = Config::default();
         c.theme = ThemeMode::Dark;
         c.quick_search = QuickSearchMode::Alt;
+        c.filter_while_searching = true;
         c.left.tabs = vec!["c:\\".into(), "d:\\x\\".into()];
         c.left.active_tab = 1;
         c.left.sort = SortSpec { column: SortColumn::Size, reverse: true };
@@ -636,6 +641,7 @@ PopupDelay=800
         let back = Config::from_ini(&Ini::parse(&c.to_ini().to_string()));
         assert_eq!(back.theme, ThemeMode::Dark);
         assert_eq!(back.quick_search, QuickSearchMode::Alt);
+        assert!(back.filter_while_searching);
         assert_eq!(back.left.tabs, c.left.tabs);
         assert_eq!(back.left.active_tab, 1);
         assert_eq!(back.left.sort, c.left.sort);
