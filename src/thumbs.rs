@@ -94,7 +94,7 @@ impl ThumbCache {
         let key: Key = (path.to_path_buf(), modified);
         if let Some(e) = self.entries.get_mut(&key) {
             e.last_used = self.frame;
-            return e.texture.as_ref().map(|t| (t.id(), t.size_vec2()));
+            return e.texture.as_ref().map(|t| (t.id(), t.resolution_vec2()));
         }
         // (Re-)queue on top so visible items are produced first.
         let (lock, cv) = &*self.queue;

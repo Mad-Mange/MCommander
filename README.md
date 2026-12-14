@@ -10,7 +10,7 @@ Total Commander's workflow and key layout, rebuilt from scratch, with light and 
 
 ![Rust](https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
-![egui](https://img.shields.io/badge/UI-egui%200.37-2E7FD8)
+![egui](https://img.shields.io/badge/UI-egui%200.38-2E7FD8)
 ![License](https://img.shields.io/badge/license-MIT-466A4A)
 
 </div>

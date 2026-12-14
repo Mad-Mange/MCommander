@@ -3373,9 +3373,9 @@ pub fn fxhash(s: &str) -> u64 {
 }
 
 fn save_png(path: &Path, img: &egui::ColorImage) -> image::ImageResult<()> {
-    let [w, h] = img.size;
+    let [w, h] = img.resolution();
     let mut buf = Vec::with_capacity(w * h * 4);
-    for c in &img.pixels {
+    for c in img.pixels() {
         buf.extend_from_slice(&c.to_srgba_unmultiplied());
     }
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgba8)
