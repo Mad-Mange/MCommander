@@ -1714,10 +1714,23 @@ impl App {
         let cd_arg = if lower == "cd" || lower == "chdir" {
             Some("")
         } else if lower.strip_prefix("cd").is_some_and(|r| r.starts_with(['\\', '.', ' ', '/'])) {
-            Some(line[2..].trim().trim_start_matches("/d ").trim())
+            let arg = line[2..].trim();
+            let path = match arg.split_once(char::is_whitespace) {
+                Some((flag, path)) if flag.eq_ignore_ascii_case("/d") => path.trim(),
+                _ => arg,
+            };
+            Some(path)
         } else {
             None
         };
+        if cd_arg.is_some_and(|arg| arg.trim_matches('"') == "~") {
+            if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|path| path.is_absolute()) {
+                self.go(side, Location::fs(home), None);
+            } else {
+                self.error("Could not locate the Windows user profile.");
+            }
+            return;
+        }
         if cd_arg.is_some_and(|arg| self.goto_unc_computer(side, arg)) {
             return;
         }

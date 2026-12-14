@@ -3345,6 +3345,23 @@ mod tests {
     }
 
     #[test]
+    fn command_line_cd_tilde_opens_the_windows_profile_in_the_active_panel() {
+        let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let start = Location::fs(dir.path());
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for line in ["cd ~", r#"CD /D "~""#] {
+            app.go(Side::Right, start.clone(), None);
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, vec![egui::Event::Text(line.into())]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.dialog.is_none());
+            assert_eq!(app.tab(Side::Right).loc, Location::fs(&home), "{line}");
+            assert_eq!(app.tab(Side::Left).loc, start);
+        }
+    }
+
+    #[test]
     fn command_line_cd_opens_a_unc_computer_in_the_active_panel() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _ctx) = test_app(dir.path(), ViewMode::Brief);
