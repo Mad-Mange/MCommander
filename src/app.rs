@@ -750,9 +750,30 @@ impl App {
     }
 
     pub fn open_viewer(&mut self, path: PathBuf) {
+        match crate::viewer::ViewerFile::open(&path) {
+            Ok(file) => self.show_viewer_file(path, file, None),
+            Err(error) => self.viewer_open_error(path, error, None),
+        }
+    }
+
+    pub(crate) fn show_viewer_file(&mut self, path: PathBuf, file: crate::viewer::ViewerFile, target: Option<egui::ViewportId>) {
+        if let Some(target) = target {
+            if let Some(viewer) = self.viewers.iter_mut().find(|v| v.viewport_id() == target) {
+                viewer.replace_file(path, file);
+            }
+            return;
+        }
         let id = self.next_viewer;
         self.next_viewer += 1;
-        self.viewers.push(crate::viewer::ViewerWindow::open(id, path, &self.pal));
+        self.viewers.push(crate::viewer::ViewerWindow::open(id, path, file, &self.pal));
+    }
+
+    pub(crate) fn viewer_open_error(&mut self, path: PathBuf, error: std::io::Error, target: Option<egui::ViewportId>) {
+        if error.raw_os_error() == Some(5) && win::admin_listing::can_retry(&path) {
+            self.dialog = Some(Dialog::AdminView { path, target, result: None });
+        } else {
+            self.error(format!("Cannot open for viewing.\n{}\n{error}", path.display()));
+        }
     }
 
     pub fn shell_open(&mut self, path: &Path) {
@@ -2929,9 +2950,7 @@ impl App {
             return;
         }
         if let Some(p) = self.materialize(side, c) {
-            let id = self.next_viewer;
-            self.next_viewer += 1;
-            self.viewers.push(crate::viewer::ViewerWindow::open(id, p, &self.pal));
+            self.open_viewer(p);
         }
     }
 
@@ -3534,6 +3553,12 @@ impl eframe::App for App {
         // Viewer windows.
         let pal = self.pal.clone();
         self.viewers.retain_mut(|v| v.show(&ctx, &pal));
+        if self.dialog.is_none()
+            && let Some((id, (path, error))) = self.viewers.iter().find_map(|v| v.take_open_error().map(|error| (v.viewport_id(), error)))
+        {
+            self.viewer_open_error(path, error, Some(id));
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
         // Search window.
         if let Some(s) = self.search.take() {
             for action in s.show(&ctx, &pal) {
@@ -3555,9 +3580,10 @@ impl eframe::App for App {
                         s.hide(&ctx);
                     }
                     A::View(p) => {
-                        let id = self.next_viewer;
-                        self.next_viewer += 1;
-                        self.viewers.push(crate::viewer::ViewerWindow::open(id, p, &pal));
+                        self.open_viewer(p);
+                        if self.dialog.is_some() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
                     }
                 }
             }

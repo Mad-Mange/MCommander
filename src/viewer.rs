@@ -3,7 +3,8 @@
 use crate::theme::Palette;
 use egui::{Align2, Color32, FontId, Key, PointerButton, Rect, Sense, Stroke, ViewportBuilder, ViewportId, pos2, vec2};
 use std::borrow::Cow;
-use std::io::{Read, Seek, SeekFrom};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -74,10 +75,31 @@ pub fn is_image(p: &Path) -> bool {
 }
 
 pub fn read_head(p: &Path, n: u64) -> std::io::Result<Vec<u8>> {
-    let mut f = std::fs::File::open(p)?;
+    read_prefix(&mut File::open(p)?, n)
+}
+
+fn read_prefix(file: &mut File, limit: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();
-    f.by_ref().take(n).read_to_end(&mut buf)?;
+    file.take(limit).read_to_end(&mut buf)?;
     Ok(buf)
+}
+
+pub struct ViewerFile {
+    file: File,
+    size: u64,
+    head: Vec<u8>,
+}
+
+impl ViewerFile {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::read(File::open(path)?)
+    }
+
+    pub fn read(mut file: File) -> io::Result<Self> {
+        let size = file.metadata()?.len();
+        let head = read_prefix(&mut file, TEXT_CAP)?;
+        Ok(Self { file, size, head })
+    }
 }
 
 pub fn looks_binary(bytes: &[u8]) -> bool {
@@ -122,13 +144,21 @@ pub struct ViewerWindow {
 }
 
 impl ViewerWindow {
-    pub fn open(id: u64, path: PathBuf, pal: &Palette) -> ViewerWindow {
-        let viewer = Viewer::new(ViewportId::from_hash_of(("lister", id)), path, pal.clone());
+    pub fn open(id: u64, path: PathBuf, file: ViewerFile, pal: &Palette) -> ViewerWindow {
+        let viewer = Viewer::new(ViewportId::from_hash_of(("lister", id)), path, file, pal.clone());
         ViewerWindow { id: viewer.id, state: Arc::new(Mutex::new(viewer)), title_dark: None }
     }
 
     pub fn viewport_id(&self) -> ViewportId {
         self.id
+    }
+
+    pub fn take_open_error(&self) -> Option<(PathBuf, io::Error)> {
+        self.state.lock().unwrap().open_error.take()
+    }
+
+    pub fn replace_file(&mut self, path: PathBuf, file: ViewerFile) {
+        self.state.lock().unwrap().load(path, file);
     }
 
     /// Keeps the window alive for this frame. Returns false once it was closed.
@@ -186,12 +216,13 @@ pub struct Viewer {
     find_focus: bool,
     found: Option<(TextPosition, TextPosition)>,
     message: String,
-    file: Option<std::fs::File>,
+    open_error: Option<(PathBuf, io::Error)>,
+    file: File,
     hex_cache: (u64, Vec<u8>),
 }
 
 impl Viewer {
-    fn new(id: ViewportId, path: PathBuf, pal: Palette) -> Viewer {
+    fn new(id: ViewportId, path: PathBuf, source: ViewerFile, pal: Palette) -> Viewer {
         let mut v = Viewer {
             id,
             pal,
@@ -216,24 +247,31 @@ impl Viewer {
             find_focus: false,
             found: None,
             message: String::new(),
-            file: None,
+            open_error: None,
+            file: source.file,
             hex_cache: (u64::MAX, Vec::new()),
         };
-        v.load();
+        v.set_preview(source.size, source.head);
         v
     }
 
-    fn load(&mut self) {
-        self.size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        self.head = read_head(&self.path, TEXT_CAP).unwrap_or_default();
+    fn load(&mut self, path: PathBuf, source: ViewerFile) {
+        self.path = path;
+        self.file = source.file;
+        self.set_preview(source.size, source.head);
+    }
+
+    fn set_preview(&mut self, size: u64, head: Vec<u8>) {
+        self.size = size;
+        self.head = head;
         self.truncated = self.size > self.head.len() as u64;
-        self.file = std::fs::File::open(&self.path).ok();
         self.hex_cache = (u64::MAX, Vec::new());
         self.image = None;
         self.top = 0;
         self.sel = None;
         self.hex_sel = None;
         self.found = None;
+        self.message.clear();
         self.mode = if is_image(&self.path) {
             Mode::Image
         } else if looks_binary(&self.head) {
@@ -251,7 +289,7 @@ impl Viewer {
         self.visual_cols = 0;
     }
 
-    fn next_file(&mut self, delta: isize) {
+    fn next_file(&mut self, ctx: &egui::Context, delta: isize) {
         let Some(dir) = self.path.parent() else { return };
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -259,8 +297,14 @@ impl Viewer {
         if let Some(i) = files.iter().position(|p| *p == self.path) {
             let j = i as isize + delta;
             if j >= 0 && (j as usize) < files.len() {
-                self.path = files[j as usize].clone();
-                self.load();
+                let path = files.swap_remove(j as usize);
+                match ViewerFile::open(&path) {
+                    Ok(file) => self.load(path, file),
+                    Err(error) => {
+                        self.open_error = Some((path, error));
+                        ctx.request_repaint_of(ViewportId::ROOT);
+                    }
+                }
             }
         }
     }
@@ -305,11 +349,8 @@ impl Viewer {
         let block = offset / 65536 * 65536;
         if self.hex_cache.0 != block {
             let mut buf = vec![0u8; 65536 + 4096];
-            let n = self
-                .file
-                .as_mut()
-                .and_then(|f| f.seek(SeekFrom::Start(block)).ok().and_then(|_| f.read(&mut buf).ok()))
-                .unwrap_or(0);
+            let n = self.file.seek(SeekFrom::Start(block))
+                .and_then(|_| self.file.read(&mut buf)).unwrap_or(0);
             buf.truncate(n);
             self.hex_cache = (block, buf);
         }
@@ -432,7 +473,7 @@ impl Viewer {
         if range.end <= self.head.len() as u64 {
             return Ok(Cow::Borrowed(&self.head[range.start as usize..range.end as usize]));
         }
-        let file = self.file.as_mut().ok_or_else(|| std::io::Error::other("File is unavailable"))?;
+        let file = &mut self.file;
         file.seek(SeekFrom::Start(range.start))?;
         let mut bytes = vec![0; (range.end - range.start) as usize];
         file.read_exact(&mut bytes)?;
@@ -596,10 +637,10 @@ impl Viewer {
             self.visual_cols = 0;
         }
         if pressed(Key::N) && !mods.ctrl {
-            self.next_file(1);
+            self.next_file(ctx, 1);
         }
         if pressed(Key::P) && !mods.ctrl {
-            self.next_file(-1);
+            self.next_file(ctx, -1);
         }
         if pressed(Key::F7) || (mods.ctrl && pressed(Key::F)) {
             self.find_open = true;
@@ -638,10 +679,10 @@ impl Viewer {
             }
             ui.separator();
             if ui.button("P Prev file").clicked() {
-                self.next_file(-1);
+                self.next_file(ui.ctx(), -1);
             }
             if ui.button("N Next file").clicked() {
-                self.next_file(1);
+                self.next_file(ui.ctx(), 1);
             }
             if self.mode == Mode::Image && ui.selectable_label(self.fit, "F Fit").clicked() {
                 self.fit = !self.fit;
@@ -917,7 +958,15 @@ impl Viewer {
 
     fn draw_image(&mut self, ui: &mut egui::Ui, rect: Rect, pal: &Palette) {
         if self.image.is_none() {
-            self.image = Some(match image::open(&self.path) {
+            let decoded = (|| {
+                self.file.rewind()?;
+                let mut reader = image::ImageReader::new(BufReader::new(&mut self.file));
+                if let Ok(format) = image::ImageFormat::from_path(&self.path) {
+                    reader.set_format(format);
+                }
+                reader.with_guessed_format()?.decode()
+            })();
+            self.image = Some(match decoded {
                 Ok(img) => {
                     let img = img.to_rgba8();
                     let size = [img.width() as usize, img.height() as usize];
@@ -1007,7 +1056,8 @@ mod tests {
             (false, false, false, 1.0), (true, true, true, 1.5), (true, false, false, 2.0), (false, true, true, 1.5),
         ] {
             let ctx = egui::Context::default();
-            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), pal.clone());
+            let file = ViewerFile::open(&path).unwrap();
+            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), file, pal.clone());
             viewer.mode = Mode::Hex;
             let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, scale, events);
             let first = draw(&mut viewer, vec![]);
@@ -1043,7 +1093,8 @@ mod tests {
         bytes.extend(b"caf\xe9\0\r\nLast");
         std::fs::write(&path, &bytes).unwrap();
         let ctx = egui::Context::default();
-        let mut viewer = Viewer::new(ViewportId::ROOT, path, Palette::light());
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
         viewer.head.truncate(16);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(780.0, 340.0));
         viewer.hex_sel = Some((viewer.size, offset as u64));
@@ -1065,7 +1116,8 @@ mod tests {
         std::fs::write(&path, format!("{first}\n{second}\n")).unwrap();
         let ctx = egui::Context::default();
         let pal = Palette::light();
-        let mut viewer = Viewer::new(ViewportId::ROOT, path, pal.clone());
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, pal.clone());
         viewer.wrap = false;
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(580.0, 340.0));
         let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.5, events);
@@ -1109,7 +1161,8 @@ mod tests {
         let text: String = (0..12).map(|i| format!("e\u{301}🧪 alpha{i:02} ")).collect();
         std::fs::write(&path, &text).unwrap();
         let ctx = egui::Context::default();
-        let mut viewer = Viewer::new(ViewportId::ROOT, path, Palette::light());
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(450.0, 340.0));
         let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 2.0, events);
         let output = draw(&mut viewer, vec![]);
@@ -1137,7 +1190,8 @@ mod tests {
         let path = dir.path().join("preview.txt");
         std::fs::write(&path, b"acaf\xe9\nNextz").unwrap();
         let ctx = egui::Context::default();
-        let mut viewer = Viewer::new(ViewportId::ROOT, path, Palette::light());
+        let file = ViewerFile::open(&path).unwrap();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, file, Palette::light());
         viewer.sel = Some((TextPosition { line: 1, byte: 4 }, TextPosition { line: 0, byte: 1 }));
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(580.0, 340.0));
         let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.0, events);
@@ -1178,7 +1232,8 @@ mod tests {
             let mut bytes = if big_endian { vec![0xFE, 0xFF] } else { vec![0xFF, 0xFE] };
             bytes.extend(encode(&format!("🧬{selected}!")));
             std::fs::write(&path, bytes).unwrap();
-            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), Palette::light());
+            let file = ViewerFile::open(&path).unwrap();
+            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), file, Palette::light());
             viewer.sel = Some((TextPosition { line: 0, byte: "🧬".len() }, TextPosition { line: 3, byte: "🧪".len() }));
             assert_eq!(viewer.selected_source_bytes(), Some(encode(selected).as_slice()));
         }
@@ -1194,7 +1249,8 @@ mod tests {
 
         for (mode, scale) in [(Mode::Text, 1.0), (Mode::Text, 1.5), (Mode::Hex, 2.0)] {
             let ctx = egui::Context::default();
-            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), pal.clone());
+            let file = ViewerFile::open(&path).unwrap();
+            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), file, pal.clone());
             viewer.mode = mode;
             let selection = Some((TextPosition { line: 1, byte: 0 }, TextPosition { line: 3, byte: 2 }));
             viewer.sel = selection;

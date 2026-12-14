@@ -72,6 +72,11 @@ impl Drop for ChecksumDialog {
 
 pub enum Dialog {
     Message { title: String, text: String, error: bool },
+    AdminView {
+        path: PathBuf,
+        target: Option<egui::ViewportId>,
+        result: Option<Receiver<std::io::Result<Option<crate::viewer::ViewerFile>>>>,
+    },
     AdminFolder {
         retry: crate::app::FolderRetry,
         result: Option<Receiver<crate::win::admin_listing::Result>>,
@@ -289,6 +294,55 @@ pub fn draw(app: &mut App, ctx: &Context) {
     let pal = app.pal.clone();
     let mut dialog = app.dialog.take().unwrap();
     let keep = match &mut dialog {
+        Dialog::AdminView { path, target, result } => {
+            if let Some(rx) = result {
+                match rx.try_recv() {
+                    Ok(Ok(Some(file))) => {
+                        app.show_viewer_file(std::mem::take(path), file, *target);
+                        if let Some(id) = *target {
+                            ctx.send_viewport_cmd_to(id, egui::ViewportCommand::Focus);
+                        }
+                        false
+                    }
+                    Ok(Ok(None)) => false,
+                    Ok(Err(err)) => {
+                        app.error(format!("Cannot open for viewing.\n{}\n{err}", path.display()));
+                        false
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        app.error("The file reader stopped unexpectedly.");
+                        false
+                    }
+                    Err(TryRecvError::Empty) => {
+                        let (_, esc) = modal(ctx, "dlg-reading-file", "Open for viewing", &pal, 360.0, |ui| {
+                            ui.spinner();
+                            ui.label("Waiting for Windows...");
+                        });
+                        !esc
+                    }
+                }
+            } else {
+                let request = format!("Open for viewing:\n{}", path.display());
+                match admin_prompt(ctx, &pal, &request, app.icons.shield(ctx)) {
+                    Some(Decision::AsAdministrator) => {
+                        let (tx, rx) = mpsc::channel();
+                        let owner = app.hwnd.map(|h| h.0 as isize);
+                        let path = path.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let opened = crate::win::admin_listing::open_file(owner, &path)
+                                .and_then(|file| file.map(crate::viewer::ViewerFile::read).transpose());
+                            let _ = tx.send(opened);
+                            ctx.request_repaint();
+                        });
+                        *result = Some(rx);
+                        true
+                    }
+                    None => true,
+                    _ => false,
+                }
+            }
+        }
         Dialog::AdminFolder { retry, result } => {
             if let Some(rx) = result {
                 match rx.try_recv() {

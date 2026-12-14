@@ -2701,6 +2701,49 @@ mod tests {
     }
 
     #[test]
+    fn lister_reports_open_failure_and_offers_explicit_administrator_retry() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let path = dir.path().join("protected.txt");
+        app.open_viewer(path.clone());
+        assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
+        assert!(app.viewers.is_empty());
+
+        std::fs::write(&path, "text").unwrap();
+        app.viewer_open_error(path.clone(), std::io::Error::from_raw_os_error(5), None);
+        if !crate::win::admin_listing::can_retry(&path) {
+            assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
+            return;
+        }
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        dialog_label(&frame, "As Administrator");
+        assert!(matches!(app.dialog, Some(Dialog::AdminView { result: None, .. })));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none() && app.viewers.is_empty());
+
+        for reply in [
+            Ok(None),
+            Err(std::io::Error::from_raw_os_error(5)),
+            Ok(Some(crate::viewer::ViewerFile::open(&path).unwrap())),
+        ] {
+            let success = matches!(reply, Ok(Some(_)));
+            let failed = reply.is_err();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(reply).ok().unwrap();
+            app.dialog = Some(Dialog::AdminView { path: path.clone(), target: None, result: Some(rx) });
+            draw_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.viewers.len(), usize::from(success));
+            assert_eq!(app.dialog.is_some(), failed);
+            if failed {
+                assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
+            }
+        }
+    }
+
+    #[test]
     fn lister_title_bar_uses_the_effective_theme_on_open_and_after_changes() {
         use crate::config::ThemeMode;
 
