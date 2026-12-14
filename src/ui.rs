@@ -1643,7 +1643,7 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
             text.push_str(&format!("   [{bg_jobs} background job(s)]"));
         }
     }
-    ui.painter().rect(rect, 0.0, pal.face, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+    ui.painter().rect_filled(rect, 0.0, pal.face);
     let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
     let font = font(app);
     let left = rect.left() + 4.0;
