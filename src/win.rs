@@ -1,6 +1,8 @@
 //! Win32 integration: drives, shell execution, recycle bin, file clipboard,
 //! shell icons, property sheets and a keyboard hook on the main window.
 
+mod menu_site;
+
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -1051,7 +1053,7 @@ pub fn shell_context_menu(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32,
 /// New > Folder / Text Document / ..., Properties and what other programs add).
 pub fn shell_background_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
     use windows::Win32::UI::Shell::CMF_CANRENAME;
-    let cm = folder_background_menu(hwnd, dir)?;
+    let (cm, _site) = folder_background_menu(hwnd, dir)?;
     unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN) }.map_err(|e| e.message())
 }
 
@@ -1075,16 +1077,19 @@ fn recycle_bin_menu(hwnd: HWND) -> windows::core::Result<windows::Win32::UI::She
 }
 
 /// The background context menu of `dir`, from the folder's own view object.
-fn folder_background_menu(hwnd: HWND, dir: &Path) -> Result<windows::Win32::UI::Shell::IContextMenu, String> {
+fn folder_background_menu(hwnd: HWND, dir: &Path) -> Result<(windows::Win32::UI::Shell::IContextMenu, Option<menu_site::MenuSiteRegistration>), String> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{ILFree, IShellFolder, SHBindToObject, SHParseDisplayName};
+    use windows::Win32::UI::Shell::{IContextMenu, ILFree, IShellFolder, SHBindToObject, SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
     unsafe {
         let w = wide_path(dir);
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         SHParseDisplayName(pcwstr(&w), None, &mut pidl, 0, None).map_err(|e| format!("{}: {}", dir.display(), e.message()))?;
-        let result = (|| {
+        let result = (|| -> windows::core::Result<_> {
             let folder: IShellFolder = SHBindToObject(None, pidl, None)?;
-            folder.CreateViewObject(hwnd)
+            let menu: IContextMenu = folder.CreateViewObject(hwnd)?;
+            let site = SHCreateShellItemArrayFromIDLists(&[pidl.cast_const()]).ok()
+                .and_then(|items| menu_site::MenuSiteRegistration::attach(&menu, hwnd, folder, items));
+            Ok((menu, site))
         })();
         ILFree(Some(pidl));
         result.map_err(|e| e.message())
@@ -1301,6 +1306,59 @@ mod tests {
     }
 
     #[test]
+    fn folder_background_sharing_submenu() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IServiceProvider};
+        use windows::Win32::System::Ole::IObjectWithSite;
+        use windows::Win32::UI::Shell::{IFolderView, IShellItem, IShellItemArray, SHCreateItemFromParsingName, SICHINT_CANONICAL, SVGIO_SELECTION};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreatePopupMenu, CreateWindowExW, DestroyWindow, GetMenuItemCount, GetMenuStringW, GetSubMenu,
+            MF_BYPOSITION, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::{Interface, Owned, w};
+
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!("Shell menu test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 180, 90, None, None, None, None).unwrap();
+            let (cm, site) = folder_background_menu(hwnd, dir.path()).unwrap();
+            {
+                let provider: IServiceProvider = cm.cast::<IObjectWithSite>().unwrap().GetSite().unwrap();
+                let view: IFolderView = provider.QueryService(&IFolderView::IID).unwrap();
+                let items: IShellItemArray = view.Items(SVGIO_SELECTION).unwrap();
+                let expected: IShellItem = SHCreateItemFromParsingName(pcwstr(&wide_path(dir.path())), None).unwrap();
+                assert_eq!(items.GetCount().unwrap(), 1);
+                assert_eq!(items.GetItemAt(0).unwrap().Compare(&expected, SICHINT_CANONICAL.0 as u32).unwrap(), 0);
+            }
+            let menu = Owned::new(CreatePopupMenu().unwrap());
+            cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, shell_menu_flags(false)).ok().unwrap();
+            let label = |menu, index| {
+                let mut buf = [0u16; 128];
+                let len = GetMenuStringW(menu, index, Some(&mut buf), MF_BYPOSITION).max(0) as usize;
+                String::from_utf16_lossy(&buf[..len]).replace('&', "")
+            };
+            // Some installations hide this command or use a localized title.
+            let observed = (0..GetMenuItemCount(Some(*menu))).find(|&i| label(*menu, i as u32) == "Give access to").map(|i| {
+                let sub = GetSubMenu(*menu, i);
+                ACTIVE_MENU.with(|active| *active.borrow_mut() = Some(cm.clone()));
+                let handled = forward_menu_msg(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(i as isize));
+                ACTIVE_MENU.with(|active| *active.borrow_mut() = None);
+                let children: Vec<_> = (0..GetMenuItemCount(Some(sub))).map(|j| label(sub, j as u32)).collect();
+                (handled, children)
+            });
+            drop(menu);
+            drop(site);
+            drop(cm);
+            let _ = DestroyWindow(hwnd);
+            CoUninitialize();
+            if let Some((handled, children)) = observed {
+                assert!(handled.is_some() && children.iter().any(|title| !title.is_empty()), "{children:?}");
+                println!("Give access to submenu: {children:?}");
+            }
+        }
+    }
+
+    #[test]
     fn folder_background_menu_creates_new_items() {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         use windows::Win32::UI::Shell::{CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, GCS_VERBW, IContextMenu3};
@@ -1310,7 +1368,7 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let cm = folder_background_menu(HWND::default(), dir.path()).unwrap();
+        let (cm, _site) = folder_background_menu(HWND::default(), dir.path()).unwrap();
         unsafe {
             let menu = CreatePopupMenu().unwrap();
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE).ok().unwrap();

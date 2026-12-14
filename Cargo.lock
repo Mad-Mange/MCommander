@@ -2617,6 +2617,7 @@ dependencies = [
  "unicode-segmentation",
  "unrar",
  "windows",
+ "windows-core",
  "zip",
 ]
 
