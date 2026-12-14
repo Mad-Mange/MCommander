@@ -157,6 +157,13 @@ pub enum Step {
     Exit,
 }
 
+pub enum JobAfter {
+    Download(crate::remote_ui::After),
+    Focus(Side, PathBuf),
+    TreeCreated(PathBuf, PathBuf),
+    TreeRenamed(PathBuf, PathBuf),
+}
+
 pub struct App {
     pub cfg: Config,
     pub pal: Palette,
@@ -230,7 +237,7 @@ pub struct App {
     pub remote_edits: Vec<crate::remote_ui::RemoteEdit>,
     pub edits_checked: Instant,
     /// What to do when a job finishes (open a downloaded file, ...).
-    pub job_after: HashMap<u64, crate::remote_ui::After>,
+    pub job_after: HashMap<u64, JobAfter>,
     /// Entry to put the cursor on after the next re-read of a panel.
     pub refresh_focus: Option<(Side, String)>,
     /// Separate folder trees (the first one is also the single tree).
@@ -779,8 +786,10 @@ impl App {
 
     /// Starts a background file operation; returns its id.
     pub fn start_job(&mut self, req: OpRequest) -> u64 {
-        for side in [Side::Left, Side::Right] {
-            self.tab_mut(side).save_selection();
+        if !matches!(req.kind, OpKind::CreateDir(_) | OpKind::Rename(..)) {
+            for side in [Side::Left, Side::Right] {
+                self.tab_mut(side).save_selection();
+            }
         }
         if matches!(req.kind, OpKind::Delete { .. } | OpKind::Move) {
             // A panel showing a folder that goes away moves to its parent
@@ -800,8 +809,23 @@ impl App {
         self.next_job += 1;
         // Stop watching while a big operation floods change notifications;
         // panels are refreshed when the job finishes.
-        self.jobs.push(Job::start(id, req, self.ctx_clone()));
+        self.jobs.push(Job::start(id, req, self.ctx_clone(), self.hwnd));
         id
+    }
+
+    pub fn create_folder(&mut self, side: Side, target: PathBuf, tree_parent: Option<PathBuf>) {
+        let after = match tree_parent {
+            Some(parent) => JobAfter::TreeCreated(parent, target.clone()),
+            None => JobAfter::Focus(side, target.clone()),
+        };
+        let id = self.start_job(OpRequest { kind: OpKind::CreateDir(target), sources: vec![], dest: None, mask: String::new() });
+        self.job_after.insert(id, after);
+    }
+
+    pub fn rename_local(&mut self, side: Side, from: PathBuf, to: PathBuf, tree: bool) {
+        let after = if tree { JobAfter::TreeRenamed(from.clone(), to.clone()) } else { JobAfter::Focus(side, to.clone()) };
+        let id = self.start_job(OpRequest { kind: OpKind::Rename(from, to), sources: vec![], dest: None, mask: String::new() });
+        self.job_after.insert(id, after);
     }
 
     fn ctx_clone(&self) -> egui::Context {
@@ -810,8 +834,11 @@ impl App {
 
     fn poll_jobs(&mut self) {
         let mut finished = Vec::new();
-        for (i, job) in self.jobs.iter().enumerate() {
+        for (i, job) in self.jobs.iter_mut().enumerate() {
             let p = job.progress();
+            if p.admin_request.is_some() || p.conflict.is_some() {
+                job.background = false;
+            }
             if p.finished {
                 finished.push((i, p));
             }
@@ -824,8 +851,25 @@ impl App {
             }
             let after = self.job_after.remove(&job.id);
             if let (Some(after), true) = (after, p.errors.is_empty() && !p.cancelled) {
-                // A temporary download for viewing: nothing to refresh.
-                self.run_after(after);
+                match after {
+                    JobAfter::Download(action) => self.run_after(action),
+                    JobAfter::TreeCreated(parent, path) => self.tree_created(&parent, &path),
+                    JobAfter::TreeRenamed(from, to) => self.tree_renamed(&from, &to),
+                    JobAfter::Focus(side, path) => {
+                        self.refresh_all();
+                        if let Location::Fs(dir) = &self.tab(side).loc
+                            && let Ok(relative) = path.strip_prefix(dir)
+                            && let Some(name) = relative.iter().next()
+                        {
+                            let name = name.to_string_lossy().into_owned();
+                            if self.tab(side).loading.is_some() {
+                                self.refresh_focus = Some((side, name));
+                            } else if let Some(i) = self.tab(side).index_of(&name) {
+                                self.tab_mut(side).set_cursor(i);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             self.refresh_all();
@@ -1516,20 +1560,12 @@ impl App {
         for (prefix, make) in [("md ", true), ("mkdir ", true), ("rd ", false), ("rmdir ", false)] {
             if lower.starts_with(prefix) {
                 let target = vfs::resolve_input_path(&cwd, &line[prefix.len()..]);
-                let res = if make { std::fs::create_dir_all(&target) } else { std::fs::remove_dir(&target) };
-                match res {
-                    Ok(()) => {
-                        self.refresh(side);
-                        if make {
-                            if let Some(n) = target.file_name() {
-                                let n = n.to_string_lossy().into_owned();
-                                if let Some(i) = self.atab().index_of(&n) {
-                                    self.atab_mut().set_cursor(i);
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => self.error(format!("{}: {e}", target.display())),
+                if make {
+                    self.create_folder(side, target, None);
+                } else if let Err(e) = std::fs::remove_dir(&target) {
+                    self.error(format!("{}: {e}", target.display()));
+                } else {
+                    self.refresh(side);
                 }
                 return;
             }
@@ -2470,16 +2506,7 @@ impl App {
             self.error(format!("\"{}\" already exists.", r.text.trim()));
             return;
         }
-        match std::fs::rename(&from, &to) {
-            Ok(()) => {
-                self.refresh(r.side);
-                let name = r.text.trim().to_string();
-                if let Some(i) = self.tab(r.side).index_of(&name) {
-                    self.tab_mut(r.side).set_cursor(i);
-                }
-            }
-            Err(e) => self.error(format!("Could not rename \"{}\":\n{e}", r.original)),
-        }
+        self.rename_local(r.side, from, to, false);
     }
 
     fn delete_dialog(&mut self, permanent: bool) {

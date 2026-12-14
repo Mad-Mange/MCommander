@@ -2524,7 +2524,12 @@ mod tests {
         draw_frame(&mut app, &ctx, vec![egui::Event::Text("x-".into())]);
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
         assert!(app.dialog.is_none());
+        if let Some(job) = app.jobs.first() {
+            wait_for_job(job, |p| p.finished);
+            draw_frame(&mut app, &ctx, vec![]);
+        }
         assert!(dir.path().join("x-via-enter").is_dir());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "x-via-enter");
     }
 
     #[test]
@@ -3222,6 +3227,9 @@ mod tests {
             let enter = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE };
             timed_frame(&mut app, &ctx, edit_time + 0.05, vec![enter]);
             assert!(app.rename.is_none());
+            if let Some(job) = app.jobs.first() {
+                wait_for_job(job, |p| p.finished);
+            }
             assert!(!original.exists());
             assert_eq!(std::fs::read(dir.path().join("beta.txt")).unwrap(), b"a");
         }

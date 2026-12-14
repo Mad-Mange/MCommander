@@ -8,6 +8,7 @@ mod remote;
 
 use crate::archive::{self, AddItem, ArchiveIndex};
 use crate::mask::apply_rename_mask;
+use crate::win::file_operation::Action;
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,6 +44,8 @@ pub enum Dest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpKind {
+    CreateDir(PathBuf),
+    Rename(PathBuf, PathBuf),
     Copy,
     /// Copy, overwriting existing targets without asking (temporary copies
     /// for viewing, uploading an edited file back).
@@ -65,6 +68,7 @@ pub struct OpRequest {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
+    AsAdministrator,
     Overwrite,
     OverwriteAll,
     OverwriteOlder,
@@ -97,6 +101,8 @@ pub struct Progress {
     pub cur_done: u64,
     pub cur_total: u64,
     pub conflict: Option<Conflict>,
+    pub admin_request: Option<String>,
+    pub shell_active: bool,
     pub errors: Vec<String>,
     pub finished: bool,
     pub cancelled: bool,
@@ -120,8 +126,10 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn start(id: u64, request: OpRequest, ctx: egui::Context) -> Job {
+    pub fn start(id: u64, request: OpRequest, ctx: egui::Context, owner: Option<windows::Win32::Foundation::HWND>) -> Job {
         let title = match &request.kind {
+            OpKind::CreateDir(_) => "Creating folder",
+            OpKind::Rename(..) => "Renaming",
             OpKind::Copy | OpKind::CopyReplace => "Copying",
             OpKind::Move => "Moving",
             OpKind::Delete { .. } => "Deleting",
@@ -141,6 +149,8 @@ impl Job {
                 cur_done: 0,
                 cur_total: 0,
                 conflict: None,
+                admin_request: None,
+                shell_active: false,
                 errors: Vec::new(),
                 finished: false,
                 cancelled: false,
@@ -153,6 +163,7 @@ impl Job {
             last_repaint: AtomicU64::new(0),
         });
         let worker = Worker {
+            owner: owner.map_or(0, |hwnd| hwnd.0 as isize),
             sh: shared.clone(),
             ctx,
             overwrite_all: request.kind == OpKind::CopyReplace,
@@ -202,6 +213,7 @@ enum Choice {
 }
 
 struct Worker {
+    owner: isize,
     sh: Arc<Shared>,
     ctx: egui::Context,
     overwrite_all: bool,
@@ -237,6 +249,8 @@ impl Worker {
 
     fn run(mut self, req: OpRequest) {
         let result = match &req.kind {
+            OpKind::CreateDir(path) => self.create_dir(path),
+            OpKind::Rename(from, to) => self.retry_denied(std::fs::rename(from, to), Action::Move(from, to)),
             OpKind::Copy | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
             OpKind::Delete { recycle } => self.run_delete(&req.sources, *recycle),
             OpKind::Pack { archive, move_files } => self.run_pack(&req.sources, archive, *move_files),
@@ -252,8 +266,60 @@ impl Worker {
             p.finished = true;
             p.cancelled = cancelled;
             p.conflict = None;
+            p.admin_request = None;
         });
         self.ctx.request_repaint();
+    }
+
+    fn create_dir(&self, path: &Path) -> R<()> {
+        self.retry_denied(std::fs::create_dir_all(path), Action::CreateDir(path))
+    }
+
+    fn retry_denied(&self, result: std::io::Result<()>, action: Action<'_>) -> R<()> {
+        let Err(error) = result else { return Ok(()) };
+        if self.cancelled() || error.kind() == std::io::ErrorKind::Interrupted {
+            return Err(CANCELLED.into());
+        }
+        if !action.can_retry(&error) {
+            return Err(format!("{}\n{error}", action.description()));
+        }
+        *self.sh.decision.lock().unwrap() = None;
+        self.update(|p| p.admin_request = Some(action.description()));
+        let approved = self.wait_decision() == Decision::AsAdministrator && !self.cancelled();
+        self.update(|p| {
+            p.admin_request = None;
+            p.shell_active = approved;
+        });
+        self.ctx.request_repaint();
+        if !approved {
+            return Err(CANCELLED.into());
+        }
+        let result = action.perform(self.owner, true);
+        self.update(|p| p.shell_active = false);
+        result.map_err(|e| match e.kind() {
+            std::io::ErrorKind::Interrupted => CANCELLED.into(),
+            _ => format!("{}\n{e}", action.description()),
+        })
+    }
+
+    fn wait_decision(&self) -> Decision {
+        self.ctx.request_repaint();
+        let mut guard = self.sh.decision.lock().unwrap();
+        while guard.is_none() && !self.cancelled() {
+            guard = self.sh.cv.wait(guard).unwrap();
+        }
+        guard.take().unwrap_or(Decision::Cancel)
+    }
+
+    fn item_done(&self, result: R<()>) -> R<bool> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(e) if e == CANCELLED => Err(e),
+            Err(e) => {
+                self.error(e);
+                Ok(false)
+            }
+        }
     }
 
     // ---- counting ------------------------------------------------------
@@ -311,14 +377,7 @@ impl Worker {
         }
         *self.sh.decision.lock().unwrap() = None;
         self.update(|p| p.conflict = Some(Conflict { target: target.to_string(), src_size, src_time, dst_size, dst_time }));
-        self.ctx.request_repaint();
-        let decision = {
-            let mut guard = self.sh.decision.lock().unwrap();
-            while guard.is_none() {
-                guard = self.sh.cv.wait(guard).unwrap();
-            }
-            guard.take().unwrap()
-        };
+        let decision = self.wait_decision();
         self.update(|p| p.conflict = None);
         match decision {
             Decision::Overwrite => Choice::Write,
@@ -340,7 +399,7 @@ impl Worker {
                 self.rename_all = true;
                 Choice::Rename
             }
-            Decision::Cancel => Choice::Cancel,
+            Decision::Cancel | Decision::AsAdministrator => Choice::Cancel,
         }
     }
 
@@ -377,7 +436,7 @@ impl Worker {
         match dest {
             Dest::Dir(dir) => {
                 if !dir.exists() {
-                    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    self.create_dir(&dir)?;
                 }
                 for src in &fs_sources {
                     if self.cancelled() {
@@ -422,6 +481,43 @@ impl Worker {
         Ok(())
     }
 
+    /// Merge files individually, so a failed move never escalates cleanup
+    /// into a recursive delete of files that were not transferred.
+    fn transfer_dir(&mut self, src: &Path, target: &Path, moving: bool, modified: Option<SystemTime>) -> R<bool> {
+        let children = std::fs::read_dir(src).and_then(|rd| rd.collect::<std::io::Result<Vec<_>>>());
+        let mut children = match children.and_then(|list| std::fs::create_dir_all(target).map(|_| list)) {
+            Ok(list) => list,
+            Err(e) => {
+                let action = if moving { Action::Move(src, target) } else { Action::Copy(src, target) };
+                let ok = self.item_done(self.retry_denied(Err(e), action))?;
+                if ok {
+                    let (files, bytes) = self.count_fs(&[target.to_owned()]);
+                    self.update(|p| {
+                        p.files_done += files;
+                        p.bytes_done += bytes;
+                    });
+                }
+                return Ok(ok);
+            }
+        };
+        children.sort_by_key(|e| e.file_name());
+        let mut all_ok = true;
+        for child in children {
+            if self.cancelled() {
+                return Err(CANCELLED.into());
+            }
+            let dst = target.join(child.file_name());
+            all_ok &= if moving { self.move_item(&child.path(), &dst)? } else { self.copy_item(&child.path(), &dst)? };
+        }
+        if let Some(t) = modified {
+            let _ = set_dir_mtime(target, t);
+        }
+        if moving && all_ok && !self.cancelled() {
+            std::fs::remove_dir(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        }
+        Ok(all_ok)
+    }
+
     /// Copies a file or directory tree. Returns false if anything was skipped.
     fn copy_item(&mut self, src: &Path, target: &Path) -> R<bool> {
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
@@ -432,29 +528,7 @@ impl Worker {
             if is_inside(target, src) {
                 return Err(format!("Cannot copy {} into its own subdirectory", src.display()));
             }
-            if let Err(e) = std::fs::create_dir_all(target) {
-                self.error(format!("{}: {e}", target.display()));
-                return Ok(false);
-            }
-            let mut all_ok = true;
-            let mut children: Vec<_> = match std::fs::read_dir(src) {
-                Ok(rd) => rd.flatten().collect(),
-                Err(e) => {
-                    self.error(format!("{}: {e}", src.display()));
-                    return Ok(false);
-                }
-            };
-            children.sort_by_key(|e| e.file_name());
-            for c in children {
-                if self.cancelled() {
-                    return Err(CANCELLED.into());
-                }
-                all_ok &= self.copy_item(&c.path(), &target.join(c.file_name()))?;
-            }
-            if let Ok(t) = meta.modified() {
-                let _ = set_dir_mtime(target, t);
-            }
-            return Ok(all_ok);
+            return self.transfer_dir(src, target, false, meta.modified().ok());
         }
         let mut target = target.to_path_buf();
         match self.resolve(&target, meta.len(), meta.modified().ok()) {
@@ -466,7 +540,7 @@ impl Worker {
             Resolution::RenameTo(p) => target = p,
             Resolution::Cancel => return Err(CANCELLED.into()),
         }
-        self.copy_file(src, &target, meta.len())
+        self.copy_file(src, &target, meta.len(), false)
     }
 
     fn skip_file(&self, size: u64) {
@@ -476,8 +550,11 @@ impl Worker {
         });
     }
 
-    fn copy_file(&mut self, src: &Path, target: &Path, size: u64) -> R<bool> {
-        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    fn copy_file(&mut self, src: &Path, target: &Path, size: u64, move_source: bool) -> R<bool> {
+        if target.is_dir() {
+            self.error(format!("{}: a directory with this name exists", target.display()));
+            return Ok(false);
+        }
         let base = self.sh.progress.lock().unwrap().bytes_done;
         self.update(|p| {
             p.current = src.to_string_lossy().into_owned();
@@ -487,29 +564,32 @@ impl Worker {
         });
         // A read-only target would make CopyFileEx fail with access denied.
         clear_readonly(target);
-        match copy_file_with_progress(src, target, &self.sh.cancel, |done| {
+        let result = copy_file_with_progress(src, target, &self.sh.cancel, |done| {
             self.update(|p| {
                 p.cur_done = done;
                 p.bytes_done = base + done;
             });
-        }) {
-            Ok(()) => {
-                self.update(|p| {
-                    p.files_done += 1;
-                    p.bytes_done = base + size;
-                });
-                Ok(true)
+        });
+        // On a cross-volume move the Shell must own both steps if copying was
+        // denied. Never infer permission to delete from a Shell copy result.
+        let ok = if !move_source {
+            self.item_done(self.retry_denied(result, Action::Copy(src, target)))?
+        } else if result.is_err() {
+            self.item_done(self.retry_denied(result, Action::Move(src, target)))?
+        } else {
+            if self.cancelled() {
+                return Err(CANCELLED.into());
             }
-            Err(_) if self.cancelled() => {
-                let _ = std::fs::remove_file(target);
-                Err(CANCELLED.into())
+            clear_readonly(src);
+            self.item_done(self.retry_denied(std::fs::remove_file(src), Action::Delete(src, false)))?
+        };
+        self.update(|p| {
+            p.files_done += 1;
+            if ok {
+                p.bytes_done = base + size;
             }
-            Err(e) => {
-                self.error(format!("{name}: {e}"));
-                self.skip_file(0);
-                Ok(false)
-            }
-        }
+        });
+        Ok(ok)
     }
 
     fn move_item(&mut self, src: &Path, target: &Path) -> R<bool> {
@@ -524,19 +604,7 @@ impl Worker {
         let mut target = target.to_path_buf();
         if target.exists() && !case_rename {
             if meta.is_dir() && target.is_dir() {
-                // Merge into the existing directory.
-                let mut all_ok = true;
-                let children: Vec<_> = std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten().collect();
-                for c in children {
-                    if self.cancelled() {
-                        return Err(CANCELLED.into());
-                    }
-                    all_ok &= self.move_item(&c.path(), &target.join(c.file_name()))?;
-                }
-                if all_ok {
-                    let _ = std::fs::remove_dir(src);
-                }
-                return Ok(all_ok);
+                return self.transfer_dir(src, &target, true, None);
             }
             match self.resolve(&target, meta.len(), meta.modified().ok()) {
                 Resolution::Write => {
@@ -558,28 +626,26 @@ impl Worker {
             p.current = src.to_string_lossy().into_owned();
             p.target = target.to_string_lossy().into_owned();
         });
-        match std::fs::rename(src, &target) {
-            Ok(()) => {
-                let (files, bytes) = if meta.is_dir() { self.count_fs(&[target.clone()]) } else { (1, meta.len()) };
-                self.update(|p| {
-                    p.files_done += files;
-                    p.bytes_done += bytes;
-                });
-                Ok(true)
+        let result = std::fs::rename(src, &target);
+        // ERROR_NOT_SAME_DEVICE: copy, then delete the source.
+        if matches!(&result, Err(e) if e.raw_os_error() == Some(17)) {
+            if meta.is_dir() {
+                return self.transfer_dir(src, &target, true, meta.modified().ok());
             }
-            // ERROR_NOT_SAME_DEVICE: copy, then delete the source.
-            Err(e) if e.raw_os_error() == Some(17) => {
-                let ok = self.copy_item(src, &target)?;
-                if ok {
-                    self.remove_fs(src)?;
-                }
-                Ok(ok)
+            if meta.is_file() {
+                return self.copy_file(src, &target, meta.len(), true);
             }
-            Err(e) => {
-                self.error(format!("{}: {e}", src.display()));
-                Ok(false)
-            }
+            return Ok(self.copy_item(src, &target)? && !self.cancelled() && self.remove_fs(src)?);
         }
+        let ok = self.item_done(self.retry_denied(result, Action::Move(src, &target)))?;
+        if ok {
+            let (files, bytes) = if meta.is_dir() { self.count_fs(&[target]) } else { (1, meta.len()) };
+            self.update(|p| {
+                p.files_done += files;
+                p.bytes_done += bytes;
+            });
+        }
+        Ok(ok)
     }
 
     // ---- archives --------------------------------------------------------
@@ -791,13 +857,7 @@ impl Worker {
                 dst_time: None,
             })
         });
-        let decision = {
-            let mut guard = self.sh.decision.lock().unwrap();
-            while guard.is_none() {
-                guard = self.sh.cv.wait(guard).unwrap();
-            }
-            guard.take().unwrap()
-        };
+        let decision = self.wait_decision();
         self.update(|p| p.conflict = None);
         match decision {
             Decision::Overwrite | Decision::OverwriteOlder => Resolution::Write,
@@ -815,7 +875,7 @@ impl Worker {
                 self.rename_all = true;
                 Resolution::RenameTo(pseudo.to_path_buf())
             }
-            Decision::Cancel => Resolution::Cancel,
+            Decision::Cancel | Decision::AsAdministrator => Resolution::Cancel,
         }
     }
 
@@ -870,14 +930,11 @@ impl Worker {
             if self.cancelled() {
                 return Err(CANCELLED.into());
             }
-            if let Some(parent) = dst.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    self.error(format!("{}: {e}", parent.display()));
-                    continue;
-                }
+            if let Some(parent) = dst.parent() && !self.item_done(self.create_dir(parent))? {
+                continue;
             }
             let size = std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
-            self.copy_file(src, dst, size)?;
+            self.copy_file(src, dst, size, false)?;
         }
         Ok(())
     }
@@ -918,12 +975,12 @@ impl Worker {
                 }
                 let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 self.update(|p| p.current = src.to_string_lossy().into_owned());
-                match crate::win::recycle(std::slice::from_ref(src)) {
-                    Ok(()) => self.update(|p| {
+                let action = Action::Delete(src, true);
+                if self.item_done(self.retry_denied(action.perform(self.owner, false), action))? {
+                    self.update(|p| {
                         p.files_done += 1;
                         p.done_sources.push(name);
-                    }),
-                    Err(e) => self.error(format!("{}: {e}", src.display())),
+                    });
                 }
             }
             return Ok(());
@@ -938,50 +995,50 @@ impl Worker {
                 return Err(CANCELLED.into());
             }
             let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if self.remove_fs(src)? {
+            // Prompt once for the selected tree, even if a descendant was denied.
+            if self.item_done(self.retry_denied(self.remove_tree(src), Action::Delete(src, false)))? {
                 self.update(|p| p.done_sources.push(name));
             }
         }
         Ok(())
     }
 
-    /// Permanently deletes a file or tree, clearing read-only attributes.
+    /// Cleanup after a transfer must never escalate to a recursive Shell delete.
     fn remove_fs(&mut self, path: &Path) -> R<bool> {
-        let Ok(meta) = std::fs::symlink_metadata(path) else { return Ok(true) };
+        match self.remove_tree(path) {
+            Ok(()) => Ok(true),
+            Err(_) if self.cancelled() => Err(CANCELLED.into()),
+            Err(e) => {
+                self.error(format!("{}: {e}", path.display()));
+                Ok(false)
+            }
+        }
+    }
+
+    fn remove_tree(&self, path: &Path) -> std::io::Result<()> {
+        if self.cancelled() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let meta = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
         self.update(|p| p.current = path.to_string_lossy().into_owned());
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            let mut ok = true;
-            if let Ok(rd) = std::fs::read_dir(path) {
-                for c in rd.flatten() {
-                    if self.cancelled() {
-                        return Err(CANCELLED.into());
-                    }
-                    ok &= self.remove_fs(&c.path())?;
-                }
+            for c in std::fs::read_dir(path)? {
+                self.remove_tree(&c?.path())?;
             }
             clear_readonly(path);
-            if let Err(e) = std::fs::remove_dir(path) {
-                self.error(format!("{}: {e}", path.display()));
-                return Ok(false);
-            }
-            return Ok(ok);
+            return std::fs::remove_dir(path);
         }
         clear_readonly(path);
         // Directory symlinks and junctions report is_dir() == false but must be
         // removed with RemoveDirectory; this deletes the link, never its target.
         use std::os::windows::fs::MetadataExt;
         let dir_like = meta.file_attributes() & crate::format::ATTR_DIRECTORY != 0;
-        let res = if dir_like { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };
-        match res {
-            Ok(()) => {
-                self.update(|p| p.files_done += 1);
-                Ok(true)
-            }
-            Err(e) => {
-                self.error(format!("{}: {e}", path.display()));
-                Ok(false)
-            }
-        }
+        if dir_like { std::fs::remove_dir(path)? } else { std::fs::remove_file(path)? }
+        self.update(|p| p.files_done += 1);
+        Ok(())
     }
 }
 
@@ -1089,7 +1146,7 @@ mod tests {
     use std::time::Duration;
 
     fn run(req: OpRequest) -> Progress {
-        let job = Job::start(1, req, egui::Context::default());
+        let job = Job::start(1, req, egui::Context::default(), None);
         let t0 = Instant::now();
         loop {
             let p = job.progress();

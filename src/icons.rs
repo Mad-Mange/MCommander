@@ -27,6 +27,18 @@ pub struct IconCache {
 }
 
 impl IconCache {
+    pub fn shield(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        const KEY: &str = "stock:shield";
+        if !self.textures.contains_key(KEY) {
+            let texture = crate::win::shield_icon().map(|icon| {
+                let image = ColorImage::from_rgba_unmultiplied([icon.width, icon.height], &icon.rgba);
+                ctx.load_texture(KEY, image, TextureOptions::LINEAR)
+            });
+            self.textures.insert(KEY.into(), texture);
+        }
+        self.textures.get(KEY)?.as_ref().map(TextureHandle::id)
+    }
+
     pub fn new(ctx: egui::Context) -> IconCache {
         let (tx, req_rx) = channel::<Request>();
         let (res_tx, rx) = channel();

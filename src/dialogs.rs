@@ -788,16 +788,7 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
             match app.atab().loc.clone() {
                 crate::vfs::Location::Fs(dir) => {
                     let target = crate::vfs::resolve_input_path(&dir, &name);
-                    match std::fs::create_dir_all(&target) {
-                        Ok(()) => {
-                            app.refresh(side);
-                            let first = name.split(['\\', '/']).next().unwrap_or(&name).to_string();
-                            if let Some(i) = app.atab().index_of(&first) {
-                                app.atab_mut().set_cursor(i);
-                            }
-                        }
-                        Err(e) => app.error(format!("Could not create {}:\n{e}", target.display())),
-                    }
+                    app.create_folder(side, target, None);
                 }
                 crate::vfs::Location::Remote { path, .. } => {
                     let dirs: Vec<String> = name.split(['/', '\\']).filter(|p| !p.is_empty()).map(str::to_string).collect();
@@ -845,10 +836,7 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
                 app.error(format!("\"{new}\" already exists."));
                 return;
             }
-            match std::fs::rename(&from, &to) {
-                Ok(()) => app.tree_renamed(&from, &to),
-                Err(e) => app.error(format!("Could not rename \"{}\":\n{e}", old.to_string_lossy())),
-            }
+            app.rename_local(side, from, to, true);
         }
         InputKind::TreeMkDir => {
             let Some(dir) = app.tree_target.take() else { return };
@@ -857,10 +845,7 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
                 return;
             }
             let target = crate::vfs::resolve_input_path(&dir, name);
-            match std::fs::create_dir_all(&target) {
-                Ok(()) => app.tree_created(&dir, &target),
-                Err(e) => app.error(format!("Could not create {}:\n{e}", target.display())),
-            }
+            app.create_folder(side, target, Some(dir));
         }
         InputKind::NewFile => {
             let Some(dir) = app.atab().loc.fs_path().map(|p| p.to_path_buf()) else { return };
@@ -1082,10 +1067,63 @@ fn bar(ui: &mut Ui, frac: f32, text: String) {
     ui.add(egui::ProgressBar::new(frac).text(text).desired_width(ui.available_width().min(2000.0)));
 }
 
+fn admin_prompt(ctx: &Context, pal: &Palette, request: &str, shield: Option<egui::TextureId>) -> Option<Decision> {
+    let width = (ctx.content_rect().width() - 48.0).clamp(304.0, 500.0);
+    let (choice, esc) = modal(ctx, "dlg-admin", "Access denied", pal, width, |ui| {
+        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+            ui.add(egui::Label::new(request).wrap());
+        });
+        ui.add_space(8.0);
+        ui.label("Retry this operation with administrator permissions?");
+        ui.add_space(12.0);
+        let focus = initial_button_focus(ui, 2, Some(0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let size = egui::vec2(144.0, 24.0);
+            let admin = match shield {
+                Some(id) => egui::Button::image_and_text((id, egui::Vec2::splat(16.0)), "As Administrator"),
+                None => egui::Button::new("As Administrator"),
+            };
+            let approve = ui.add(admin.min_size(size));
+            let cancel = ui.add(action_button(ui, "Cancel", size.x, true));
+            if focus == Some(1) {
+                approve.request_focus();
+                ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            }
+            if cancel.clicked() || default_enter(ui) {
+                Some(Decision::Cancel)
+            } else if approve.clicked() {
+                Some(Decision::AsAdministrator)
+            } else {
+                None
+            }
+        }).inner
+    });
+    if esc { Some(Decision::Cancel) } else { choice }
+}
+
 fn draw_job(app: &mut App, ctx: &Context) {
     let Some(idx) = app.jobs.iter().position(|j| !j.background) else { return };
     let pal = app.pal.clone();
     let p = app.jobs[idx].progress();
+    if let Some(request) = &p.admin_request {
+        let shield = app.icons.shield(ctx);
+        let choice = admin_prompt(ctx, &pal, request, shield);
+        if choice == Some(Decision::Cancel) {
+            app.jobs[idx].cancel();
+        } else if let Some(decision) = choice {
+            app.jobs[idx].decide(decision);
+        }
+        return;
+    }
+    if p.shell_active {
+        modal(ctx, "dlg-shell-operation", &p.title, &pal, 360.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Waiting for Windows...");
+            });
+        });
+        return;
+    }
     if let Some(c) = &p.conflict {
         let (r, esc) = modal(ctx, "dlg-overwrite", "File exists!", &pal, 560.0, |ui| {
             ui.label("Overwrite:");
@@ -1167,6 +1205,34 @@ fn draw_job(app: &mut App, ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn administrator_retry_requires_an_explicit_choice() {
+        for (arrow, key, expected) in [
+            (false, Key::Enter, Decision::Cancel),
+            (true, Key::Escape, Decision::Cancel),
+            (true, Key::Enter, Decision::AsAdministrator),
+        ] {
+            let ctx = Context::default();
+            let draw = |key: Option<Key>| {
+                let mut choice = None;
+                let events = key.into_iter().map(|key| egui::Event::Key {
+                    key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+                }).collect();
+                let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| {
+                    choice = admin_prompt(&ctx, &Palette::light(), "Create folder", None);
+                });
+                frame.textures_delta.clear();
+                choice
+            };
+            assert_eq!(draw(None), None);
+            assert_eq!(draw(None), None);
+            if arrow {
+                assert_eq!(draw(Some(Key::ArrowRight)), None);
+            }
+            assert_eq!(draw(Some(key)), Some(expected));
+        }
+    }
 
     #[test]
     fn pressing_shift_after_confirming_does_not_bypass_the_recycle_bin() {

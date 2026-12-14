@@ -282,7 +282,7 @@ impl App {
         let path = remote::join(&dir, &e.name);
         let source = Source::Remote { conn, path, is_dir: false, is_link: e.is_link(), size: e.size, modified: e.modified };
         let id = self.start_job(OpRequest { kind: OpKind::CopyReplace, sources: vec![source], dest: Some(Dest::Dir(tmp)), mask: "*.*".into() });
-        self.job_after.insert(id, after);
+        self.job_after.insert(id, crate::app::JobAfter::Download(after));
     }
 
     pub fn run_after(&mut self, after: After) {

@@ -1,6 +1,7 @@
 //! Win32 integration: drives, shell execution, recycle bin, file clipboard,
 //! shell icons, property sheets and a keyboard hook on the main window.
 
+pub mod file_operation;
 mod menu_site;
 
 use std::ffi::{OsString, c_void};
@@ -26,9 +27,8 @@ use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ADD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT};
 use windows::Win32::UI::Shell::{
-    DROPFILES, DefSubclassProc, DragQueryFileW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-    FOF_SILENT, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
+    DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
     SHGetFileInfoW, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -204,31 +204,14 @@ pub fn show_properties(hwnd: Option<HWND>, path: &Path) {
     }
 }
 
-/// Moves files to the recycle bin. Returns Err with a message on failure.
-pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    // pFrom is a double-NUL-terminated list of NUL-separated paths.
-    let mut from: Vec<u16> = Vec::new();
-    for p in paths {
-        from.extend(p.as_os_str().encode_wide());
-        from.push(0);
-    }
-    from.push(0);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
-        ..Default::default()
-    };
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc != 0 {
-        Err(format!("Could not move to recycle bin (error 0x{rc:X})"))
-    } else if op.fAnyOperationsAborted.as_bool() {
-        Err("Operation aborted".into())
-    } else {
-        Ok(())
+pub fn shield_icon() -> Option<IconImage> {
+    use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_SHIELD};
+    let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+    unsafe {
+        SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &mut info).ok()?;
+        let image = icon_to_rgba(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        image
     }
 }
 
