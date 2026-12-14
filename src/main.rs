@@ -24,6 +24,7 @@ mod rename;
 mod search;
 mod septree;
 mod sync;
+mod text_edit;
 mod theme;
 mod thumbs;
 mod tree;

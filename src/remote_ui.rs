@@ -494,7 +494,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 ui.label("Server name or URL:");
                 let id = egui::Id::unique("dlg-quick-url");
                 crate::dialogs::focus_select_modal(ui, id, first, 0, text.chars().count());
-                ui.add(egui::TextEdit::singleline(text).id(id).desired_width(f32::INFINITY));
+                ui.add(crate::text_edit::field(text, f32::INFINITY).id(id));
                 ui.label(RichText::new("Examples: ftp.example.com   sftp://me@nas:22/home/me   ftps://user@host   ftpis://host:990").weak().small());
                 if !history.is_empty() {
                     ui.horizontal_wrapped(|ui| {
@@ -538,7 +538,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 ui.label(format!("Password for {who}:"));
                 let id = egui::Id::unique("dlg-password-text");
                 crate::dialogs::focus_select_modal(ui, id, first, 0, 0);
-                ui.add(egui::TextEdit::singleline(&mut st.text).id(id).password(true).desired_width(f32::INFINITY));
+                ui.add(crate::text_edit::field(&mut st.text, f32::INFINITY).id(id).password());
                 if can_save {
                     ui.checkbox(&mut st.save, "Save password (Windows Credential Manager)");
                 }
@@ -637,7 +637,7 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
         ui.label("Session name:");
         let id = egui::Id::unique("site-name");
         crate::dialogs::focus_select_modal(ui, id, first, 0, st.name.chars().count());
-        ui.add(egui::TextEdit::singleline(&mut st.name).id(id).hint_text("e.g. Home NAS").desired_width(360.0));
+        ui.add(crate::text_edit::field(&mut st.name, 360.0).id(id).hint_text("e.g. Home NAS"));
         ui.end_row();
         ui.label("Protocol:");
         let before = st.protocol;
@@ -652,9 +652,9 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
         ui.end_row();
         ui.label("Host name:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut st.host).hint_text("server or IP address").desired_width(270.0));
+            ui.add(crate::text_edit::field(&mut st.host, 270.0).hint_text("server or IP address"));
             ui.label("Port:");
-            ui.add(egui::TextEdit::singleline(&mut st.port).desired_width(50.0));
+            ui.add(crate::text_edit::field(&mut st.port, 50.0));
         });
         ui.end_row();
         let ftp = st.protocol.is_ftp();
@@ -665,16 +665,16 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
         }
         let named = !(ftp && st.anonymous);
         ui.label("User name:");
-        ui.add_enabled(named, egui::TextEdit::singleline(&mut st.user).desired_width(360.0));
+        ui.add_enabled(named, crate::text_edit::field(&mut st.user, 360.0));
         ui.end_row();
         ui.label("Password:");
         ui.vertical(|ui| {
-            ui.add_enabled(named, egui::TextEdit::singleline(&mut st.password).password(true).hint_text(if st.old_target.is_some() { "(saved - leave empty to keep)" } else { "" }).desired_width(360.0));
+            ui.add_enabled(named, crate::text_edit::field(&mut st.password, 360.0).password().hint_text(if st.old_target.is_some() { "(saved - leave empty to keep)" } else { "" }));
             ui.add_enabled(named, egui::Checkbox::new(&mut st.save_password, "Save password (Windows Credential Manager)"));
         });
         ui.end_row();
         ui.label("Remote dir:");
-        ui.add(egui::TextEdit::singleline(&mut st.dir).hint_text("/ (optional)").desired_width(360.0));
+        ui.add(crate::text_edit::field(&mut st.dir, 360.0).hint_text("/ (optional)"));
         ui.end_row();
         if ftp {
             ui.label("");
@@ -682,7 +682,7 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
             ui.end_row();
         } else {
             ui.label("Private key:");
-            ui.add(egui::TextEdit::singleline(&mut st.key_file).hint_text("optional; default: keys in %USERPROFILE%\\.ssh").desired_width(360.0));
+            ui.add(crate::text_edit::field(&mut st.key_file, 360.0).hint_text("optional; default: keys in %USERPROFILE%\\.ssh"));
             ui.end_row();
         }
     });

@@ -259,16 +259,12 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
     }
 }
 
-fn command_line_menu_id() -> egui::Id {
-    egui::Id::unique("cmdline-context-menu")
-}
-
 pub(crate) fn command_line_menu_open(ctx: &egui::Context) -> bool {
-    egui::Popup::is_id_open(ctx, command_line_menu_id())
+    crate::text_edit::menu_open(ctx, egui::Id::unique("cmdline"))
 }
 
 pub(crate) fn request_command_line_menu(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.insert_temp(command_line_menu_id().with("open"), true));
+    crate::text_edit::request_menu(ctx, egui::Id::unique("cmdline"));
 }
 
 fn command_line(app: &mut App, ui: &mut Ui) {
@@ -290,9 +286,6 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
         ui.painter().galley(pos2(r.right() - galley.size().x - 2.0, r.center().y - galley.size().y / 2.0), galley, app.pal.text);
         let keys_free = app.panel_keys_active() && app.menu_focus.is_none();
-        let menu_id = command_line_menu_id();
-        let keyboard_open = ui.data_mut(|data| data.remove_temp::<bool>(menu_id.with("open"))).unwrap_or(false);
-        let context_menu_open = command_line_menu_open(ui.ctx());
         let drive_menu = app.dialog.is_none() && app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_)));
         let pointer_action = (keys_free || drive_menu) && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
         let id = egui::Id::unique("cmdline");
@@ -301,82 +294,25 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         let previous_focus_policy = pointer_action.then(|| {
             ui.ctx().options_mut(|options| std::mem::replace(&mut options.input_options.surrender_focus_on, egui::SurrenderFocusOn::Never))
         });
-        let edit_key = id.with("context-edit");
-        let edit_action = ui.data_mut(|data| data.remove_temp::<Option<(Option<egui::text::CCursorRange>, egui::Event)>>(edit_key)).flatten();
-        // A menu action goes only to this TextEdit, after application shortcuts have run.
-        let menu_events = (drive_menu || context_menu_open || edit_action.is_some()).then(|| ui.input_mut(|input| std::mem::take(&mut input.events)));
-        if let Some((selection, event)) = edit_action && keys_free {
-            let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
-            state.cursor.set_char_range(selection);
-            if matches!(event, egui::Event::Cut | egui::Event::Paste(_) | egui::Event::Key { key: Key::Delete, .. }) {
-                let mut undoer = state.undoer();
-                undoer.add_undo(&(selection.unwrap_or_default(), app.cmdline.clone()));
-                state.set_undoer(undoer);
-            }
-            state.store(ui.ctx(), id);
-            ui.memory_mut(|memory| memory.request_focus(id));
-            ui.input_mut(|input| input.events.push(event));
-        }
-        // TextEdit starts a new selection on any mouse press. Preserve an existing selection on right-click.
-        let secondary_press = ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary) && !input.pointer.button_pressed(egui::PointerButton::Primary));
-        let preserve_selection = secondary_press && egui::TextEdit::load_state(ui.ctx(), id)
-            .and_then(|state| state.cursor.char_range()).is_some_and(|range| !range.is_empty());
-        let saved_pointer = preserve_selection.then(|| ui.input_mut(|input| std::mem::take(&mut input.pointer)));
-        let mut output = egui::TextEdit::singleline(&mut app.cmdline)
-            .id(id)
+        let menu_events = drive_menu.then(|| ui.input_mut(|input| std::mem::take(&mut input.events)));
+        let edit = egui::TextEdit::singleline(&mut app.cmdline)
             .desired_width(ui.available_width() - 22.0)
             .font(fnt)
             .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
-            .margin(egui::Margin::symmetric(4, 2))
-            .show(ui);
-        let mut resp = output.response.response;
-        if let Some(pointer) = saved_pointer {
-            ui.input_mut(|input| input.pointer = pointer);
-            resp = ui.ctx().read_response(id).unwrap_or(resp);
-        }
+            .margin(egui::Margin::symmetric(4, 2));
+        let resp = ui.add(crate::text_edit::custom(edit).id(id).menu_enabled(keys_free));
         if let Some(events) = menu_events {
             ui.input_mut(|input| input.events = events);
         }
         if let Some(policy) = previous_focus_policy {
             ui.ctx().options_mut(|options| options.input_options.surrender_focus_on = policy);
         }
-        if resp.clicked() || keys_free && (resp.secondary_clicked() || keyboard_open) {
+        let editing_menu = command_line_menu_open(ui.ctx());
+        if resp.clicked() || keys_free && (resp.secondary_clicked() || editing_menu) {
             app.cmd_active = true;
         }
-        if keys_free && !context_menu_open && !resp.has_focus() {
+        if keys_free && !editing_menu && !resp.has_focus() {
             resp.request_focus();
-        }
-        if keys_free && (context_menu_open || keyboard_open || resp.secondary_clicked()) {
-            let state_id = menu_id.with("state");
-            let (selection, keyboard, mut focus_first) = if keyboard_open || resp.secondary_clicked() {
-                (output.state.cursor.char_range(), keyboard_open, keyboard_open)
-            } else {
-                ui.data(|data| data.get_temp(state_id)).unwrap_or_default()
-            };
-            let mut popup = egui::Popup::context_menu(&resp).id(menu_id);
-            if keyboard {
-                popup = popup.anchor(&resp);
-            }
-            if keyboard_open {
-                popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
-            }
-            let action = popup.show(|ui| {
-                let can_undo = output.state.undoer().has_undo(&(selection.unwrap_or_default(), app.cmdline.clone()));
-                let focus = !ui.is_sizing_pass() && std::mem::take(&mut focus_first);
-                command_line_menu(ui, can_undo, selection.is_some_and(|range| !range.is_empty()), !app.cmdline.is_empty(), focus)
-            }).and_then(|menu| menu.inner);
-            if command_line_menu_open(ui.ctx()) {
-                ui.data_mut(|data| data.insert_temp(state_id, (selection, keyboard, focus_first)));
-            }
-            if let Some(event) = action {
-                ui.data_mut(|data| data.insert_temp(edit_key, Some((selection, event))));
-                resp.request_focus();
-                ui.ctx().request_repaint();
-            } else if keyboard && !command_line_menu_open(ui.ctx()) && ui.input(|input| input.key_pressed(Key::Escape)) {
-                output.state.cursor.set_char_range(selection);
-                output.state.store(ui.ctx(), id);
-                resp.request_focus();
-            }
         }
         let (dr, dresp) = ui.allocate_exact_size(vec2(18.0, resp.rect.height()), Sense::click());
         if dresp.hovered() {
@@ -387,41 +323,6 @@ fn command_line(app: &mut App, ui: &mut Ui) {
             app.pending.push(Cmd::CmdHistory);
         }
     });
-}
-
-fn command_line_menu(ui: &mut Ui, can_undo: bool, selected: bool, has_text: bool, mut focus_first: bool) -> Option<egui::Event> {
-    use egui::{Event, Modifiers};
-
-    let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    let mut button = |ui: &mut Ui, enabled, label, shortcut| {
-        let response = ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut));
-        if enabled && std::mem::take(&mut focus_first) {
-            response.request_focus();
-        }
-        response.clicked()
-    };
-    let mut action = button(ui, can_undo, "Undo", "Ctrl+Z").then(|| key(Key::Z, Modifiers::COMMAND));
-    ui.separator();
-    if button(ui, selected, "Cut", "Ctrl+X") {
-        action = Some(Event::Cut);
-    }
-    if button(ui, selected, "Copy", "Ctrl+C") {
-        action = Some(Event::Copy);
-    }
-    if button(ui, crate::win::clipboard_has_text(), "Paste", "Ctrl+V") {
-        action = crate::win::clipboard_text().map(|text| Event::Paste(text.replace("\r\n", "\n")));
-    }
-    if button(ui, selected, "Delete", "Del") {
-        action = Some(key(Key::Delete, Modifiers::NONE));
-    }
-    ui.separator();
-    if button(ui, has_text, "Select All", "Ctrl+A") {
-        action = Some(key(Key::A, Modifiers::COMMAND));
-    }
-    if action.is_some() {
-        ui.close();
-    }
-    action
 }
 
 // ---- middle button bar ------------------------------------------------------------------
@@ -819,13 +720,14 @@ fn path_edit_field(app: &mut App, ui: &mut Ui, text_rect: Rect, side: Side) {
         // Requested on two frames: egui refuses focus on the frame a dialog closes.
         crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut pe.init), 0, pe.text.chars().count());
     }
-    let resp = ui.put(edit_rect, egui::TextEdit::singleline(&mut pe.text).id(id).font(fnt.clone()).margin(egui::Margin::symmetric(3, 0)));
+    let edit = egui::TextEdit::singleline(&mut pe.text).font(fnt.clone()).margin(egui::Margin::symmetric(3, 0));
+    let resp = ui.put(edit_rect, crate::text_edit::custom(edit).id(id).menu_enabled(!blocked));
     let ok = ui.interact(ok_rect, id.with("ok"), Sense::click()).on_hover_text("Go to this path (Enter)");
     if ok.hovered() {
         ui.painter().rect_filled(ok_rect, 0.0, pal.hover.gamma_multiply(0.6));
     }
     ui.painter().text(ok_rect.center(), Align2::CENTER_CENTER, "\u{2714}", fnt, pal.header_text);
-    let lost = resp.lost_focus();
+    let lost = resp.lost_focus() && !crate::text_edit::menu_open(ui.ctx(), id);
     // Consumed, so the same Enter doesn't also close the error dialog a bad path opens.
     let enter = lost && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
     if enter || ok.clicked() {
@@ -1396,12 +1298,11 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
                 crate::dialogs::focus_select(ui, id, 0, stem);
             }
             let edit = egui::TextEdit::singleline(&mut r.text)
-                .id(id)
                 .font(fnt.clone())
                 .margin(egui::Margin::symmetric(2, 0))
                 .align(Align2::LEFT_CENTER);
-            let resp = ui.put(row_rect, edit);
-            if resp.lost_focus() {
+            let resp = ui.put(row_rect, crate::text_edit::custom(edit).id(id));
+            if resp.lost_focus() && !crate::text_edit::menu_open(ui.ctx(), id) {
                 let esc = ui.input(|i| i.key_pressed(Key::Escape));
                 app.finish_rename(!esc);
             }
@@ -1444,6 +1345,11 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
     });
     let Some(p) = pos else { return };
     if pressed && ui.rect_contains_pointer(list_rect) {
+        if app.rename.as_ref().is_some_and(|r| r.side == side)
+            && ui.ctx().read_response(egui::Id::unique("inline-rename")).is_some_and(|edit| edit.rect.contains(p))
+        {
+            return;
+        }
         app.active = side;
         app.quick = None;
         app.tree_focus = false;
@@ -3251,6 +3157,149 @@ mod tests {
             assert_eq!(app.tab(Side::Right).loc, network, "{line}");
             assert_eq!(app.tab(Side::Right).loading.as_ref(), Some(&network));
             assert_eq!(app.tab(Side::Left).loc, local);
+        }
+    }
+
+    #[test]
+    fn menu_key_edits_copy_target_without_submitting_the_dialog() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("пример.txt"), b"").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        app.atab_mut().set_cursor(1);
+        app.exec(&ctx, Cmd::Copy);
+        let id = egui::Id::unique("dlg-transfer-target");
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        for key in [Key::Menu, Key::F10] {
+            let mut events = dialog_key(key);
+            if key == Key::F10 {
+                for event in &mut events {
+                    if let egui::Event::Key { modifiers, .. } = event {
+                        *modifiers = egui::Modifiers::SHIFT;
+                    }
+                }
+            }
+            render(&mut app, events);
+            let frame = render(&mut app, vec![]);
+            assert!(crate::text_edit::menu_open(&ctx, id));
+            assert!(!command_line_menu_open(&ctx));
+            if key == Key::Menu {
+                render(&mut app, dialog_key(Key::Escape));
+                assert!(ctx.memory(|m| m.has_focus(id)));
+            } else {
+                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+                assert!(focus.rect.contains(dialog_label(&frame, "Cut")));
+                render(&mut app, dialog_key(Key::Enter));
+                let cut = render(&mut app, vec![]);
+                assert!(cut.platform_output.commands.contains(&egui::OutputCommand::CopyText("пример.txt".into())));
+                let Some(Dialog::Transfer { target, .. }) = &app.dialog else { panic!("Copy dialog closed") };
+                assert!(target.ends_with('\\'));
+            }
+            assert!(!crate::text_edit::menu_open(&ctx, id));
+            assert!(app.dialog.is_some() && app.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn path_menu_escape_restores_the_selected_path_without_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let side = app.active;
+        let id = egui::Id::unique(("path-edit", side.index()));
+        let original = app.atab().loc.clone();
+        let path = "другой путь";
+        app.path_edit = Some(PathEdit { side, text: path.into(), init: true });
+        for events in [vec![], vec![], dialog_key(Key::Menu), vec![]] {
+            draw_frame(&mut app, &ctx, events);
+        }
+        assert!(crate::text_edit::menu_open(&ctx, id));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(!crate::text_edit::menu_open(&ctx, id));
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        assert_eq!(state.cursor.char_range().unwrap().slice_str(&app.path_edit.as_ref().unwrap().text), path);
+        assert_eq!(app.atab().loc, original);
+    }
+
+    #[test]
+    fn menu_targets_the_focused_field_and_disables_password_export() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut user = "User".to_owned();
+        let mut password = "secret".to_owned();
+        let mut render = |events| {
+            let mut ids = [egui::Id::NULL; 2];
+            let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ids[0] = ui.add(crate::text_edit::field(&mut user, 200.0)).id;
+                ids[1] = ui.add(crate::text_edit::field(&mut password, 200.0).password()).id;
+            });
+            frame.textures_delta.clear();
+            (ids, frame)
+        };
+        let (ids, _) = render(vec![]);
+        for (index, label) in [(0, "Copy"), (1, "Copy"), (1, "Cut")] {
+            let id = ids[index];
+            ctx.memory_mut(|m| m.request_focus(id));
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(4))));
+            state.store(&ctx, id);
+            render(dialog_key(Key::Menu));
+            let (_, frame) = render(vec![]);
+            assert!(crate::text_edit::menu_open(&ctx, id));
+            assert!(!crate::text_edit::menu_open(&ctx, ids[1 - index]));
+            let pos = dialog_label(&frame, label);
+            for pressed in [true, false] {
+                render(pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+            let output = render(vec![]).1.platform_output.commands;
+            if index == 0 {
+                assert!(output.contains(&egui::OutputCommand::CopyText("User".into())));
+            } else {
+                assert!(!output.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_))));
+            }
+            render(dialog_key(Key::Escape));
+        }
+        assert_eq!(password, "secret");
+    }
+
+    #[test]
+    fn rename_context_menu_edits_the_stem_without_selecting_or_renaming_files() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("пример.txt");
+        std::fs::write(&source, b"").unwrap();
+        for right_button_select in [true, false] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            app.cfg.right_button_select = right_button_select;
+            app.active = Side::Left;
+            app.atab_mut().set_cursor(1);
+            let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+            render(&mut app, vec![]);
+            app.start_mouse_rename();
+            render(&mut app, vec![]);
+            let id = egui::Id::unique("inline-rename");
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            for pressed in [true, false] {
+                render(&mut app, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            assert!(crate::text_edit::menu_open(&ctx, id));
+            let frame = render(&mut app, vec![]);
+            let delete = dialog_label(&frame, "Delete");
+            for pressed in [true, false] {
+                render(&mut app, pointer_button(delete, pressed, Modifiers::NONE));
+            }
+            render(&mut app, vec![]);
+            assert_eq!(app.rename.as_ref().unwrap().text, ".txt");
+            assert!(!app.atab().cursor_entry().unwrap().selected);
+            assert!(app.jobs.is_empty() && source.exists());
         }
     }
 

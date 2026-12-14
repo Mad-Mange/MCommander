@@ -274,7 +274,7 @@ pub fn focus_select_modal(ui: &Ui, id: egui::Id, first: bool, from: usize, to: u
 fn text_field(ui: &mut Ui, text: &mut String, id: &str, first: bool) {
     let id = egui::Id::unique(id);
     focus_select_modal(ui, id, first, 0, text.chars().count());
-    ui.add(egui::TextEdit::singleline(text).id(id).desired_width(f32::INFINITY));
+    ui.add(crate::text_edit::field(text, f32::INFINITY).id(id));
 }
 
 pub fn draw(app: &mut App, ctx: &Context) {
@@ -397,7 +397,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 // Select the file name part (after the last backslash), like TC.
                 let start = target.rfind('\\').map(|i| target[..=i].chars().count()).unwrap_or(0);
                 focus_select_modal(ui, id, first, start, target.chars().count());
-                ui.add(egui::TextEdit::singleline(target).id(id).desired_width(f32::INFINITY));
+                ui.add(crate::text_edit::field(target, f32::INFINITY).id(id));
                 ui.add_space(4.0);
                 ui.label(RichText::new("Wildcards rename on the fly: *.bak, new_*.*, h?.txt").weak().small());
                 buttons(ui, &["OK", "Cancel"], Some(0))
@@ -422,7 +422,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 let start = target.rfind('\\').map(|i| target[..=i].chars().count()).unwrap_or(0);
                 let end = n - archive_suffix(target).chars().count();
                 focus_select_modal(ui, id, first, start, end);
-                ui.add(egui::TextEdit::singleline(target).id(id).desired_width(f32::INFINITY));
+                ui.add(crate::text_edit::field(target, f32::INFINITY).id(id));
                 // Format choice rewrites the extension (like TC's packer radio buttons).
                 ui.horizontal(|ui| {
                     ui.label("Packer:");
@@ -473,7 +473,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 ui.label(format!("Unpack {what} to:"));
                 let id = egui::Id::unique("dlg-unpack-target");
                 focus_select_modal(ui, id, first, 0, target.chars().count());
-                ui.add(egui::TextEdit::singleline(target).id(id).desired_width(f32::INFINITY));
+                ui.add(crate::text_edit::field(target, f32::INFINITY).id(id));
                 ui.checkbox(separate, "Unpack each archive to a separate subdirectory (name of the archive)");
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
@@ -500,7 +500,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 }
                 ui.add_space(4.0);
                 ui.checkbox(&mut st.set_time, "Change date/time (YYYY-MM-DD HH:MM:SS):");
-                ui.add_enabled(st.set_time, egui::TextEdit::singleline(&mut st.time).desired_width(200.0));
+                ui.add_enabled(st.set_time, crate::text_edit::field(&mut st.time, 200.0));
                 ui.checkbox(&mut st.recursive, "Process subdirectory contents");
                 buttons(ui, &["OK", "Cancel"], Some(0))
             });
@@ -566,8 +566,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
                                 ui.label(RichText::new("----- separator -----").weak());
                                 ui.label("");
                             } else {
-                                ui.add(egui::TextEdit::singleline(&mut e.name).desired_width(160.0));
-                                ui.add(egui::TextEdit::singleline(&mut e.path).desired_width(380.0));
+                                ui.add(crate::text_edit::field(&mut e.name, 160.0));
+                                ui.add(crate::text_edit::field(&mut e.path, 380.0));
                             }
                             ui.end_row();
                         }
@@ -1049,10 +1049,10 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.label(RichText::new("Programs").strong());
         ui.end_row();
         ui.label("Editor (F4)");
-        ui.add(egui::TextEdit::singleline(&mut cfg.editor).desired_width(320.0));
+        ui.add(crate::text_edit::field(&mut cfg.editor, 320.0));
         ui.end_row();
         ui.label("Command prompt");
-        ui.add(egui::TextEdit::singleline(&mut cfg.terminal).desired_width(320.0));
+        ui.add(crate::text_edit::field(&mut cfg.terminal, 320.0));
         ui.end_row();
     });
 }

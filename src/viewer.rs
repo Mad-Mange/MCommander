@@ -518,7 +518,7 @@ impl Viewer {
         let pal = &self.pal.clone();
         {
             let ctx = ui.ctx().clone();
-            let copy = if self.find_focus || ctx.text_edit_focused() {
+            let copy = if self.find_focus || ctx.text_edit_focused() || egui::Popup::is_any_open(&ctx) {
                 None
             } else {
                 ctx.input(|i| {
@@ -566,13 +566,13 @@ impl Viewer {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.find_focus {
+        if self.find_focus || egui::Popup::is_any_open(ctx) {
             return;
         }
         let typing = ctx.text_edit_focused();
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
         let mods = ctx.input(|i| i.modifiers);
-        if pressed(Key::Escape) && !egui::Popup::is_any_open(ctx) {
+        if pressed(Key::Escape) {
             if self.find_open {
                 self.find_open = false;
             } else {
@@ -673,7 +673,7 @@ impl Viewer {
     fn find_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Find:");
-            let resp = ui.add(egui::TextEdit::singleline(&mut self.find).desired_width(300.0));
+            let resp = ui.add(crate::text_edit::field(&mut self.find, 300.0));
             if self.find_focus {
                 resp.request_focus();
                 self.find_focus = false;
@@ -793,7 +793,7 @@ impl Viewer {
                 self.top = if lines > 0 { self.top.saturating_sub(step) } else { self.top + step };
             }
         }
-        if !ui.ctx().text_edit_focused() {
+        if !ui.ctx().text_edit_focused() && !egui::Popup::is_any_open(ui.ctx()) {
             ui.input(|i| {
                 if i.key_pressed(Key::ArrowDown) {
                     self.top += 1;

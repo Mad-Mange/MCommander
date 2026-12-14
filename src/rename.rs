@@ -299,14 +299,14 @@ impl RenameTool {
             ui.label("Rename mask: file name");
             let id = egui::Id::unique("mrt-name-mask");
             crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut self.focus) > 0, 0, r.name_mask.chars().count());
-            ui.add(egui::TextEdit::singleline(&mut r.name_mask).id(id).desired_width(220.0));
+            ui.add(crate::text_edit::field(&mut r.name_mask, 220.0).id(id));
             ui.label("Extension");
-            ui.add(egui::TextEdit::singleline(&mut r.ext_mask).desired_width(120.0));
+            ui.add(crate::text_edit::field(&mut r.ext_mask, 120.0));
             ui.end_row();
             ui.label("Search for");
-            ui.add(egui::TextEdit::singleline(&mut r.search).desired_width(220.0));
+            ui.add(crate::text_edit::field(&mut r.search, 220.0));
             ui.label("Replace with");
-            ui.add(egui::TextEdit::singleline(&mut r.replace).desired_width(120.0));
+            ui.add(crate::text_edit::field(&mut r.replace, 120.0));
             ui.end_row();
             ui.label("");
             ui.horizontal(|ui| {

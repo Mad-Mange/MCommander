@@ -189,14 +189,14 @@ impl SyncTool {
         }
         egui::Grid::new("sync-grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Left:");
-            ui.add(egui::TextEdit::singleline(&mut self.left).desired_width(f32::INFINITY));
+            ui.add(crate::text_edit::field(&mut self.left, f32::INFINITY));
             ui.end_row();
             ui.label("Right:");
-            ui.add(egui::TextEdit::singleline(&mut self.right).desired_width(f32::INFINITY));
+            ui.add(crate::text_edit::field(&mut self.right, f32::INFINITY));
             ui.end_row();
             ui.label("Files:");
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.mask).desired_width(160.0));
+                ui.add(crate::text_edit::field(&mut self.mask, 160.0));
                 ui.checkbox(&mut self.subdirs, "Subdirectories");
                 ui.checkbox(&mut self.ignore_date, "Ignore date (size only)");
             });

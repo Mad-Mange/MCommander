@@ -286,7 +286,7 @@ impl SearchWindow {
                 egui::Grid::new("findgrid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                     ui.label("Search for:");
                     let hint = if self.use_everything { "foo bar   *.txt   ext:rs   case:Foo   (Everything's search syntax)" } else { "*.txt *.md | *.bak   (no wildcards = part of name)" };
-                    let resp = ui.add(egui::TextEdit::singleline(&mut self.pattern).desired_width(f32::INFINITY).hint_text(hint));
+                    let resp = ui.add(crate::text_edit::field(&mut self.pattern, f32::INFINITY).hint_text(hint));
                     if resp.changed() && self.use_everything {
                         self.launch_search(&ctx);
                     }
@@ -304,7 +304,7 @@ impl SearchWindow {
                     }
                     ui.end_row();
                     ui.label("Search in:");
-                    ui.add(egui::TextEdit::singleline(&mut self.start).desired_width(f32::INFINITY).hint_text(if self.use_everything { "(empty = everywhere)" } else { "" }));
+                    ui.add(crate::text_edit::field(&mut self.start, f32::INFINITY).hint_text(if self.use_everything { "(empty = everywhere)" } else { "" }));
                     ui.end_row();
                     ui.label("");
                     ui.horizontal_wrapped(|ui| {
@@ -328,7 +328,7 @@ impl SearchWindow {
                     });
                     ui.end_row();
                     ui.checkbox(&mut self.use_text, "Find text:");
-                    ui.add_enabled(self.use_text, egui::TextEdit::singleline(&mut self.text).desired_width(f32::INFINITY));
+                    ui.add_enabled(self.use_text, crate::text_edit::field(&mut self.text, f32::INFINITY));
                     ui.end_row();
                     ui.label("");
                     ui.add_enabled_ui(self.use_text, |ui| {
@@ -382,7 +382,7 @@ impl SearchWindow {
                 });
                 ui.label(RichText::new(&self.status).weak());
                 ui.add_space(4.0);
-                let keys_active = !ctx.text_edit_focused() && !enter_in_pattern;
+                let keys_active = !ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx) && !enter_in_pattern;
                 let result = egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border))
                     .show(ui, |ui| self.draw_results(ui, pal, keys_active)).inner;
                 if !matches!(result, SearchAction::None) {
@@ -396,7 +396,7 @@ impl SearchWindow {
             });
             // Keyboard in the result list. The Enter that ends typing a search
             // must not also open the first result.
-            if !ctx.text_edit_focused() && !self.results.is_empty() && !enter_in_pattern {
+            if !ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx) && !self.results.is_empty() && !enter_in_pattern {
                 ctx.input(|i| {
                     if i.key_pressed(Key::F3) {
                         action = SearchAction::View(self.results[self.selected].clone());

@@ -594,7 +594,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         let b = &mut ed.bar.buttons[s];
         ui.label("Command:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut b.cmd).desired_width(field_w).hint_text("cm_Copy, a program, cd c:\\dir or a .bar file"));
+            ui.add(crate::text_edit::field(&mut b.cmd, field_w).hint_text("cm_Copy, a program, cd c:\\dir or a .bar file"));
             if ui.button("Choose...").on_hover_text("Internal commands").clicked() {
                 ed.choose = if ed.choose.is_some() { None } else { Some(String::new()) };
                 ed.focus_choose = 2;
@@ -602,21 +602,21 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         });
         ui.end_row();
         ui.label("Parameters:");
-        ui.add(egui::TextEdit::singleline(&mut b.params).desired_width(field_w).hint_text("%P%N = file under the cursor, %S = selected files, ? = ask first"));
+        ui.add(crate::text_edit::field(&mut b.params, field_w).hint_text("%P%N = file under the cursor, %S = selected files, ? = ask first"));
         ui.end_row();
         ui.label("Start path:");
-        ui.add(egui::TextEdit::singleline(&mut b.path).desired_width(field_w).hint_text("Empty: the current directory"));
+        ui.add(crate::text_edit::field(&mut b.path, field_w).hint_text("Empty: the current directory"));
         ui.end_row();
         ui.label("Icon file:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut b.icon).desired_width(field_w).hint_text("Empty: from the command (an .exe, .dll or .ico, with ,index)"));
+            ui.add(crate::text_edit::field(&mut b.icon, field_w).hint_text("Empty: from the command (an .exe, .dll or .ico, with ,index)"));
             if ui.button("Icons...").clicked() {
                 ed.pick_icon = !ed.pick_icon;
             }
         });
         ui.end_row();
         ui.label("Tooltip:");
-        ui.add(egui::TextEdit::singleline(&mut b.tip).desired_width(field_w).hint_text("Empty: describes the command; | starts a new line"));
+        ui.add(crate::text_edit::field(&mut b.tip, field_w).hint_text("Empty: describes the command; | starts a new line"));
         ui.end_row();
         ui.label("Run:");
         ui.horizontal(|ui| {
@@ -636,7 +636,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         let entered = ui
             .horizontal(|ui| {
                 ui.label("Find command:");
-                let r = ui.add(egui::TextEdit::singleline(filter).id(id).desired_width(300.0).hint_text("Name or description; Enter takes the first"));
+                let r = ui.add(crate::text_edit::field(filter, 300.0).id(id).hint_text("Name or description; Enter takes the first"));
                 r.lost_focus() && crate::dialogs::default_enter(ui)
             })
             .inner;
@@ -720,7 +720,7 @@ pub fn draw_run_params(app: &mut App, ctx: &egui::Context, run: &mut PendingRun)
         let id = egui::Id::unique("dlg-run-params-text");
         let len = run.args.chars().count();
         crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut run.focus), len, len);
-        ui.add(egui::TextEdit::singleline(&mut run.args).id(id).desired_width(f32::INFINITY));
+        ui.add(crate::text_edit::field(&mut run.args, f32::INFINITY).id(id));
         crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     });
     match (r, esc) {
