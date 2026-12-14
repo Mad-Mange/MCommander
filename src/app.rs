@@ -1296,12 +1296,18 @@ impl App {
                         return false;
                     }
                     if let Some(c) = map_key(key, *m, kc) {
-                        if matches!(c, Cmd::ContextMenu { .. }) {
-                            if cmdline_visible && typing_into_cmdline {
-                                open_cmdline_menu |= !repeat;
+                        if let Cmd::ContextMenu { extended } = c {
+                            if *repeat {
                                 return false;
                             }
-                            if *repeat {
+                            if cmdline_visible && typing_into_cmdline {
+                                open_cmdline_menu = true;
+                                return false;
+                            }
+                            // TrackPopupMenuEx can consume key-up. The native hook filters held keys.
+                            i.keys_down.remove(&key);
+                            if in_tree {
+                                self.tree_actions.push(TreeAction::ContextMenu { at: None, extended });
                                 return false;
                             }
                         }
@@ -1421,7 +1427,6 @@ impl App {
     fn tree_keys(&mut self, ctx: &egui::Context, t: usize) -> Vec<TreeAction> {
         use TreeAction as A;
         let quick_open = self.trees[t].quick.is_some();
-        let editing_command = self.cfg.show_cmdline && (!self.cmdline.is_empty() || self.cmd_active);
         let qs_mode = self.cfg.quick_search;
         let mut actions = Vec::new();
         let mut eat_space = false;
@@ -1429,7 +1434,7 @@ impl App {
         ctx.input_mut(|i| {
             let mods = i.modifiers;
             i.events.retain(|ev| match ev {
-                Event::Key { key, pressed: true, repeat, modifiers: m, .. } => {
+                Event::Key { key, pressed: true, modifiers: m, .. } => {
                     let (none, shift, alt) = (!m.any(), m.shift_only(), m.alt && !m.ctrl && !m.shift);
                     let action = match key {
                         Key::ArrowUp if none && quick_open => A::QuickStep(-1),
@@ -1462,8 +1467,6 @@ impl App {
                         Key::F6 if shift => A::Rename,
                         Key::F7 if none => A::MkDir,
                         Key::F2 if none => A::Reload,
-                        Key::Menu if (none || shift) && !editing_command => A::ContextMenu { at: None, extended: shift },
-                        Key::F10 if shift && !editing_command => A::ContextMenu { at: None, extended: true },
                         _ => {
                             // Ctrl+Alt+letter / Alt+letter quick search, as in the panels.
                             let trigger = match qs_mode {
@@ -1480,9 +1483,7 @@ impl App {
                             }
                         }
                     };
-                    if !*repeat || !matches!(action, A::ContextMenu { .. }) {
-                        actions.push(action);
-                    }
+                    actions.push(action);
                     false
                 }
                 Event::Text(text) => {
@@ -3644,7 +3645,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyboard_context_menu_uses_press_modifiers_in_the_panel_and_tree() {
+    fn keyboard_context_menu_handles_releases_consumed_by_the_shell() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config { file: dir.path().join("mcommander.ini"), separate_tree: 1, ..Default::default() };
         cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
@@ -3663,23 +3664,27 @@ mod tests {
                 let key_event = |pressed| Event::Key {
                     key, physical_key: Some(key), pressed, repeat: false, modifiers: if pressed { modifiers } else { Modifiers::NONE },
                 };
-                let events = vec![
+                let press = vec![
                     Event::ModifiersChanged(modifiers),
                     key_event(true),
                     key_event(true),
                     Event::ModifiersChanged(Modifiers::NONE),
-                    key_event(false),
                 ];
-                ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| {
-                    app.handle_input(&ctx, &[]);
-                }).textures_delta.clear();
+                // The shell consumes the first release. The next press must still open exactly one menu.
+                let mut next_press = press.clone();
+                next_press.push(key_event(false));
+                for events in [press, next_press] {
+                    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| {
+                        app.handle_input(&ctx, &[]);
+                    }).textures_delta.clear();
 
-                if tree_focus {
-                    assert_eq!(std::mem::take(&mut app.tree_actions), [TreeAction::ContextMenu { at: None, extended }]);
-                    assert!(app.pending.is_empty());
-                } else {
-                    assert_eq!(std::mem::take(&mut app.pending), [Cmd::ContextMenu { extended }]);
-                    assert!(app.tree_actions.is_empty());
+                    if tree_focus {
+                        assert_eq!(std::mem::take(&mut app.tree_actions), [TreeAction::ContextMenu { at: None, extended }]);
+                        assert!(app.pending.is_empty());
+                    } else {
+                        assert_eq!(std::mem::take(&mut app.pending), [Cmd::ContextMenu { extended }]);
+                        assert!(app.tree_actions.is_empty());
+                    }
                 }
             }
         }

@@ -25,7 +25,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ADD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_ADD, VK_APPS, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
+};
 use windows::Win32::UI::Shell::{
     DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
     SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
@@ -613,7 +615,12 @@ unsafe extern "system" fn subclass_proc(
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             SWALLOW_CHAR.store(false, Ordering::Relaxed);
             let vk = wparam.0 as u16;
-            if vk != VK_MENU.0 || lparam.0 & (1 << 30) == 0 {
+            let repeat = lparam.0 & (1 << 30) != 0;
+            // Only Windows can distinguish a held key after the shell menu takes key-up.
+            if repeat && (vk == VK_APPS.0 || vk == VK_F10.0) {
+                return LRESULT(0);
+            }
+            if vk != VK_MENU.0 || !repeat {
                 BARE_ALT.store(vk == VK_MENU.0 && !down(VK_CONTROL.0) && !down(VK_SHIFT.0), Ordering::Relaxed);
             }
             if PANEL_KEYS.load(Ordering::Relaxed) {
@@ -622,7 +629,7 @@ unsafe extern "system" fn subclass_proc(
                 let clip = key.ctrl && !key.alt && matches!(vk, 0x43 | 0x58 | 0x56); // C X V
                 let shift_delete = key.is_shift_delete();
                 // A held Delete key must not reopen the confirmation after it is dismissed.
-                if shift_delete && lparam.0 & (1 << 30) != 0 {
+                if shift_delete && repeat {
                     return LRESULT(0);
                 }
                 if numpad || clip || shift_delete {
