@@ -37,6 +37,17 @@ fn push_hex_byte(text: &mut String, byte: u8) {
     text.push(DIGITS[(byte & 0x0F) as usize] as char);
 }
 
+fn hex_values(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity((bytes.len() * 3).saturating_sub(1));
+    for (i, &byte) in bytes.iter().enumerate() {
+        if i != 0 {
+            text.push(' ');
+        }
+        push_hex_byte(&mut text, byte);
+    }
+    text
+}
+
 fn find_match(line: &str, needle: &str) -> Option<Range<usize>> {
     let start = line.to_lowercase().find(needle)?;
     let end = start + needle.len();
@@ -331,12 +342,13 @@ impl Viewer {
         self.message = format!("\"{}\" not found", self.find);
     }
 
+    fn selected_text_range(&self) -> Option<Range<TextPosition>> {
+        let (a, b) = self.sel?;
+        (a != b).then(|| a.min(b)..a.max(b))
+    }
+
     fn selected_text(&self) -> Option<String> {
-        let (anchor, head) = self.sel?;
-        let (start, end) = (anchor.min(head), anchor.max(head));
-        if start == end {
-            return None;
-        }
+        let Range { start, end } = self.selected_text_range()?;
         if start.line == end.line {
             return Some(self.lines[start.line][start.byte..end.byte].to_owned());
         }
@@ -353,6 +365,62 @@ impl Viewer {
         text.push_str("\r\n");
         text.push_str(last);
         Some(text)
+    }
+
+    fn selected_source_bytes(&self) -> Option<&[u8]> {
+        use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+
+        let Range { start, end } = self.selected_text_range()?;
+        let (encoding, bytes) = match Encoding::for_bom(&self.head) {
+            Some((encoding, bom_len)) => {
+                let bytes = &self.head[bom_len..];
+                if encoding == UTF_8 && std::str::from_utf8(bytes).is_err() {
+                    // The text decoder falls back to Windows-1252 after an invalid UTF-8 BOM.
+                    let (encoding, bom_len) = Encoding::for_bom(bytes).unwrap_or((WINDOWS_1252, 0));
+                    (encoding, &bytes[bom_len..])
+                } else {
+                    (encoding, bytes)
+                }
+            }
+            None => (if self.encoding == "UTF-8" { UTF_8 } else { WINDOWS_1252 }, self.head.as_slice()),
+        };
+        let utf16 = encoding == UTF_16LE || encoding == UTF_16BE;
+        let unit_width = if utf16 { 2 } else { 1 };
+        let low = usize::from(encoding == UTF_16BE);
+        let newline = |unit: &[u8]| {
+            if utf16 && unit[1 - low] != 0 { None } else { Some(unit[low]) }
+        };
+
+        // Text positions count UTF-8 bytes after decoding and normalizing newlines.
+        let mut line = 0;
+        let mut line_start = 0;
+        let mut source_offset = |position: TextPosition| {
+            while line < position.line {
+                let separator = bytes[line_start..].chunks_exact(unit_width)
+                    .position(|unit| matches!(newline(unit), Some(b'\r' | b'\n')))?;
+                line_start += separator * unit_width;
+                let is_cr = newline(&bytes[line_start..line_start + unit_width]) == Some(b'\r');
+                line_start += unit_width;
+                if is_cr && bytes.get(line_start..line_start + unit_width).and_then(newline) == Some(b'\n') {
+                    line_start += unit_width;
+                }
+                line += 1;
+            }
+            let text = &self.lines[position.line];
+            if position.line + 1 == self.lines.len() && position.byte == text.len() {
+                return Some(bytes.len());
+            }
+            let prefix = &text[..position.byte];
+            let byte_in_line = if utf16 {
+                prefix.encode_utf16().count() * 2
+            } else if encoding == UTF_8 {
+                position.byte
+            } else {
+                prefix.chars().count()
+            };
+            Some((line_start + byte_in_line).min(bytes.len()))
+        };
+        bytes.get(source_offset(start)?..source_offset(end)?)
     }
 
     fn selected_hex_range(&self) -> Option<Range<u64>> {
@@ -393,16 +461,7 @@ impl Viewer {
             }
         };
         let text = match format {
-            CopyFormat::Hex => {
-                let mut text = String::with_capacity(bytes.len() * 3 - 1);
-                for (i, &byte) in bytes.iter().enumerate() {
-                    if i != 0 {
-                        text.push(' ');
-                    }
-                    push_hex_byte(&mut text, byte);
-                }
-                text
-            }
+            CopyFormat::Hex => hex_values(&bytes),
             CopyFormat::Text => {
                 let bytes = if starts_at_zero && bytes.len() >= bom_len { &bytes[bom_len..] } else { &bytes };
                 let decoded = encoding.decode_without_bom_handling(bytes).0;
@@ -414,6 +473,38 @@ impl Viewer {
             self.message.clear();
             ctx.request_repaint();
         }
+    }
+
+    fn copy_selection(&mut self, ctx: &egui::Context, format: CopyFormat) {
+        match (self.mode, format) {
+            (Mode::Hex, format) => self.copy_hex_selection(ctx, format),
+            (_, CopyFormat::Text) => {
+                if let Some(text) = self.selected_text() {
+                    ctx.copy_text(text);
+                }
+            }
+            (Mode::Text, CopyFormat::Hex) => {
+                if let Some(bytes) = self.selected_source_bytes() {
+                    ctx.copy_text(hex_values(bytes));
+                }
+            }
+            (Mode::Image, CopyFormat::Hex) => {}
+        }
+    }
+
+    fn copy_context_menu(&mut self, response: &egui::Response) {
+        response.context_menu(|ui| {
+            let has_selection = if self.mode == Mode::Hex { self.selected_hex_range().is_some() } else { self.selected_text_range().is_some() };
+            for (label, shortcut, format) in [
+                ("Copy as text", "Ctrl+C", CopyFormat::Text),
+                ("Copy as hexadecimal", "Ctrl+Shift+C", CopyFormat::Hex),
+            ] {
+                if ui.add_enabled(has_selection, egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+                    self.copy_selection(ui.ctx(), format);
+                    ui.close();
+                }
+            }
+        });
     }
 
     fn close(&mut self, ctx: &egui::Context) {
@@ -468,14 +559,8 @@ impl Viewer {
                     Mode::Image => self.draw_image(ui, rect, pal),
                 }
             });
-            match copy {
-                Some(format) if self.mode == Mode::Hex => self.copy_hex_selection(&ctx, format),
-                Some(CopyFormat::Text) => {
-                    if let Some(text) = self.selected_text() {
-                        ctx.copy_text(text);
-                    }
-                }
-                _ => {}
+            if let Some(format) = copy {
+                self.copy_selection(&ctx, format);
             }
         }
     }
@@ -618,6 +703,7 @@ impl Viewer {
         let inner = inner.intersect(content);
         let resp = ui.interact(content, egui::Id::unique(("lister-text", self.id)), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Text);
         self.update_text_selection(ui, &resp, inner, &font, lh);
+        self.copy_context_menu(&resp);
         let painter = ui.painter().with_clip_rect(inner);
         let sel = self.sel.map(|(a, b)| (a.min(b), a.max(b)));
         for r in 0..=rows {
@@ -785,18 +871,7 @@ impl Viewer {
             } else if response.clicked_by(primary) {
                 self.hex_sel = None;
             }
-            response.context_menu(|ui| {
-                let has_selection = self.selected_hex_range().is_some();
-                for (label, shortcut, format) in [
-                    ("Copy as text", "Ctrl+C", CopyFormat::Text),
-                    ("Copy as hexadecimal", "Ctrl+Shift+C", CopyFormat::Hex),
-                ] {
-                    if ui.add_enabled(has_selection, egui::Button::new(label).shortcut_text(shortcut)).clicked() {
-                        self.copy_hex_selection(ui.ctx(), format);
-                        ui.close();
-                    }
-                }
-            });
+            self.copy_context_menu(&response);
         }
 
         let selection = self.selected_hex_range();
@@ -1054,6 +1129,59 @@ mod tests {
         assert_eq!(viewer.selected_text().as_deref(), Some(&text["e\u{301}".len()..end]));
         let line = "İ 🧪 Привет";
         assert_eq!(&line[find_match(line, "привет").unwrap()], "Привет");
+    }
+
+    #[test]
+    fn lister_text_context_menu_copies_text_and_original_hex_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        std::fs::write(&path, b"acaf\xe9\nNextz").unwrap();
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(ViewportId::ROOT, path, Palette::light());
+        viewer.sel = Some((TextPosition { line: 1, byte: 4 }, TextPosition { line: 0, byte: 1 }));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(580.0, 340.0));
+        let draw = |viewer: &mut Viewer, events| frame(viewer, &ctx, screen, 1.0, events);
+        let initial = draw(&mut viewer, vec![]);
+        let anchor = char_position(&initial, "acafé", 3);
+
+        for (label, expected) in [("Copy as text", "café\r\nNext"), ("Copy as hexadecimal", "63 61 66 E9 0A 4E 65 78 74")] {
+            let right_button = |pressed| Event::PointerButton {
+                pos: anchor, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+            };
+            draw(&mut viewer, vec![Event::PointerMoved(anchor)]);
+            draw(&mut viewer, vec![right_button(true)]);
+            draw(&mut viewer, vec![right_button(false)]);
+            let menu = draw(&mut viewer, vec![]);
+            let item = menu.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).unwrap_or_else(|| panic!("Missing menu item {label}"));
+            draw(&mut viewer, vec![Event::PointerMoved(item), mouse_button(item, true)]);
+            let copied = draw(&mut viewer, vec![mouse_button(item, false)]);
+            assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+                if text == expected)), "{label}");
+        }
+
+        let mods = Modifiers { ctrl: true, shift: true, ..Modifiers::NONE };
+        let copied = draw(&mut viewer, std::iter::once(Event::ModifiersChanged(mods)).chain(key_press(Key::C, mods)).collect());
+        assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text)
+            if text == "63 61 66 E9 0A 4E 65 78 74")));
+    }
+
+    #[test]
+    fn lister_text_hex_selection_preserves_utf16_bytes_and_mixed_line_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        let selected = "é\r\nx\ry\n🧪";
+        for big_endian in [false, true] {
+            let encode = |text: &str| text.encode_utf16().flat_map(|unit| if big_endian { unit.to_be_bytes() } else { unit.to_le_bytes() }).collect::<Vec<_>>();
+            let mut bytes = if big_endian { vec![0xFE, 0xFF] } else { vec![0xFF, 0xFE] };
+            bytes.extend(encode(&format!("🧬{selected}!")));
+            std::fs::write(&path, bytes).unwrap();
+            let mut viewer = Viewer::new(ViewportId::ROOT, path.clone(), Palette::light());
+            viewer.sel = Some((TextPosition { line: 0, byte: "🧬".len() }, TextPosition { line: 3, byte: "🧪".len() }));
+            assert_eq!(viewer.selected_source_bytes(), Some(encode(selected).as_slice()));
+        }
     }
 
     #[test]
