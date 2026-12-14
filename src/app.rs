@@ -1136,6 +1136,10 @@ impl App {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) {
+        if crate::ui::command_line_menu_open(ctx) {
+            win::PANEL_KEYS.store(false, Ordering::Relaxed);
+            return;
+        }
         if self.handle_menu_input(ctx, raw_keys) {
             win::PANEL_KEYS.store(false, Ordering::Relaxed);
             return;

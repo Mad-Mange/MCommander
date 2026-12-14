@@ -23,8 +23,8 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
+use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ADD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT};
 use windows::Win32::UI::Shell::{
     DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
@@ -429,7 +429,7 @@ fn icon_to_rgba(icon: HICON) -> Option<IconImage> {
 }
 
 // ---------------------------------------------------------------------------
-// File clipboard (CF_HDROP + "Preferred DropEffect", compatible with Explorer)
+// Text and file clipboard (CF_HDROP + "Preferred DropEffect", compatible with Explorer)
 
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
@@ -438,6 +438,30 @@ const DROPEFFECT_LINK: u32 = 4;
 fn drop_effect_format() -> u32 {
     let name = wide("Preferred DropEffect");
     unsafe { RegisterClipboardFormatW(pcwstr(&name)) }
+}
+
+pub fn clipboard_has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() }
+}
+
+pub fn clipboard_text() -> Option<String> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let result = (|| {
+            let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0);
+            let units = GlobalSize(handle) / size_of::<u16>();
+            let ptr = GlobalLock(handle).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(ptr, units);
+            let text = data.iter().position(|&unit| unit == 0).map(|end| String::from_utf16_lossy(&data[..end]));
+            let _ = GlobalUnlock(handle);
+            text
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 unsafe fn global_from_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
