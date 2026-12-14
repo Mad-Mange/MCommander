@@ -174,6 +174,35 @@ impl Location {
         }
     }
 
+    /// Resolves UNC computer names and paths typed from the Windows Network view.
+    pub fn network_target(&self, input: &str) -> Option<Location> {
+        let path = expand_env(input.trim_matches('"')).replace('/', "\\");
+        if let Some((host, child)) = unc_parts(&path) {
+            if child.is_empty() {
+                return Some(Location::Network(Some(host.to_owned())));
+            }
+            if matches!(self, Location::Network(_)) {
+                return Some(Location::fs(clean_path(Path::new(&path))));
+            }
+        }
+        if !matches!(self, Location::Network(Some(_))) || path.starts_with(r"\\") {
+            return None;
+        }
+        let relative = Path::new(path.trim_start_matches('\\'));
+        if matches!(relative.components().next(), Some(std::path::Component::Prefix(_))) {
+            return None;
+        }
+        if relative == Path::new("..") {
+            return Some(Location::Network(None));
+        }
+        // The share need not appear in the server listing to be opened by name.
+        let relative = clean_path(relative);
+        if relative.as_os_str().is_empty() {
+            return Some(self.clone());
+        }
+        Some(self.child_dir(&relative.to_string_lossy()))
+    }
+
     /// Full path of a child entry on disk (not valid inside archives).
     pub fn child_path(&self, entry: &FileEntry) -> Option<PathBuf> {
         if let Some(p) = &entry.full_path {
@@ -723,6 +752,22 @@ mod tests {
         assert_eq!(expand_env("%MC_TEST_VAR%\\x"), "hello\\x");
         assert_eq!(expand_env("100%"), "100%");
         assert_eq!(expand_env("%NOPE_NOT_SET%"), "%NOPE_NOT_SET%");
+    }
+
+    #[test]
+    fn resolves_quoted_share_names_in_the_server_view_without_discovery() {
+        let server = Location::Network(Some("aserver-store".into()));
+        for (input, expected) in [
+            (r#""Ящик Обмена""#, r"\\aserver-store\Ящик Обмена"),
+            (r#""./Ящик Обмена/Входящие""#, r"\\aserver-store\Ящик Обмена\Входящие"),
+            (r#""\\aserver-store\Ящик Обмена""#, r"\\aserver-store\Ящик Обмена"),
+        ] {
+            assert_eq!(server.network_target(input), Some(Location::fs(expected)), "{input}");
+        }
+        assert_eq!(server.network_target(".."), Some(Location::Network(None)));
+        assert_eq!(server.network_target("."), Some(server.clone()));
+        assert_eq!(server.network_target(r"C:\Users"), None);
+        assert_eq!(Location::fs(r"C:\").network_target("Ящик Обмена"), None);
     }
 
     #[test]

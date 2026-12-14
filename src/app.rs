@@ -1731,7 +1731,7 @@ impl App {
             }
             return;
         }
-        if cd_arg.is_some_and(|arg| self.goto_unc_computer(side, arg)) {
+        if cd_arg.is_some_and(|arg| self.goto_network_path(side, arg)) {
             return;
         }
         let Some(cwd) = self.atab().loc.host_dir() else {
@@ -1835,7 +1835,7 @@ impl App {
             };
         }
         let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-        if self.goto_unc_computer(side, text) {
+        if self.goto_network_path(side, text) {
             return true;
         }
         let target = vfs::resolve_input_path(&base, text);
@@ -1853,11 +1853,14 @@ impl App {
         true
     }
 
-    fn goto_unc_computer(&mut self, side: Side, input: &str) -> bool {
-        // Resolve a bare UNC computer before Windows path parsing treats it as drive-relative.
-        let path = vfs::expand_env(input.trim_matches('"')).replace('/', "\\");
-        let Some((host, "")) = vfs::unc_parts(&path) else { return false };
-        self.go(side, Location::Network(Some(host.to_owned())), None);
+    fn goto_network_path(&mut self, side: Side, input: &str) -> bool {
+        let current = &self.tab(side).loc;
+        let Some(target) = current.network_target(input) else { return false };
+        if matches!(target, Location::Network(None)) {
+            self.go_parent(side);
+        } else if !input.is_empty() {
+            self.go(side, target, None);
+        }
         true
     }
 
