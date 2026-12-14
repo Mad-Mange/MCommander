@@ -2517,7 +2517,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_dialog_tab_no_keeps_file_and_no_is_the_visible_default() {
+    fn delete_dialog_defaults_to_yes_and_tab_no_keeps_the_file() {
         use crate::config::ThemeMode;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2540,7 +2540,7 @@ mod tests {
             let no = dialog_label(&frame, "No");
             let yes = dialog_label(&frame, "Yes");
             assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                if r.stroke.color == app.pal.accent && r.rect.contains(no) && !r.rect.contains(yes))));
+                if r.stroke.color == app.pal.accent && r.rect.contains(yes) && !r.rect.contains(no))));
 
             draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
             let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
@@ -2553,7 +2553,7 @@ mod tests {
             draw_frame(&mut app, &ctx, vec![]);
             draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
             draw_frame(&mut app, &ctx, vec![]);
-            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
             assert!(app.dialog.is_none());
             assert!(app.jobs.is_empty());
             assert!(path.exists());
@@ -2562,12 +2562,7 @@ mod tests {
         draw_frame(&mut app, &ctx, vec![]);
         draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
         draw_frame(&mut app, &ctx, vec![]);
-        let frame = draw_frame(&mut app, &ctx, vec![]);
-        let yes = dialog_label(&frame, "Yes");
-        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
-        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
-        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
-        assert!(focused.rect.contains(yes));
+        draw_frame(&mut app, &ctx, vec![]);
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
         assert!(app.dialog.is_none());
         assert!(!app.jobs.is_empty());
@@ -2598,13 +2593,17 @@ mod tests {
             assert!(ctx.memory(|m| m.focused().is_none()));
             let focused = || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
 
-            draw_frame(&mut app, &ctx, dialog_key(first_arrow));
             let yes = dialog_label(&frame, "Yes");
             let no = dialog_label(&frame, "No");
-            assert!(focused().rect.contains(yes));
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.stroke.color == app.pal.accent && r.rect.contains(yes) && !r.rect.contains(no))));
+            draw_frame(&mut app, &ctx, dialog_key(first_arrow));
+            assert!(focused().rect.contains(no));
             let focused_frame = draw_frame(&mut app, &ctx, vec![]);
             assert!(focused_frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                if r.fill == app.pal.pressed && r.rect.contains(yes) && !r.rect.contains(no))));
+                if r.fill == app.pal.pressed && r.rect.contains(no) && !r.rect.contains(yes))));
+            draw_frame(&mut app, &ctx, dialog_key(Key::ArrowLeft));
+            assert!(focused().rect.contains(yes));
             draw_frame(&mut app, &ctx, dialog_key(Key::ArrowRight));
             assert!(focused().rect.contains(no));
             draw_frame(&mut app, &ctx, dialog_key(Key::Enter));

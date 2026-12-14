@@ -324,10 +324,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 if can_recycle {
                     ui.add(egui::Label::new(RichText::new("Hold Shift when choosing Yes to bypass the recycle bin.").weak()).wrap());
                 }
-                let default = usize::from(matches!(action, ConfirmAction::Delete(..)));
-                clicked_button(ui, &["Yes", "No"], Some(default))
+                clicked_button(ui, &["Yes", "No"], Some(0))
                     .map(|(i, response)| (i, i == 0 && can_recycle && shift_on_confirmation(ui, &response)))
-                    .or_else(|| default_enter(ui).then_some((default, false)))
+                    .or_else(|| default_enter(ui).then_some((0, false)))
             });
             match (r, esc) {
                 (Some((0, permanent)), false) => {
