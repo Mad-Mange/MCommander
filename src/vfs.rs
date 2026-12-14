@@ -197,7 +197,7 @@ impl Location {
 
 /// Splits a UNC path into a computer name and the part below that computer.
 pub fn unc_parts(path: &str) -> Option<(&str, &str)> {
-    let rest = path.strip_prefix(r"\\")?.trim_end_matches('\\');
+    let rest = path.strip_prefix(r"\\")?.trim_matches('\\');
     let (host, child) = rest.split_once('\\').unwrap_or((rest, ""));
     (!host.is_empty() && !matches!(host, "?" | "." | "..")).then_some((host, child))
 }

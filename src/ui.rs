@@ -3048,6 +3048,24 @@ mod tests {
     }
 
     #[test]
+    fn command_line_cd_opens_a_unc_computer_in_the_active_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _ctx) = test_app(dir.path(), ViewMode::Brief);
+        assert_eq!(app.active, Side::Right);
+
+        for line in [r"cd \\localhost", r#"CD /d "\\localhost\""#, r"cd \\\localhost"] {
+            let local = Location::fs(dir.path().to_path_buf());
+            app.tab_mut(Side::Right).loc = local.clone();
+            app.run_command_line(line, false);
+
+            let network = Location::Network(Some("localhost".into()));
+            assert_eq!(app.tab(Side::Right).loc, network, "{line}");
+            assert_eq!(app.tab(Side::Right).loading.as_ref(), Some(&network));
+            assert_eq!(app.tab(Side::Left).loc, local);
+        }
+    }
+
+    #[test]
     fn command_line_stays_focused_while_clicking_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"a").unwrap();

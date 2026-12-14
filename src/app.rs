@@ -1525,25 +1525,28 @@ impl App {
             }
             return;
         }
-        let Some(cwd) = self.atab().loc.host_dir() else {
-            self.error("The command line needs a real directory in the active panel.");
-            return;
-        };
         let lower = line.to_lowercase();
         let side = self.active;
         // Internal commands: cd, drive change, md, rd.
         let cd_arg = if lower == "cd" || lower == "chdir" {
-            Some(String::new())
-        } else if let Some(rest) = lower.strip_prefix("cd").filter(|r| r.starts_with(['\\', '.', ' ', '/'])) {
-            Some(line[line.len() - rest.len()..].trim().trim_start_matches("/d ").trim().to_string())
+            Some("")
+        } else if lower.strip_prefix("cd").is_some_and(|r| r.starts_with(['\\', '.', ' ', '/'])) {
+            Some(line[2..].trim().trim_start_matches("/d ").trim())
         } else {
             None
+        };
+        if cd_arg.is_some_and(|arg| self.goto_unc_computer(side, arg)) {
+            return;
+        }
+        let Some(cwd) = self.atab().loc.host_dir() else {
+            self.error("The command line needs a real directory in the active panel.");
+            return;
         };
         if let Some(arg) = cd_arg {
             if arg.is_empty() {
                 return;
             }
-            let target = vfs::resolve_input_path(&cwd, &arg);
+            let target = vfs::resolve_input_path(&cwd, arg);
             if target.is_dir() {
                 self.go(side, Location::fs(target), None);
             } else if target.is_file() && crate::archive::is_archive_name(&target.to_string_lossy()) {
@@ -1636,10 +1639,7 @@ impl App {
             };
         }
         let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-        // A bare UNC computer is a Shell location, not a file-system directory.
-        let network_path = vfs::expand_env(text).replace('/', "\\");
-        if let Some((host, "")) = vfs::unc_parts(&network_path) {
-            self.go(side, Location::Network(Some(host.to_owned())), None);
+        if self.goto_unc_computer(side, text) {
             return true;
         }
         let target = vfs::resolve_input_path(&base, text);
@@ -1654,6 +1654,14 @@ impl App {
             self.error(format!("Directory not found:\n{}", target.display()));
             return false;
         }
+        true
+    }
+
+    fn goto_unc_computer(&mut self, side: Side, input: &str) -> bool {
+        // Resolve a bare UNC computer before Windows path parsing treats it as drive-relative.
+        let path = vfs::expand_env(input.trim_matches('"')).replace('/', "\\");
+        let Some((host, "")) = vfs::unc_parts(&path) else { return false };
+        self.go(side, Location::Network(Some(host.to_owned())), None);
         true
     }
 
