@@ -2215,7 +2215,7 @@ impl App {
                 match win::get_clipboard_files() {
                     Some((files, cut)) if !files.is_empty() => {
                         self.start_job(OpRequest {
-                            kind: if cut { OpKind::Move } else { OpKind::Copy },
+                            kind: if cut { OpKind::Move } else { OpKind::Paste },
                             sources: files.into_iter().map(Source::Fs).collect(),
                             dest: Some(dest),
                             mask: "*.*".into(),
@@ -3250,7 +3250,7 @@ impl App {
             A::ClipPaste => match win::get_clipboard_files() {
                 Some((files, cut)) if !files.is_empty() => {
                     self.start_job(OpRequest {
-                        kind: if cut { OpKind::Move } else { OpKind::Copy },
+                        kind: if cut { OpKind::Move } else { OpKind::Paste },
                         sources: files.into_iter().map(Source::Fs).collect(),
                         dest: Some(Dest::Dir(p)),
                         mask: "*.*".into(),

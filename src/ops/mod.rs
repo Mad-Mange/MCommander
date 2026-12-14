@@ -4,11 +4,12 @@
 //! and answers overwrite prompts through [`Job::decide`]. Transfers to and
 //! from FTP/SFTP servers live in [`remote`].
 
+mod extraction;
 mod remote;
 
 use crate::archive::{self, AddItem, ArchiveIndex};
 use crate::mask::apply_rename_mask;
-use crate::win::file_operation::{Action, ExtractedFile};
+use crate::win::file_operation::{Action, CopyItem};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,8 @@ pub enum OpKind {
     CreateDir(PathBuf),
     Rename(PathBuf, PathBuf),
     Copy,
+    /// Clipboard copies into the source directory get an unused sibling name.
+    Paste,
     /// Copy, overwriting existing targets without asking (temporary copies
     /// for viewing, uploading an edited file back).
     CopyReplace,
@@ -130,7 +133,7 @@ impl Job {
         let title = match &request.kind {
             OpKind::CreateDir(_) => "Creating folder",
             OpKind::Rename(..) => "Renaming",
-            OpKind::Copy | OpKind::CopyReplace => "Copying",
+            OpKind::Copy | OpKind::Paste | OpKind::CopyReplace => "Copying",
             OpKind::Move => "Moving",
             OpKind::Delete { .. } => "Deleting",
             OpKind::Pack { .. } => "Packing",
@@ -163,6 +166,7 @@ impl Job {
             last_repaint: AtomicU64::new(0),
         });
         let worker = Worker {
+            pending_copies: matches!(request.kind, OpKind::Copy | OpKind::Paste).then(Vec::new),
             owner: owner.map_or(0, |hwnd| hwnd.0 as isize),
             sh: shared.clone(),
             ctx,
@@ -213,6 +217,7 @@ enum Choice {
 }
 
 struct Worker {
+    pending_copies: Option<Vec<CopyItem>>,
     owner: isize,
     sh: Arc<Shared>,
     ctx: egui::Context,
@@ -251,7 +256,7 @@ impl Worker {
         let result = match &req.kind {
             OpKind::CreateDir(path) => self.create_dir(path),
             OpKind::Rename(from, to) => self.retry_denied(std::fs::rename(from, to), Action::Move(from, to)),
-            OpKind::Copy | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
+            OpKind::Copy | OpKind::Paste | OpKind::CopyReplace | OpKind::Move => self.run_transfer(&req, req.kind == OpKind::Move),
             OpKind::Delete { recycle } => self.run_delete(&req.sources, *recycle),
             OpKind::Pack { archive, move_files } => self.run_pack(&req.sources, archive, *move_files),
             OpKind::CopyPairs(pairs) => self.run_pairs(pairs),
@@ -276,6 +281,10 @@ impl Worker {
     }
 
     fn retry_denied(&self, result: std::io::Result<()>, action: Action<'_>) -> R<()> {
+        self.retry_checked(result, action, || Ok(()))
+    }
+
+    fn retry_checked(&self, result: std::io::Result<()>, action: Action<'_>, check: impl FnOnce() -> std::io::Result<()>) -> R<()> {
         let Err(error) = result else { return Ok(()) };
         if self.cancelled() || error.kind() == std::io::ErrorKind::Interrupted {
             return Err(CANCELLED.into());
@@ -294,7 +303,7 @@ impl Worker {
         if !approved {
             return Err(CANCELLED.into());
         }
-        let result = action.perform(self.owner, true);
+        let result = check().and_then(|_| action.perform(self.owner, true));
         self.update(|p| p.shell_active = false);
         result.map_err(|e| match e.kind() {
             std::io::ErrorKind::Interrupted => CANCELLED.into(),
@@ -435,19 +444,31 @@ impl Worker {
 
         match dest {
             Dest::Dir(dir) => {
-                if !dir.exists() {
+                if zip_index.is_none() && !dir.exists() {
                     self.create_dir(&dir)?;
                 }
+                let mut deferred_names = Vec::new();
                 for src in &fs_sources {
                     if self.cancelled() {
                         return Err(CANCELLED.into());
                     }
                     let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let target = dir.join(apply_rename_mask(&req.mask, &name));
+                    let mut target = dir.join(apply_rename_mask(&req.mask, &name));
+                    if req.kind == OpKind::Paste && same_path(src, &target) {
+                        target = unique_name(&target);
+                    }
+                    let pending = self.pending_copies.as_ref().map(Vec::len);
                     let ok = if is_move { self.move_item(src, &target)? } else { self.copy_item(src, &target)? };
-                    if ok {
+                    if ok && pending != self.pending_copies.as_ref().map(Vec::len) {
+                        deferred_names.push(name);
+                    } else if ok {
                         self.update(|p| p.done_sources.push(name));
                     }
+                }
+                if let Some(items) = self.pending_copies.take() && !items.is_empty() {
+                    let action = Action::CopyBatch { archive: None, items: &items };
+                    self.retry_denied(Err(std::io::ErrorKind::PermissionDenied.into()), action)?;
+                    self.update(|p| p.done_sources.extend(deferred_names));
                 }
                 if let Some(idx) = &zip_index {
                     let complete = self.extract(idx, &zip_sources, &dir, &req.mask)?;
@@ -478,10 +499,14 @@ impl Worker {
         let mut children = match children.and_then(|list| std::fs::create_dir_all(target).map(|_| list)) {
             Ok(list) => list,
             Err(e) => {
-                let action = if moving { Action::Move(src, target) } else { Action::Copy(src, target) };
-                let ok = self.item_done(self.retry_denied(Err(e), action))?;
+                let ok = if moving {
+                    self.item_done(self.retry_denied(Err(e), Action::Move(src, target)))?
+                } else {
+                    self.copy_result(Err(e), src, target)?
+                };
                 if ok {
-                    let (files, bytes) = self.count_fs(&[target.to_owned()]);
+                    let copied = if moving { target } else { src };
+                    let (files, bytes) = self.count_fs(&[copied.to_owned()]);
                     self.update(|p| {
                         p.files_done += files;
                         p.bytes_done += bytes;
@@ -540,6 +565,15 @@ impl Worker {
         });
     }
 
+    fn copy_result(&mut self, result: std::io::Result<()>, src: &Path, target: &Path) -> R<bool> {
+        let action = Action::Copy(src, target);
+        if let Err(e) = &result && let Some(items) = &mut self.pending_copies && action.can_retry(e) {
+            items.push(CopyItem { source: src.to_owned(), target: target.to_owned() });
+            return Ok(true);
+        }
+        self.item_done(self.retry_denied(result, action))
+    }
+
     fn copy_file(&mut self, src: &Path, target: &Path, size: u64, move_source: bool) -> R<bool> {
         if target.is_dir() {
             self.error(format!("{}: a directory with this name exists", target.display()));
@@ -563,7 +597,7 @@ impl Worker {
         // On a cross-volume move the Shell must own both steps if copying was
         // denied. Never infer permission to delete from a Shell copy result.
         let ok = if !move_source {
-            self.item_done(self.retry_denied(result, Action::Copy(src, target)))?
+            self.copy_result(result, src, target)?
         } else if result.is_err() {
             self.item_done(self.retry_denied(result, Action::Move(src, target)))?
         } else {
@@ -657,6 +691,8 @@ impl Worker {
                 _ => None,
             })
             .collect();
+        let mut batch = extraction::Extraction::default();
+        batch.directory(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         // Directories first, so empty ones are restored as well.
         for sel in sels.iter().filter(|s| s.is_dir) {
             let mut dirs: Vec<&str> = idx.items.iter().filter(|it| it.is_dir && archive::within(&it.path, &sel.inner)).map(|it| it.path.as_str()).collect();
@@ -668,15 +704,13 @@ impl Worker {
                     return Err(CANCELLED.into());
                 }
                 let t = archive::safe_join(dest, &d[sel.base..]).ok_or_else(|| format!("Unsafe directory in archive: {d}"))?;
-                self.create_dir(&t)?;
+                batch.directory(&t).map_err(|e| format!("{}: {e}", t.display()))?;
             }
         }
         let shared = self.sh.clone();
         let mut buf = vec![0u8; 256 * 1024];
         let mut cancelled = false;
         let mut complete = true;
-        let mut staged = Vec::new();
-        let mut denied = None;
         let result = archive::for_each_entry(
             idx,
             &|p| sels.iter().any(|s| archive::within(p, &s.inner)),
@@ -704,10 +738,6 @@ impl Worker {
                         return Ok(false);
                     }
                 }
-                if let Some(parent) = target.parent() && !parent.is_dir() && let Err(e) = self.create_dir(parent) {
-                    cancelled = e == CANCELLED;
-                    return Err(std::io::Error::other(e));
-                }
                 self.update(|p| {
                     p.current = it.path.clone();
                     p.target = target.to_string_lossy().into_owned();
@@ -718,18 +748,8 @@ impl Worker {
                 let res = (|| -> std::io::Result<Option<tempfile::TempPath>> {
                     // A solid archive cannot be rewound. Stage only entries denied at
                     // the destination and finish decoding before requesting elevation.
-                    let (mut out, tmp) = match std::fs::File::create(&target) {
-                        Ok(out) => {
-                            direct = true;
-                            (out, None)
-                        }
-                        Err(e) if Action::Copy(&std::env::temp_dir(), &target).can_retry(&e) && !target.is_dir() => {
-                            let (out, tmp) = archive::temp_output(&std::env::temp_dir())?;
-                            denied.get_or_insert(e);
-                            (out, Some(tmp))
-                        }
-                        Err(e) => return Err(e),
-                    };
+                    let (mut out, tmp) = batch.open(&target)?;
+                    direct = tmp.is_none();
                     let mut done = 0u64;
                     loop {
                         let n = data.read(&mut buf)?;
@@ -753,7 +773,7 @@ impl Worker {
                 })();
                 match res {
                     Ok(None) => self.update(|p| p.files_done += 1),
-                    Ok(Some(temp)) => staged.push(ExtractedFile { temp, target }),
+                    Ok(Some(temp)) => batch.files.push((temp, target)),
                     Err(_) if self.cancelled() => {
                         if direct {
                             let _ = std::fs::remove_file(&target);
@@ -774,15 +794,21 @@ impl Worker {
             return Err(CANCELLED.into());
         }
         result.map_err(|e| format!("{}: {e}", idx.path.display()))?;
-        if let Some(e) = denied && !staged.is_empty() {
-            self.retry_denied(Err(e), Action::Extract(&idx.path, &staged))?;
-            for file in &staged {
+        if let Some(e) = batch.denied.take() {
+            let items = batch.items();
+            if items.is_empty() {
+                return Ok(false);
+            }
+            let action = Action::CopyBatch { archive: Some(&idx.path), items: &items };
+            self.retry_checked(Err(e), action, || batch.validate())?;
+            batch.verify_directories().map_err(|e| e.to_string())?;
+            for (temp, target) in &batch.files {
                 if self.cancelled() {
                     return Err(CANCELLED.into());
                 }
                 // A skipped Shell overwrite must not remove the source from a ZIP on F6.
-                if compare_files(&file.temp, &file.target).map_err(|e| format!("{}: {e}", file.target.display()))?.is_some() {
-                    return Err(format!("{}: the saved file differs from the extracted file.", file.target.display()));
+                if compare_files(temp, target).map_err(|e| format!("{}: {e}", target.display()))?.is_some() {
+                    return Err(format!("{}: the saved file differs from the extracted file.", target.display()));
                 }
                 self.update(|p| p.files_done += 1);
             }
@@ -1356,6 +1382,28 @@ mod tests {
         assert!(p.errors.is_empty(), "{:?}", p.errors);
         assert!(std::fs::symlink_metadata(&link).is_err(), "junction should be gone");
         assert_eq!(std::fs::read(target.join("keep.txt")).unwrap(), b"important");
+    }
+
+    #[test]
+    fn paste_into_same_folder_creates_a_unique_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Проверка.zip");
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(dir.path().join("Проверка(1).zip"), b"previous").unwrap();
+        let folder = dir.path().join("docs");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("test.txt"), b"nested").unwrap();
+        let p = run(OpRequest {
+            kind: OpKind::Paste,
+            sources: vec![Source::Fs(src.clone()), Source::Fs(folder)],
+            dest: Some(Dest::Dir(dir.path().to_owned())),
+            mask: "*.*".into(),
+        });
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        assert_eq!(std::fs::read(src).unwrap(), b"source");
+        assert_eq!(std::fs::read(dir.path().join("Проверка(1).zip")).unwrap(), b"previous");
+        assert_eq!(std::fs::read(dir.path().join("Проверка(2).zip")).unwrap(), b"source");
+        assert_eq!(std::fs::read(dir.path().join("docs(1)/test.txt")).unwrap(), b"nested");
     }
 
     #[test]
