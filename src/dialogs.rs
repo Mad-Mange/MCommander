@@ -717,7 +717,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 (Some(0), _) => {
                     let new = (**config).clone();
                     let size_changed = new.font_size != app.cfg.font_size;
-                    let list_changed = new.show_hidden != app.cfg.show_hidden;
+                    let list_changed = new.show_hidden != app.cfg.show_hidden || new.show_system != app.cfg.show_system;
                     let tree_changed = new.separate_tree != app.cfg.separate_tree;
                     app.cfg = new;
                     if tree_changed {
@@ -728,7 +728,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     }
                     app.reapply_theme();
                     if list_changed {
-                        app.refresh_all();
+                        app.refresh_visibility();
                     }
                     app.save_config();
                     false
@@ -1093,7 +1093,8 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         }
         ui.label("File list");
         ui.vertical(|ui| {
-            ui.checkbox(&mut cfg.show_hidden, "Show hidden and system files");
+            ui.checkbox(&mut cfg.show_hidden, "Show hidden files");
+            ui.checkbox(&mut cfg.show_system, "Show system files");
             ui.checkbox(&mut cfg.dir_brackets, "Show square brackets around directories");
         });
         ui.end_row();

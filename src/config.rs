@@ -80,6 +80,7 @@ pub struct Config {
     pub theme: ThemeMode,
     pub quick_search: QuickSearchMode,
     pub show_hidden: bool,
+    pub show_system: bool,
     pub dir_brackets: bool,
     pub use_recycle_bin: bool,
     pub confirm_delete: bool,
@@ -136,6 +137,7 @@ impl Default for Config {
             theme: ThemeMode::System,
             quick_search: QuickSearchMode::CtrlAlt,
             show_hidden: false,
+            show_system: false,
             dir_brackets: true,
             use_recycle_bin: true,
             confirm_delete: true,
@@ -297,6 +299,8 @@ impl Config {
             theme,
             quick_search: QuickSearchMode::from_i64(ini.get_i64("Configuration", "QuickSearch").unwrap_or(0)),
             show_hidden: b("ShowHidden", d.show_hidden),
+            // Older MCommander versions used ShowHidden for both attributes.
+            show_system: b("ShowSystem", b("ShowHidden", d.show_system)),
             dir_brackets: b("DirBrackets", d.dir_brackets),
             use_recycle_bin: b("UseRecycleBin", d.use_recycle_bin),
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
@@ -360,6 +364,7 @@ impl Config {
         ini.set(c, "QuickSearch", self.quick_search as i32);
         let flags = [
             ("ShowHidden", self.show_hidden),
+            ("ShowSystem", self.show_system),
             ("DirBrackets", self.dir_brackets),
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
@@ -471,7 +476,8 @@ impl Config {
             };
         }
         if let Some(v) = ini.get_i64(cfg, "ShowHiddenSystem") {
-            self.show_hidden = v != 0;
+            self.show_hidden = matches!(v, 1 | 2);
+            self.show_system = matches!(v, 1 | 3);
         }
         if let Some(v) = ini.get_i64(cfg, "DirBrackets") {
             self.dir_brackets = v & 1 == 1;
@@ -584,6 +590,18 @@ path=c:\Users\me\Downloads\
 0=code .
 1=cmd
 ";
+
+    #[test]
+    fn file_visibility_migrates_legacy_ini_and_round_trips_both_options() {
+        let legacy = Config::from_ini(&Ini::parse("[Configuration]\nShowHidden=1\n"));
+        assert!(legacy.show_hidden && legacy.show_system);
+        for (value, hidden, system) in [(0, false, false), (1, true, true), (2, true, false), (3, false, true)] {
+            let mut cfg = legacy.clone();
+            cfg.import_tc(&Ini::parse(&format!("[Configuration]\nShowHiddenSystem={value}\n")));
+            let saved = Config::from_ini(&cfg.to_ini());
+            assert_eq!((saved.show_hidden, saved.show_system), (hidden, system));
+        }
+    }
 
     #[test]
     fn imports_total_commander_settings() {

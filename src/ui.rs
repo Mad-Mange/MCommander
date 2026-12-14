@@ -131,7 +131,7 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
         Cmd::ShowAll => tab.filter == FileFilter::All,
         Cmd::ShowPrograms => tab.filter == FileFilter::Programs,
         Cmd::ShowCustom => matches!(tab.filter, FileFilter::Custom(_)),
-        Cmd::ToggleHidden => app.cfg.show_hidden,
+        Cmd::ToggleHidden => app.cfg.show_hidden && app.cfg.show_system,
         Cmd::QuickView => app.quick_view,
         Cmd::BranchView => tab.branch,
         Cmd::QuickFilter => tab.quick_filter.is_some(),
@@ -2701,6 +2701,58 @@ mod tests {
     }
 
     #[test]
+    fn options_show_hidden_and_system_entries_independently_on_both_panels() {
+        use crate::format::{ATTR_HIDDEN, ATTR_SYSTEM};
+        use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, attrs) in [
+            ("hidden-only", ATTR_HIDDEN),
+            ("system-only.txt", ATTR_SYSTEM),
+            ("hidden-system", ATTR_HIDDEN | ATTR_SYSTEM),
+        ] {
+            let path = dir.path().join(name);
+            if name.ends_with(".txt") {
+                std::fs::write(&path, "test").unwrap();
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let wide = crate::win::wide_path(&path);
+            unsafe { SetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)).unwrap() };
+        }
+        std::fs::write(dir.path().join("plain.txt"), "test").unwrap();
+
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0));
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        for (checkbox, hidden, system) in [
+            ("Show hidden files", true, false),
+            ("Show system files", true, true),
+            ("Show hidden files", false, true),
+            ("Show system files", false, false),
+        ] {
+            app.exec(&ctx, Cmd::Options);
+            render(&mut app, vec![]);
+            for label in [checkbox, "OK"] {
+                let frame = render(&mut app, vec![]);
+                let pos = dialog_label(&frame, label);
+                for pressed in [true, false] {
+                    render(&mut app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+                }
+            }
+            assert!(app.dialog.is_none());
+            for side in [Side::Left, Side::Right] {
+                let tab = app.tab(side);
+                assert!(tab.index_of("plain.txt").is_some());
+                assert_eq!(tab.index_of("hidden-only").is_some(), hidden);
+                assert_eq!(tab.index_of("system-only.txt").is_some(), system);
+                assert_eq!(tab.index_of("hidden-system").is_some(), system);
+            }
+        }
+    }
+
+    #[test]
     fn lister_reports_open_failure_and_offers_explicit_administrator_retry() {
         use crate::dialogs::Dialog;
 
@@ -2921,12 +2973,13 @@ mod tests {
         std::fs::write(path.join("файл.txt"), b"text").unwrap();
         let fail = |app: &mut App, path: &std::path::Path, code, target| {
             let loc = Location::fs(path);
+            let opts = app.list_opts();
             let tab = app.atab_mut();
             tab.loading = Some(loc.clone());
             let msg = BgMsg::Listed {
                 tab_id: tab.id, generation: tab.listing_generation, loc,
                 listing: Err(ListingError::filesystem(path, io::Error::from_raw_os_error(code))),
-                focus: Some("файл.txt".into()), target,
+                focus: Some("файл.txt".into()), target, opts,
             };
             app.bg_tx.send(msg).unwrap();
             draw_frame(app, &ctx, vec![]);
@@ -2991,7 +3044,7 @@ mod tests {
         app.atab_mut().set_cursor(office);
 
         let entries = crate::panel::network_entries(None, [r"\\Backup", r"\\Office\Data"]);
-        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh }).unwrap();
+        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh, opts: app.list_opts() }).unwrap();
         draw_frame(&mut app, &ctx, vec![]);
         assert!(app.atab().loading.is_none());
         assert_eq!(app.atab().cursor_entry().unwrap().name, "Office");

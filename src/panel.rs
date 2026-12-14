@@ -341,6 +341,26 @@ impl Tab {
         None
     }
 
+    /// Applies visibility to a cached list while a new enumeration is unavailable.
+    pub fn hide_excluded(&mut self, opts: ListOptions) {
+        let mut index = 0;
+        let mut cursor = self.cursor;
+        let previous_len = self.entries.len();
+        self.entries.retain(|entry| {
+            let keep = entry.is_parent || opts.shows(entry.attrs);
+            if !keep && index < self.cursor {
+                cursor -= 1;
+            }
+            index += 1;
+            keep
+        });
+        if self.entries.len() != previous_len {
+            self.set_cursor(cursor);
+            self.anchor = None;
+            self.loaded_at = Instant::now();
+        }
+    }
+
     /// Re-sorts / re-filters without touching the disk.
     pub fn resort(&mut self) {
         let cursor_name = self.cursor_entry().map(|e| e.name.clone());

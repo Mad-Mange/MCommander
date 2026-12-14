@@ -380,10 +380,22 @@ pub fn sort_entries(entries: &mut [FileEntry], spec: SortSpec) {
     });
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListOptions {
     pub show_hidden: bool,
+    pub show_system: bool,
     pub show_parent_in_root: bool,
+}
+
+impl ListOptions {
+    pub fn shows(self, attrs: u32) -> bool {
+        // Windows often sets both bits on system files. System controls that group.
+        if attrs & ATTR_SYSTEM != 0 {
+            self.show_system
+        } else {
+            attrs & ATTR_HIDDEN == 0 || self.show_hidden
+        }
+    }
 }
 
 /// Reads a local directory. Metadata comes from the directory enumeration
@@ -404,7 +416,7 @@ pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>>
         let Ok(entry) = entry else { continue };
         let Ok(meta) = entry.metadata() else { continue };
         let attrs = meta.file_attributes();
-        if !opts.show_hidden && attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+        if !opts.shows(attrs) {
             continue;
         }
         let is_dir = attrs & ATTR_DIRECTORY != 0;

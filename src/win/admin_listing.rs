@@ -2,7 +2,7 @@
 //! The helper never loads the UI or user configuration.
 
 use super::{file_operation, pcwstr, try_shell_execute_ex, wide};
-use crate::format::{ATTR_DIRECTORY, ATTR_HIDDEN, ATTR_SYSTEM};
+use crate::format::ATTR_DIRECTORY;
 use crate::vfs::{self, FileEntry, ListOptions};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -138,7 +138,7 @@ pub fn helper(mut args: impl Iterator<Item = OsString>) -> Option<io::Result<()>
             send_file(pipe, pid, path)?;
         } else {
             let mut writer = BufWriter::new(pipe);
-            let result = vfs::list_fs(path, ListOptions { show_hidden: true, show_parent_in_root: true });
+            let result = vfs::list_fs(path, ListOptions { show_hidden: true, show_system: true, show_parent_in_root: true });
             encode(&mut writer, result)?;
             writer.flush()?;
             // Keep the client connected until the parent has verified its PID and read the data.
@@ -248,7 +248,7 @@ fn decode(mut input: impl Read, opts: ListOptions) -> io::Result<Vec<FileEntry>>
         let size = u64::from_le_bytes(bytes(&mut input)?);
         let ticks = u64::from_le_bytes(bytes(&mut input)?);
         let is_parent = name == "..";
-        if !is_parent && !opts.show_hidden && attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+        if !is_parent && !opts.shows(attrs) {
             continue;
         }
         let modified = (ticks != u64::MAX).then(|| (UNIX_EPOCH - WINDOWS_EPOCH_OFFSET)
@@ -263,6 +263,7 @@ fn decode(mut input: impl Read, opts: ListOptions) -> io::Result<Vec<FileEntry>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::ATTR_HIDDEN;
 
     #[test]
     fn folder_reader_transfers_metadata_over_a_local_pipe_without_elevation() {

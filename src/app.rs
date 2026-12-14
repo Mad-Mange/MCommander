@@ -139,7 +139,7 @@ pub enum BgMsg {
     Message { title: String, text: String, error: bool },
     Refresh,
     /// A background directory listing finished (slow drives, servers).
-    Listed { tab_id: u64, generation: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget },
+    Listed { tab_id: u64, generation: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
     /// Mapped resources found while Windows is still discovering the network.
     NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry> },
     /// A connection attempt finished (session and login directory).
@@ -410,7 +410,7 @@ impl App {
     // ---- small accessors --------------------------------------------------
 
     pub fn list_opts(&self) -> ListOptions {
-        ListOptions { show_hidden: self.cfg.show_hidden, show_parent_in_root: false }
+        ListOptions { show_hidden: self.cfg.show_hidden, show_system: self.cfg.show_system, show_parent_in_root: false }
     }
 
     pub fn tab(&self, side: Side) -> &Tab {
@@ -492,12 +492,12 @@ impl App {
                 }
                 _ => return,
             };
-            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, listing, focus, target });
+            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, listing, focus, target, opts });
             ctx.request_repaint();
         });
     }
 
-    fn finish_listing(&mut self, request: (u64, u64), loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget) {
+    fn finish_listing(&mut self, request: (u64, u64), loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions) {
         let (tab_id, generation) = request;
         let lo = self.list_opts();
         for side in [Side::Left, Side::Right] {
@@ -506,6 +506,10 @@ impl App {
             let tab = &mut panel.tabs[index];
             if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
+            }
+            if opts != lo && matches!(loc, Location::Fs(_) | Location::Remote { .. }) {
+                self.spawn_listing(side, index, loc, focus, target);
+                return;
             }
             tab.loading = None;
             let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread) {
@@ -586,7 +590,7 @@ impl App {
         };
         let loc = Location::Fs(retry.path.clone());
         tab.loading = Some(loc.clone());
-        self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target);
+        self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target, self.list_opts());
     }
 
     fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>) {
@@ -682,6 +686,30 @@ impl App {
     pub fn refresh_all(&mut self) {
         self.refresh(Side::Left);
         self.refresh(Side::Right);
+    }
+
+    pub fn refresh_visibility(&mut self) {
+        let opts = self.list_opts();
+        for side in [Side::Left, Side::Right] {
+            for index in 0..self.panels[side.index()].tabs.len() {
+                let loc = self.panels[side.index()].tabs[index].loc.clone();
+                if !matches!(loc, Location::Fs(_) | Location::Remote { .. }) {
+                    continue;
+                }
+                let slow = self.is_slow(&loc);
+                let tab = &mut self.panels[side.index()].tabs[index];
+                if slow || tab.loading.is_some() {
+                    tab.hide_excluded(opts);
+                    if tab.loading.is_none() {
+                        self.spawn_listing(side, index, loc, None, ListingTarget::Refresh);
+                    }
+                } else if tab.refresh(opts, &mut self.zips).is_some() {
+                    // Retain a protected listing while applying the current visibility.
+                    tab.hide_excluded(opts);
+                }
+            }
+        }
+        self.update_watches();
     }
 
     fn update_watches(&mut self) {
@@ -1061,7 +1089,7 @@ impl App {
                     self.dialog = Some(Dialog::Message { title, text, error });
                 }
                 BgMsg::Refresh => self.refresh_all(),
-                BgMsg::Listed { tab_id, generation, loc, listing, focus, target } => self.finish_listing((tab_id, generation), loc, listing, focus, target),
+                BgMsg::Listed { tab_id, generation, loc, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, listing, focus, target, opts),
                 BgMsg::NetworkSeed { tab_id, generation, entries } => {
                     let opts = self.list_opts();
                     if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
@@ -2089,8 +2117,10 @@ impl App {
                 self.dialog = Some(Dialog::input(InputKind::CustomFilter, "Show only files matching:", current, self.cfg.select_history.clone()));
             }
             ToggleHidden => {
-                self.cfg.show_hidden = !self.cfg.show_hidden;
-                self.refresh_all();
+                let show = !(self.cfg.show_hidden && self.cfg.show_system);
+                self.cfg.show_hidden = show;
+                self.cfg.show_system = show;
+                self.refresh_visibility();
                 self.toast(if self.cfg.show_hidden { "Showing hidden and system files" } else { "Hiding hidden and system files" });
             }
             QuickView => {
@@ -2225,7 +2255,7 @@ impl App {
             },
             CdTree => {
                 if let Some(dir) = self.atab().loc.host_dir() {
-                    self.dialog = Some(Dialog::Tree(Box::new(crate::tree::TreeDialog::new(&dir, self.cfg.show_hidden))));
+                    self.dialog = Some(Dialog::Tree(Box::new(crate::tree::TreeDialog::new(&dir, self.list_opts()))));
                 }
             }
             View => self.view_current(),

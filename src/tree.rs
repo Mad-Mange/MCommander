@@ -1,6 +1,7 @@
 //! Directory tree dialog (Alt+F10): pick a folder of the current drive.
 
 use crate::theme::Palette;
+use crate::vfs::ListOptions;
 use egui::{Key, Sense, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,13 +20,13 @@ pub struct TreeDialog {
     /// The directory the dialog was opened from; its ancestors are always
     /// listed, even when hidden (e.g. AppData).
     current: PathBuf,
-    show_hidden: bool,
+    visibility: ListOptions,
     /// Frames left in which to scroll the selection into view (the first
     /// frame of a modal is an invisible sizing pass).
     scroll_to_selected: u8,
 }
 
-fn subdirs(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
+fn subdirs(dir: &Path, visibility: ListOptions) -> Vec<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -33,7 +34,7 @@ fn subdirs(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
                 .filter(|e| {
                     e.metadata().is_ok_and(|m| {
                         let a = m.file_attributes();
-                        m.is_dir() && (show_hidden || a & (crate::format::ATTR_HIDDEN | crate::format::ATTR_SYSTEM) == 0)
+                        m.is_dir() && visibility.shows(a)
                     })
                 })
                 .map(|e| e.path())
@@ -45,7 +46,7 @@ fn subdirs(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
 }
 
 impl TreeDialog {
-    pub fn new(current: &Path, show_hidden: bool) -> TreeDialog {
+    pub fn new(current: &Path, visibility: ListOptions) -> TreeDialog {
         let root = crate::vfs::root_of(current);
         let mut d = TreeDialog {
             root: root.clone(),
@@ -53,7 +54,7 @@ impl TreeDialog {
             expanded: HashSet::new(),
             selected: current.to_path_buf(),
             current: current.to_path_buf(),
-            show_hidden,
+            visibility,
             scroll_to_selected: 3,
         };
         // Expand the path down to the current directory.
@@ -66,7 +67,7 @@ impl TreeDialog {
 
     fn kids(&mut self, p: &Path) -> Vec<PathBuf> {
         if !self.children.contains_key(p) {
-            let mut k = subdirs(p, self.show_hidden);
+            let mut k = subdirs(p, self.visibility);
             if let Some(next) = self.current.ancestors().find(|a| a.parent() == Some(p)) {
                 if !k.iter().any(|c| c == next) {
                     k.push(next.to_path_buf());
@@ -194,7 +195,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("a").join("deep")).unwrap();
         std::fs::create_dir_all(d.path().join("b")).unwrap();
-        let mut t = TreeDialog::new(&d.path().join("a"), true);
+        let mut t = TreeDialog::new(&d.path().join("a"), ListOptions { show_hidden: true, show_system: true, ..Default::default() });
         t.root = d.path().to_path_buf();
         let rows = t.rows();
         let names: Vec<String> = rows.iter().skip(1).map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
