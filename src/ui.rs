@@ -2205,6 +2205,69 @@ mod tests {
     }
 
     #[test]
+    fn shift_bypasses_the_recycle_bin_when_opening_or_confirming_delete() {
+        use crate::dialogs::{ConfirmAction, Dialog};
+        use egui::{Event, Modifiers};
+
+        for (shift_delete, keyboard_confirmation) in [(false, false), (false, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dispose");
+            std::fs::create_dir(&path).unwrap();
+            for name in ["one.txt", "two.txt"] {
+                std::fs::write(path.join(name), b"Temporary fixture").unwrap();
+            }
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            app.cfg.confirm_delete = true;
+            app.cfg.use_recycle_bin = true;
+            let index = app.atab().index_of("dispose").unwrap();
+            app.atab_mut().set_cursor(index);
+            let keys = |key, modifiers| [true, false].into_iter().map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers,
+            }).collect();
+            let start_modifiers = if shift_delete { Modifiers::SHIFT } else { Modifiers::NONE };
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, keys(Key::Delete, start_modifiers));
+            assert!(matches!(&app.dialog, Some(Dialog::Confirm { action: ConfirmAction::Delete(_, recycle), .. }) if *recycle != shift_delete));
+            assert!(app.jobs.is_empty());
+
+            draw_frame(&mut app, &ctx, vec![]);
+            let expected = if shift_delete { "Permanently delete" } else { "Move to the recycle bin" };
+            let normal = draw_frame(&mut app, &ctx, vec![]);
+            dialog_label(&normal, expected);
+
+            if keyboard_confirmation {
+                for _ in 0..2 {
+                    draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+                }
+                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+                assert!(focus.rect.contains(dialog_label(&normal, "Yes")));
+            }
+            let modifiers = if shift_delete { Modifiers::NONE } else { Modifiers::SHIFT };
+            let preview = draw_frame(&mut app, &ctx, vec![Event::ModifiersChanged(modifiers)]);
+            dialog_label(&preview, "Permanently delete");
+            let mut confirmation = if keyboard_confirmation {
+                keys(Key::Enter, modifiers)
+            } else {
+                let yes = dialog_label(&preview, "Yes");
+                draw_frame(&mut app, &ctx, pointer_button(yes, true, modifiers));
+                pointer_button(yes, false, modifiers)
+            };
+            // The confirmation carries Shift even when the frame already sees it released.
+            confirmation.push(Event::ModifiersChanged(Modifiers::NONE));
+            draw_frame(&mut app, &ctx, confirmation);
+
+            assert!(app.dialog.is_none());
+            let job = &app.jobs[0];
+            wait_for_job(job, |progress| progress.finished);
+            let progress = job.progress();
+            assert_eq!(progress.files_total, 2, "Direct deletion counts files inside the folder");
+            assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
     fn form_enter_uses_focused_cancel_or_submits_from_the_text_field() {
         use crate::dialogs::{Dialog, InputKind};
 

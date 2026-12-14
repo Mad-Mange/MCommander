@@ -2354,13 +2354,14 @@ impl App {
             return;
         }
         let text = if recycle {
-            format!("Do you really want to move {what} to the recycle bin?")
+            format!("Do you really want to delete {what}?")
         } else if network && !permanent && self.cfg.use_recycle_bin {
             format!("Network drives have no recycle bin.\n\nDo you really want to PERMANENTLY delete {what}?")
         } else {
             format!("Do you really want to PERMANENTLY delete {what}?")
         };
-        self.dialog = Some(Dialog::Confirm { title: "Delete".into(), text, action: ConfirmAction::Delete(sources, recycle) });
+        let title = if recycle { "Move to the recycle bin" } else { "Permanently delete" };
+        self.dialog = Some(Dialog::Confirm { title: title.into(), text, action: ConfirmAction::Delete(sources, recycle) });
     }
 
     fn pack_dialog(&mut self) {

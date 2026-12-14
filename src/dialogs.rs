@@ -146,19 +146,36 @@ pub(crate) fn action_button<'a>(ui: &Ui, label: &'a str, width: f32, default: bo
 }
 
 /// A focused control handles Enter first. The default is used only if Enter is still unhandled.
-pub(crate) fn buttons(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<usize> {
+fn clicked_button(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<(usize, egui::Response)> {
     ui.add_space(10.0);
-    let clicked = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let mut clicked = None;
         for (i, label) in labels.iter().enumerate().rev() {
             let button = action_button(ui, label, 84.0, default == Some(i));
-            if ui.add(button).clicked() {
-                clicked = Some(i);
+            let response = ui.add(button);
+            if response.clicked() {
+                clicked = Some((i, response));
             }
         }
         clicked
-    }).inner;
-    clicked.or_else(|| default.filter(|_| default_enter(ui)))
+    }).inner
+}
+
+pub(crate) fn buttons(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<usize> {
+    clicked_button(ui, labels, default).map(|(i, _)| i).or_else(|| default.filter(|_| default_enter(ui)))
+}
+
+fn shift_on_confirmation(ui: &Ui, response: &egui::Response) -> bool {
+    let pointer = response.clicked_by(egui::PointerButton::Primary);
+    let keyboard = !pointer && response.has_focus();
+    // Sample the event that confirmed Yes, since Shift may change later in the same frame.
+    ui.input(|i| i.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers }
+            if pointer && response.interact_rect.contains(*pos) => Some(modifiers.shift_only()),
+        egui::Event::Key { key: Key::Enter | Key::Space, pressed: true, modifiers, .. }
+            if keyboard => Some(modifiers.shift_only()),
+        _ => None,
+    }).unwrap_or(false))
 }
 
 pub(crate) fn enter(ui: &Ui) -> bool {
@@ -219,16 +236,23 @@ pub fn draw(app: &mut App, ctx: &Context) {
             !(r || esc)
         }
         Dialog::Confirm { title, text, action } => {
+            let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
+            let title = if can_recycle && ctx.input(|i| i.modifiers.shift_only()) { "Permanently delete" } else { title.as_str() };
             let (r, esc) = modal(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
                 ui.add(egui::Label::new(text.as_str()).wrap());
+                if can_recycle {
+                    ui.add(egui::Label::new(RichText::new("Hold Shift when choosing Yes to bypass the recycle bin.").weak()).wrap());
+                }
                 let default = usize::from(matches!(action, ConfirmAction::Delete(..)));
-                buttons(ui, &["Yes", "No"], Some(default))
+                clicked_button(ui, &["Yes", "No"], Some(default))
+                    .map(|(i, response)| (i, i == 0 && can_recycle && shift_on_confirmation(ui, &response)))
+                    .or_else(|| default_enter(ui).then_some((default, false)))
             });
             match (r, esc) {
-                (Some(0), _) => {
+                (Some((0, permanent)), false) => {
                     match action {
                         ConfirmAction::Delete(sources, recycle) => {
-                            let req = OpRequest { kind: OpKind::Delete { recycle: *recycle }, sources: std::mem::take(sources), dest: None, mask: String::new() };
+                            let req = OpRequest { kind: OpKind::Delete { recycle: *recycle && !permanent }, sources: std::mem::take(sources), dest: None, mask: String::new() };
                             app.start_job(req);
                         }
                         ConfirmAction::SaveSite(site) => {
@@ -1004,4 +1028,31 @@ fn draw_job(app: &mut App, ctx: &Context) {
         _ => {}
     }
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pressing_shift_after_confirming_does_not_bypass_the_recycle_bin() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let ctx = Context::default();
+        let draw = |events| {
+            let mut observed = None;
+            let mut frame = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                let response = ui.button("Yes");
+                let shift = response.clicked().then(|| shift_on_confirmation(ui, &response));
+                observed = Some((response.rect.center(), shift));
+            });
+            frame.textures_delta.clear();
+            observed.unwrap()
+        };
+        let (yes, _) = draw(vec![]);
+        let button = |pressed| Event::PointerButton { pos: yes, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        draw(vec![Event::PointerMoved(yes), button(true)]);
+        let (_, shift) = draw(vec![button(false), Event::ModifiersChanged(Modifiers::SHIFT)]);
+        assert_eq!(shift, Some(false));
+    }
 }
