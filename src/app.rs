@@ -68,6 +68,7 @@ pub struct RightSelect {
     pub pos: Pos2,
     /// The pointer reached another entry: no context menu any more.
     pub moved: bool,
+    pub extended: bool,
 }
 
 pub struct PopupItem {
@@ -213,11 +214,6 @@ pub struct App {
     pub window_rect: Option<egui::Rect>,
     pub maximized: bool,
     pub frame_no: u64,
-    /// Where a pending context menu should open (pointer position, points).
-    pub context_at: Option<Pos2>,
-    /// The pending context menu is for the folder itself (a click on the
-    /// empty area or on ".."): Explorer's background menu with "New".
-    pub context_background: bool,
     /// Screen rectangles of the main menu titles (for keyboard menus).
     pub menu_rects: Vec<egui::Rect>,
     pub(crate) menu_focus: Option<usize>,
@@ -333,8 +329,6 @@ impl App {
             window_rect: None,
             maximized: cfg.maximized,
             frame_no: 0,
-            context_at: None,
-            context_background: false,
             menu_rects: Vec::new(),
             menu_focus: None,
             release_pointer: None,
@@ -1397,7 +1391,7 @@ impl App {
                         Key::F6 if shift => A::Rename,
                         Key::F7 if none => A::MkDir,
                         Key::F2 if none => A::Reload,
-                        Key::F10 if shift => A::ContextMenu(None),
+                        Key::F10 if shift => A::ContextMenu { at: None, extended: true },
                         _ => {
                             // Ctrl+Alt+letter / Alt+letter quick search, as in the panels.
                             let trigger = match qs_mode {
@@ -2194,10 +2188,8 @@ impl App {
                     _ => self.toast("No files on the clipboard"),
                 }
             }
-            ContextMenu => {
-                let at = self.context_at.take();
-                self.open_context_menu(at);
-            }
+            ContextMenu => self.open_context_menu(None, false, win::shift_down()),
+            PointerContextMenu { at, background, extended } => self.open_context_menu(Some(at), background, extended),
             OpenTerminal => {
                 if let Some(dir) = self.atab().loc.host_dir() {
                     let term = self.cfg.terminal.clone();
@@ -3207,11 +3199,11 @@ impl App {
                 self.tree_target = Some(p);
             }
             A::Properties => win::show_properties(self.hwnd, &p),
-            A::ContextMenu(at) => {
+            A::ContextMenu { at, extended } => {
                 let Some(hwnd) = self.hwnd else { return };
                 let point = at.or_else(|| self.trees[t].cursor_pos()).unwrap_or_default();
                 let client = ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32);
-                match win::shell_context_menu(hwnd, std::slice::from_ref(&p), Some(client), win::shift_down()) {
+                match win::shell_context_menu(hwnd, std::slice::from_ref(&p), Some(client), extended) {
                     Ok(win::MenuOutcome::Rename) => self.tree_file_action(t, A::Rename, p),
                     Ok(win::MenuOutcome::Invoked) => {
                         self.reload_trees();
@@ -3293,10 +3285,9 @@ impl App {
         }
     }
 
-    pub fn open_context_menu(&mut self, at: Option<Pos2>) {
+    fn open_context_menu(&mut self, at: Option<Pos2>, background: bool, extended: bool) {
         use Cmd::*;
         let side = self.active;
-        let background = std::mem::take(&mut self.context_background);
         let tab = self.atab();
         if matches!(tab.loc, Location::Network(_)) {
             self.open_popup(vec![
@@ -3306,8 +3297,11 @@ impl App {
             return;
         }
         if let (Some(hwnd), true) = (self.hwnd, matches!(tab.loc, Location::Fs(_) | Location::Results { .. })) {
+            // A shifted click on an unmarked row targets that row without clearing other marks.
             let mut paths: Vec<PathBuf> = if background {
                 Vec::new()
+            } else if extended && at.is_some() && let Some(entry) = tab.cursor_entry().filter(|e| !e.is_parent && !e.selected) {
+                tab.loc.child_path(entry).into_iter().collect()
             } else {
                 self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect()
             };
@@ -3322,7 +3316,6 @@ impl App {
                 egui::pos2(r.left() + 60.0, r.top() + (row + 1.0) * rh)
             });
             let client = ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32);
-            let extended = win::shift_down();
             if paths.is_empty() {
                 // Nothing selected, or a click beside the files: the folder's
                 // own menu, as on the empty area in Explorer (New, Properties...).

@@ -649,14 +649,14 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
         painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, pal.header_text);
         x += w;
     }
-    if resp.secondary_clicked() && matches!(app.tab(side).loc, Location::Fs(_)) {
+    if resp.secondary_clicked() && matches!(app.tab(side).loc, Location::Fs(_))
+        && let Some(at) = resp.interact_pointer_pos()
+    {
         // The folder's own menu (New, Properties...), also when the list
         // has no empty area to click.
         app.active = side;
         app.quick = None;
-        app.context_at = resp.interact_pointer_pos();
-        app.context_background = true;
-        app.pending.push(Cmd::ContextMenu);
+        app.pending.push(Cmd::PointerContextMenu { at, background: true, extended: secondary_shift(ui, false) });
     }
     if resp.clicked() {
         app.active = side;
@@ -1126,9 +1126,8 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             if let Some(i) = hit {
                 app.tab_mut(side).cursor = i;
             }
-            app.context_background = hit.is_none_or(|i| app.tab(side).entries[i].is_parent);
-            app.context_at = Some(p);
-            app.pending.push(Cmd::ContextMenu);
+            let background = hit.is_none_or(|i| app.tab(side).entries[i].is_parent);
+            app.pending.push(Cmd::PointerContextMenu { at: p, background, extended: secondary_shift(ui, false) });
         }
         // In the right button mode only the left button drags files.
         if resp.drag_started_by(primary) || (resp.drag_started() && !app.cfg.right_button_select) {
@@ -1315,10 +1314,11 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
 /// holding it still for `popup_delay_ms` opens the context menu (for the
 /// selection, which then includes the pressed entry). A press on ".." or
 /// below the last entry opens the folder's context menu on release.
+/// Shift reserves the click for the extended menu without changing selection.
 fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, index_at: &impl Fn(Pos2, usize) -> Option<usize>, max_top: usize) {
     use egui::PointerButton::Secondary;
-    let (pressed, down, released, pos, shift) = ui.input(|i| {
-        (i.pointer.button_pressed(Secondary), i.pointer.button_down(Secondary), i.pointer.button_released(Secondary), i.pointer.latest_pos(), i.modifiers.shift)
+    let (pressed, down, released, pos) = ui.input(|i| {
+        (i.pointer.button_pressed(Secondary), i.pointer.button_down(Secondary), i.pointer.button_released(Secondary), i.pointer.latest_pos())
     });
     let Some(p) = pos else { return };
     if pressed && ui.rect_contains_pointer(list_rect) {
@@ -1331,36 +1331,39 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         let tab = app.tab_mut(side);
         let hit = index_at(p, tab.top);
         let start = hit.filter(|&i| !tab.entries[i].is_parent);
-        let mut rs = crate::app::RightSelect { side, start, last: start, state: true, was_selected: false, at: std::time::Instant::now(), pos: p, moved: false };
+        let extended = secondary_shift(ui, true);
+        let mut rs = crate::app::RightSelect { side, start, last: start, state: true, was_selected: false, at: std::time::Instant::now(), pos: p, moved: false, extended };
         if let Some(i) = hit {
             tab.cursor = i;
         }
-        if let Some(i) = start {
-            if shift {
-                // Shift+right click: select from the last clicked entry.
-                let a = tab.anchor.unwrap_or(tab.cursor);
-                tab.select_range(a, i, true);
-                rs.moved = true;
-            } else {
-                rs.was_selected = tab.entries[i].selected;
-                rs.state = !rs.was_selected;
-                tab.toggle(i);
-            }
+        if !extended && let Some(i) = start {
+            rs.was_selected = tab.entries[i].selected;
+            rs.state = !rs.was_selected;
+            tab.toggle(i);
             tab.anchor = Some(i);
         }
         app.right_sel = Some(rs);
-        return;
+        if !released {
+            return;
+        }
     }
     if app.right_sel.as_ref().is_none_or(|r| r.side != side) {
         return;
     }
     if released || !down {
         let rs = app.right_sel.take().unwrap();
-        if released && rs.start.is_none() && !rs.moved {
-            app.context_at = Some(p);
-            app.context_background = true;
-            app.pending.push(Cmd::ContextMenu);
+        if released && !rs.moved {
+            let background = rs.start.is_none();
+            let tab = app.tab(side);
+            let same_target = list_rect.contains(p)
+                && index_at(p, tab.top).filter(|&i| tab.entries.get(i).is_some_and(|entry| !entry.is_parent)) == rs.start;
+            if (rs.extended && same_target) || (!rs.extended && background) {
+                app.pending.push(Cmd::PointerContextMenu { at: p, background, extended: rs.extended || secondary_shift(ui, false) });
+            }
         }
+        return;
+    }
+    if app.right_sel.as_ref().is_some_and(|r| r.extended) {
         return;
     }
     let delay = std::time::Duration::from_millis(app.cfg.popup_delay_ms as u64);
@@ -1408,8 +1411,8 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
                 e.selected = true;
             }
         }
-        app.context_at = Some(rs.pos);
-        app.pending.push(Cmd::ContextMenu);
+        let extended = ui.input(|i| i.modifiers.shift);
+        app.pending.push(Cmd::PointerContextMenu { at: rs.pos, background: false, extended });
         // The shell menu's modal loop eats the button release.
         app.release_pointer = Some(Secondary);
         return;
@@ -1425,6 +1428,15 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         let frac = held.as_secs_f32() / delay.as_secs_f32();
         painter.rect_filled(Rect::from_min_size(r.min, vec2(r.width() * frac.min(1.0), r.height())), 1.0, pal.accent);
     }
+}
+
+/// Read Shift from the mouse event, even if a later event in the same frame released it.
+pub(crate) fn secondary_shift(ui: &Ui, pressed: bool) -> bool {
+    ui.input(|input| input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: down, modifiers, .. }
+            if *down == pressed => Some(modifiers.shift),
+        _ => None,
+    }).unwrap_or(input.modifiers.shift))
 }
 
 /// Edge of a thumbnails-view cell (the name line comes on top of this).
@@ -3267,6 +3279,42 @@ mod tests {
         assert_eq!(app.atab().loc.fs_path(), Some(folder.as_path()));
         timed_frame(&mut app, &ctx, 2.0 + delay * 3.0, Vec::new());
         assert!(app.rename.is_none());
+    }
+
+    #[test]
+    fn shift_right_click_requests_extended_menu_in_both_mouse_modes() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+        std::fs::write(dir.path().join("beta.txt"), b"b").unwrap();
+        for right_button_select in [true, false] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.cfg.right_button_select = right_button_select;
+            let tab = app.tab_mut(Side::Right);
+            let alpha = tab.index_of("alpha.txt").unwrap();
+            let beta = tab.index_of("beta.txt").unwrap();
+            tab.set_cursor(alpha);
+            tab.anchor = Some(alpha);
+            tab.entries[alpha].selected = true;
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let pos = filename_pos(&app, &frame, Side::Right, "beta.txt");
+            for pressed in [true, false] {
+                let events = vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::SHIFT,
+                }, Event::ModifiersChanged(Modifiers::NONE)];
+                ctx.run_ui(RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))), ..Default::default() },
+                    |ui| draw(&mut app, ui)).textures_delta.clear();
+                if pressed {
+                    assert!(app.pending.is_empty());
+                }
+            }
+            assert_eq!(app.pending, [Cmd::PointerContextMenu { at: pos, background: false, extended: true }]);
+            let tab = app.tab(Side::Right);
+            assert_eq!(tab.cursor, beta);
+            assert_eq!(tab.targets(), [alpha]);
+            assert!(app.right_sel.is_none());
+        }
     }
 
     #[test]

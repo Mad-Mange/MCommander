@@ -77,7 +77,7 @@ pub enum TreeAction {
     MkDir,
     Properties,
     /// Explorer context menu at a position (`None`: at the cursor row).
-    ContextMenu(Option<Pos2>),
+    ContextMenu { at: Option<Pos2>, extended: bool },
     ClipCopy,
     ClipCut,
     ClipPaste,
@@ -636,7 +636,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
             }
             if resp.secondary_clicked() {
                 tree.cursor = Some(row.path.clone());
-                actions.push(TreeAction::ContextMenu(Some(p)));
+                actions.push(TreeAction::ContextMenu { at: Some(p), extended: crate::ui::secondary_shift(ui, false) });
             }
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {

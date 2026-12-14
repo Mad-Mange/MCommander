@@ -124,6 +124,7 @@ pub enum Cmd {
     ClipCut,
     ClipPaste,
     ContextMenu,
+    PointerContextMenu { at: egui::Pos2, background: bool, extended: bool },
     OpenTerminal,
     OpenExplorer,
     OpenDesktop,
