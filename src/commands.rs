@@ -473,7 +473,7 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Calculate Occupied Space...", "Ctrl+L", OccupiedSpace),
                 item("Multi-Rename Tool...", "Ctrl+M", MultiRename),
                 SEP,
-                item("Create Checksum File(s) (SHA-256)...", "", Checksum),
+                item("Create Checksum File(s)...", "", Checksum),
                 item("Verify Checksums (from checksum files)", "", VerifyChecksums),
                 SEP,
                 item("Quit", "Alt+F4", Exit),

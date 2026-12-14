@@ -1,6 +1,7 @@
 //! Application state, input routing and command execution.
 
 use crate::commands::{Cmd, KeyCtx, map_key};
+use crate::checksum::Algorithm;
 use crate::config::{Config, QuickSearchMode, ThemeMode, ViewMode};
 use crate::dialogs::{ConfirmAction, Dialog, InputKind};
 use crate::fonts;
@@ -2631,35 +2632,50 @@ impl App {
         let side = self.active;
         let Some(dir) = self.atab().loc.fs_path().map(Path::to_path_buf) else { return };
         let files: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).filter(|p| p.is_file()).collect();
-        if files.is_empty() {
-            return;
+        if !files.is_empty() {
+            self.dialog = Some(Dialog::CreateChecksums { dir, files, algorithm: Algorithm::Sha256 });
         }
+    }
+
+    pub(crate) fn create_checksums(&mut self, dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm) {
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
-        self.toast("Calculating SHA-256...");
+        let label = algorithm.label();
+        self.toast(format!("Calculating {label}..."));
         std::thread::spawn(move || {
+            let base = if files.len() == 1 { files[0].file_name() } else { dir.file_name() };
+            let mut manifest_name = base.map_or_else(|| "checksums".into(), std::ffi::OsStr::to_os_string);
+            manifest_name.push(".");
+            manifest_name.push(algorithm.extension());
+            let out = dir.join(manifest_name);
             let mut lines = Vec::new();
             let mut errors = Vec::new();
-            for f in &files {
-                match crate::checksum::sha256_file(f, None) {
-                    Ok(h) => lines.push(format!("{h} *{}", f.file_name().unwrap_or_default().to_string_lossy())),
+            for f in files.iter().filter(|f| **f != out) {
+                let Ok(relative) = f.strip_prefix(&dir) else {
+                    errors.push(format!("{}: File is outside the checksum folder", f.display()));
+                    continue;
+                };
+                match crate::checksum::hash_file(algorithm, f, None) {
+                    Ok(hash) => lines.push(algorithm.manifest_line(&relative.to_string_lossy(), &hash)),
                     Err(e) => errors.push(format!("{}: {e}", f.display())),
                 }
             }
-            let out = if files.len() == 1 {
-                dir.join(format!("{}.sha256", files[0].file_name().unwrap_or_default().to_string_lossy()))
+            let mut text = lines.join("\n");
+            if lines.is_empty() {
+                errors.push("No checksums were calculated".into());
             } else {
-                dir.join(format!("{}.sha256", dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "checksums".into())))
-            };
-            let write = std::fs::write(&out, lines.join("\r\n") + "\r\n");
-            let mut text = format!("{}\n\nWritten to {}", lines.join("\n"), out.display());
-            if let Err(e) = write {
-                errors.push(format!("{}: {e}", out.display()));
+                match std::fs::write(&out, lines.join("\r\n") + "\r\n") {
+                    Ok(()) => text.push_str(&format!("\n\nWritten to {}", out.display())),
+                    Err(e) => errors.push(format!("{}: {e}", out.display())),
+                }
             }
             if !errors.is_empty() {
-                text.push_str(&format!("\n\nErrors:\n{}", errors.join("\n")));
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!("Errors:\n{}", errors.join("\n")));
             }
-            let _ = tx.send(BgMsg::Message { title: "Checksum (SHA-256)".into(), text, error: !errors.is_empty() });
+            let _ = tx.send(BgMsg::Message { title: format!("Checksum ({label})"), text, error: !errors.is_empty() });
             let _ = tx.send(BgMsg::Refresh);
             ctx.request_repaint();
         });
@@ -2668,14 +2684,14 @@ impl App {
     fn verify_checksums(&mut self) {
         let files = self.sources(self.active);
         let manifests: Option<Vec<_>> = files.into_iter().map(|source| match source {
-            Source::Fs(path) if crate::checksum::is_manifest(&path) => Some(path),
+            Source::Fs(path) => Algorithm::from_manifest(&path).map(|algorithm| (path, algorithm)),
             _ => None,
         }).collect();
         match manifests {
             Some(paths) if !paths.is_empty() => {
                 self.dialog = Some(Dialog::verify_checksums(paths, self.ctx_clone()));
             }
-            _ => self.error("Select one or more SHA-256 checksum files (.sha256 or SHA256SUMS)."),
+            _ => self.error("Select one or more CRC32 (.sfv), MD5, SHA-1 or SHA-256 checksum files."),
         }
     }
 

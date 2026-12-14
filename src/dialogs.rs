@@ -1,6 +1,7 @@
 //! Modal dialogs, including job progress and the overwrite prompt.
 
 use crate::app::App;
+use crate::checksum::Algorithm;
 use crate::config::{Config, HotlistEntry, QuickSearchMode, ThemeMode};
 use crate::{fonts, format};
 use crate::ops::{Decision, OpKind, OpRequest, Source};
@@ -71,6 +72,7 @@ impl Drop for ChecksumDialog {
 
 pub enum Dialog {
     Message { title: String, text: String, error: bool },
+    CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm },
     ChecksumVerification(ChecksumDialog),
     Confirm { title: String, text: String, action: ConfirmAction },
     Input { kind: InputKind, prompt: String, text: String, history: Vec<String>, init: bool },
@@ -113,12 +115,12 @@ impl Dialog {
         Dialog::Input { kind, prompt: prompt.to_string(), text, history, init: true }
     }
 
-    pub(crate) fn verify_checksums(paths: Vec<PathBuf>, ctx: Context) -> Self {
+    pub(crate) fn verify_checksums(manifests: Vec<(PathBuf, Algorithm)>, ctx: Context) -> Self {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         std::thread::spawn(move || {
-            if let Some(report) = crate::checksum::verify(&paths, &flag) {
+            if let Some(report) = crate::checksum::verify(&manifests, &flag) {
                 let _ = sender.send(report);
             }
             ctx.request_repaint();
@@ -292,6 +294,26 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 buttons(ui, &["OK"], Some(0)).is_some()
             });
             !(r || esc)
+        }
+        Dialog::CreateChecksums { dir, files, algorithm } => {
+            let width = (ctx.content_rect().width() - 48.0).clamp(240.0, 480.0);
+            let (choice, esc) = modal(ctx, "dlg-checksum-create", "Create checksum files", &pal, width, |ui| {
+                ui.label(format!("Selected files: {}", files.len()));
+                ui.horizontal_wrapped(|ui| {
+                    for option in Algorithm::ALL {
+                        ui.radio_value(algorithm, option, format!("{} (.{})", option.label(), option.extension()));
+                    }
+                });
+                buttons(ui, &["Create", "Cancel"], Some(0))
+            });
+            match (choice, esc) {
+                (Some(0), false) => {
+                    app.create_checksums(std::mem::take(dir), std::mem::take(files), *algorithm);
+                    false
+                }
+                (Some(_), _) | (_, true) => false,
+                _ => true,
+            }
         }
         Dialog::ChecksumVerification(state) => checksum_dialog(ctx, &pal, state),
         Dialog::Confirm { title, text, action } => {
@@ -713,7 +735,7 @@ fn checksum_dialog(ctx: &Context, pal: &Palette, state: &mut ChecksumDialog) -> 
         };
     }
     let width = (ctx.content_rect().width() - 48.0).clamp(240.0, 520.0);
-    let (close, esc) = modal(ctx, "dlg-checksum", "Verify SHA-256 checksums", pal, width, |ui| {
+    let (close, esc) = modal(ctx, "dlg-checksum", "Verify checksums", pal, width, |ui| {
         let report = match &state.result {
             None => {
                 ui.label("Verifying checksums…");
