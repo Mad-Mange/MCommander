@@ -1554,9 +1554,7 @@ impl App {
         }
         cfg.active_right = self.active == Side::Right;
         if let Some(r) = self.window_rect {
-            if !self.maximized {
-                cfg.window = Some([r.min.x, r.min.y, r.width(), r.height()]);
-            }
+            cfg.window = Some([r.min.x, r.min.y, r.width(), r.height()]);
         }
         cfg.maximized = self.maximized;
         if let Err(e) = cfg.save() {

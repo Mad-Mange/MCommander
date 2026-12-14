@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
     HGDIOBJ, ReleaseDC,
@@ -585,6 +585,44 @@ pub fn hwnd_of(handle: &impl raw_window_handle::HasWindowHandle) -> Option<HWND>
     }
 }
 
+/// Fits the hidden main window, including decorations, in its monitor's work area.
+pub fn fit_startup_window(hwnd: HWND, center: bool) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut bounds) }.is_err() {
+        return;
+    }
+    // Both rectangles are in screen pixels, independent of egui's scale factor.
+    let monitor = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
+    let detached = monitor.is_invalid();
+    let monitor = if detached { unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTOPRIMARY) } } else { monitor };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return;
+    }
+    if let Some(fit) = fit_window_to_work_area(bounds, info.rcWork, center || detached).filter(|fit| *fit != bounds) {
+        let _ = unsafe {
+            SetWindowPos(hwnd, None, fit.left, fit.top, fit.right - fit.left, fit.bottom - fit.top, SWP_NOACTIVATE | SWP_NOZORDER)
+        };
+    }
+}
+
+fn fit_window_to_work_area(bounds: RECT, work: RECT, center: bool) -> Option<RECT> {
+    let width = (bounds.right - bounds.left).min(work.right - work.left);
+    let height = (bounds.bottom - bounds.top).min(work.bottom - work.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let place = |start: i32, min: i32, max: i32, size: i32| {
+        if center { min + (max - min - size) / 2 } else { start.clamp(min, max - size) }
+    };
+    let left = place(bounds.left, work.left, work.right, width);
+    let top = place(bounds.top, work.top, work.bottom, height);
+    Some(RECT { left, top, right: left + width, bottom: top + height })
+}
+
 /// Dark or light title bar (Windows 10 1809+).
 pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -1014,6 +1052,20 @@ unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_window_fits_the_work_area_with_its_frame() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let primary = rect(0, 40, 1920, 1080);
+        assert_eq!(fit_window_to_work_area(rect(800, 400, 4600, 2200), primary, false), Some(primary));
+        assert_eq!(fit_window_to_work_area(rect(2020, 200, 3120, 1020), primary, true), Some(rect(410, 150, 1510, 970)));
+        assert_eq!(fit_window_to_work_area(rect(1000, -25, 2000, 795), primary, false), Some(rect(920, 40, 1920, 860)));
+
+        let secondary = rect(-2560, -200, 0, 1190);
+        let saved = rect(-2200, -90, -1000, 850);
+        assert_eq!(fit_window_to_work_area(saved, secondary, false), Some(saved));
+        assert_eq!(fit_window_to_work_area(saved, RECT::default(), true), None);
+    }
 
     #[test]
     fn starts_an_executable_from_a_long_windows_path() {
