@@ -1,6 +1,7 @@
 //! Win32 integration: drives, shell execution, recycle bin, file clipboard,
 //! shell icons, property sheets and a keyboard hook on the main window.
 
+pub mod admin_listing;
 pub mod file_operation;
 mod menu_site;
 
@@ -299,6 +300,10 @@ pub fn icon_count(path: &str) -> u32 {
 /// or "runas" for administrator rights). `show` is a SW_ value. Returns the
 /// process handle when there is one; pass it to [`delete_when_done`].
 pub fn shell_execute_ex(hwnd: Option<HWND>, verb: &str, file: &str, params: &str, dir: Option<&Path>, show: i32) -> Result<Option<isize>, String> {
+    try_shell_execute_ex(hwnd, verb, file, params, dir, show).map_err(|e| e.message())
+}
+
+fn try_shell_execute_ex(hwnd: Option<HWND>, verb: &str, file: &str, params: &str, dir: Option<&Path>, show: i32) -> windows::core::Result<Option<isize>> {
     let (verb_w, file_w, params_w) = (wide(verb), wide(file), wide(params));
     let dir_w = dir.map(wide_path);
     let mut info = SHELLEXECUTEINFOW {
@@ -315,7 +320,7 @@ pub fn shell_execute_ex(hwnd: Option<HWND>, verb: &str, file: &str, params: &str
         nShow: show,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.message())?;
+    unsafe { ShellExecuteExW(&mut info) }?;
     Ok((!info.hProcess.is_invalid()).then_some(info.hProcess.0 as isize))
 }
 

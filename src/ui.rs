@@ -2863,6 +2863,67 @@ mod tests {
     }
 
     #[test]
+    fn access_denied_when_navigating_offers_one_explicit_folder_retry() {
+        use crate::app::{BgMsg, ListingTarget};
+        use crate::dialogs::Dialog;
+        use crate::panel::ListingError;
+        use std::io;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let before = app.atab().loc.clone();
+        let path = dir.path().join("Закрытая папка");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("файл.txt"), b"text").unwrap();
+        let fail = |app: &mut App, path: &std::path::Path, code, target| {
+            let loc = Location::fs(path);
+            let tab = app.atab_mut();
+            tab.loading = Some(loc.clone());
+            let msg = BgMsg::Listed {
+                tab_id: tab.id, generation: tab.listing_generation, loc,
+                listing: Err(ListingError::filesystem(path, io::Error::from_raw_os_error(code))),
+                focus: Some("файл.txt".into()), target,
+            };
+            app.bg_tx.send(msg).unwrap();
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![])
+        };
+        for (dir, code) in [(path.as_path(), 3), (std::path::Path::new(r"\\server\share\dir"), 5)] {
+            fail(&mut app, dir, code, ListingTarget::Navigate);
+            assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
+            app.dialog = None;
+        }
+        let frame = fail(&mut app, &path, 5, ListingTarget::Navigate);
+        if !crate::win::admin_listing::can_retry(&path) {
+            assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
+            return;
+        }
+        dialog_label(&frame, "As Administrator");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.atab().loc, before);
+
+        for target in [ListingTarget::Navigate, ListingTarget::NewTab] {
+            fail(&mut app, &path, 5, target);
+            let Some(Dialog::AdminFolder { retry, result: None }) = app.dialog.take() else { panic!("Expected folder retry") };
+            app.finish_folder_retry(&retry, Ok(None));
+            assert!(app.dialog.is_none());
+            assert_eq!(app.atab().loc, before);
+            app.finish_folder_retry(&retry, Err(io::Error::from_raw_os_error(5)));
+            assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
+            assert_eq!(app.atab().loc, before);
+        }
+        fail(&mut app, &path, 5, ListingTarget::NewTab);
+        let Some(Dialog::AdminFolder { retry, .. }) = app.dialog.take() else { panic!("Expected folder retry") };
+        let entries = crate::vfs::list_fs(&path, app.list_opts()).unwrap();
+        app.finish_folder_retry(&retry, Ok(Some(entries)));
+        assert_eq!(app.atab().loc, Location::fs(&path));
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "файл.txt");
+        assert_eq!(app.panels[app.active.index()].tabs[0].loc, before);
+    }
+
+    #[test]
     fn network_discovery_shows_mapped_computers_before_it_completes() {
         use crate::app::BgMsg;
 
@@ -2887,7 +2948,7 @@ mod tests {
         app.atab_mut().set_cursor(office);
 
         let entries = crate::panel::network_entries(None, [r"\\Backup", r"\\Office\Data"]);
-        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, listing: Ok((entries, None)), focus: None, refresh: true }).unwrap();
+        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh }).unwrap();
         draw_frame(&mut app, &ctx, vec![]);
         assert!(app.atab().loading.is_none());
         assert_eq!(app.atab().cursor_entry().unwrap().name, "Office");

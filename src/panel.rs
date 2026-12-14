@@ -67,7 +67,28 @@ pub struct Stats {
 }
 
 /// Result of reading a location: entries plus the archive index, if any.
-pub type Listing = Result<(Vec<FileEntry>, Option<Arc<ArchiveIndex>>), String>;
+pub type Listing = Result<(Vec<FileEntry>, Option<Arc<ArchiveIndex>>), ListingError>;
+
+#[derive(Debug)]
+pub struct ListingError {
+    pub message: String,
+    pub denied: Option<PathBuf>,
+}
+
+impl From<String> for ListingError {
+    fn from(message: String) -> Self {
+        Self { message, denied: None }
+    }
+}
+
+impl ListingError {
+    pub fn filesystem(path: &std::path::Path, error: std::io::Error) -> Self {
+        Self {
+            message: format!("{}: {error}", path.display()),
+            denied: (error.kind() == std::io::ErrorKind::PermissionDenied).then(|| path.to_owned()),
+        }
+    }
+}
 
 static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -76,7 +97,7 @@ pub fn read_fs(path: &std::path::Path, branch: bool, opts: ListOptions) -> Listi
     if branch {
         Ok((vfs::list_branch(path, opts, 200_000), None))
     } else {
-        vfs::list_fs(path, opts).map(|v| (v, None)).map_err(|e| format!("{}: {}", path.display(), e))
+        vfs::list_fs(path, opts).map(|v| (v, None)).map_err(|e| ListingError::filesystem(path, e))
     }
 }
 
@@ -138,8 +159,6 @@ pub struct Tab {
     /// old entries stay visible meanwhile.
     pub loading: Option<Location>,
     pub listing_generation: u64,
-    /// History to restore once a background history jump has finished.
-    pub pending_history: Option<(Vec<Location>, usize)>,
     pub loc: Location,
     pub entries: Vec<FileEntry>,
     pub cursor: usize,
@@ -173,7 +192,6 @@ impl Tab {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             loading: None,
             listing_generation: 0,
-            pending_history: None,
             history: vec![loc.clone()],
             loc,
             entries: Vec::new(),
@@ -232,7 +250,7 @@ impl Tab {
     }
 
     /// Changes to a new location. On failure the tab stays where it was.
-    pub fn go(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), String> {
+    pub fn go(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), ListingError> {
         let branch = self.branch && loc == self.loc;
         let listing = self.read(&loc, branch, opts, zips);
         self.loading = None;
@@ -240,7 +258,7 @@ impl Tab {
     }
 
     /// Applies the result of reading `loc` for a navigation.
-    pub fn finish_go(&mut self, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), String> {
+    pub fn finish_go(&mut self, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), ListingError> {
         match listing {
             Ok((entries, zip)) => {
                 if loc != self.loc {
@@ -273,13 +291,17 @@ impl Tab {
     }
 
     /// Re-reads the current location, keeping cursor, selection and computed sizes.
-    pub fn refresh(&mut self, opts: ListOptions, zips: &mut ArchiveCache) {
+    pub fn refresh(&mut self, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
         let listing = self.read(&self.loc.clone(), self.branch, opts, zips);
-        self.finish_refresh(listing, opts, zips);
+        self.finish_refresh(listing, opts, zips)
     }
 
     /// Applies a re-read of the current location.
-    pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) {
+    pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
+        // A protected directory still exists. Keep the last listing on automatic refresh.
+        if matches!(&listing, Err(e) if e.denied.is_some() && !self.entries.is_empty()) {
+            return listing.err();
+        }
         let cursor_name = self.cursor_entry().map(|e| e.name.clone());
         let selected: HashSet<String> = self.entries.iter().filter(|e| e.selected).map(|e| key_of(e)).collect();
         let sizes: HashMap<String, u64> =
@@ -309,13 +331,14 @@ impl Tab {
                     while up.pop() {
                         if up.is_dir() {
                             let _ = self.go(Location::fs(up.clone()), None, opts, zips);
-                            return;
+                            return None;
                         }
                     }
                 }
-                self.error = Some(e);
+                self.error = Some(e.message);
             }
         }
+        None
     }
 
     /// Re-sorts / re-filters without touching the disk.
@@ -484,13 +507,20 @@ impl Tab {
     }
 
     /// Moves through history without adding entries.
-    pub fn history_jump(&mut self, pos: usize, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), String> {
+    pub fn history_jump(&mut self, pos: usize, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), ListingError> {
         let Some(loc) = self.history.get(pos).cloned() else { return Ok(()) };
-        let hist = self.history.clone();
         // Focus the directory we came from when it is a child of the target.
         let focus = self.loc.parent().filter(|(p, _)| *p == loc).map(|(_, n)| n);
-        self.go(loc, focus.as_deref(), opts, zips)?;
+        let listing = self.read(&loc, self.branch && loc == self.loc, opts, zips);
+        self.loading = None;
+        self.finish_history(pos, loc, listing, focus.as_deref())
+    }
+
+    pub fn finish_history(&mut self, pos: usize, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), ListingError> {
+        let hist = std::mem::take(&mut self.history);
+        let result = self.finish_go(loc, listing, focus);
         self.history = hist;
+        result?;
         self.hist_pos = pos;
         Ok(())
     }
@@ -606,6 +636,25 @@ mod tests {
         std::fs::write(d.path().join("0first.txt"), b"x").unwrap();
         tab.refresh(opts, &mut zips);
         assert_eq!(tab.cursor_entry().unwrap().name, "d.md");
+        assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected);
+    }
+
+    #[test]
+    fn denied_refresh_and_history_jump_keep_the_current_listing() {
+        let (dir, mut tab, mut zips) = tab_with_files();
+        let opts = ListOptions::default();
+        let original = tab.loc.clone();
+        let sub = original.child_dir("zdir");
+        tab.go(sub.clone(), None, opts, &mut zips).unwrap();
+        tab.history_jump(0, opts, &mut zips).unwrap();
+        tab.toggle(tab.index_of("b.txt").unwrap());
+        let denied = || ListingError::filesystem(dir.path(), std::io::Error::from_raw_os_error(5));
+        let err = tab.finish_refresh(Err(denied()), opts, &mut zips).unwrap();
+        assert_eq!(err.denied.as_deref(), Some(dir.path()));
+        assert!(tab.finish_history(1, sub, Err(denied()), None).is_err());
+        assert_eq!(tab.loc, original);
+        assert!(tab.can_go_forward());
+        assert_eq!(tab.cursor_entry().unwrap().name, "zdir");
         assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected);
     }
 

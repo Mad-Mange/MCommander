@@ -180,6 +180,9 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    if let Some(result) = win::admin_listing::helper(std::env::args_os().skip(1)) {
+        std::process::exit(result.err().map_or(0, |e| e.raw_os_error().unwrap_or(1)));
+    }
     // The release build has no console, so record panics for diagnosis.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {

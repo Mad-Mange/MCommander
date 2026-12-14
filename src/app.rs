@@ -7,7 +7,7 @@ use crate::dialogs::{ConfirmAction, Dialog, InputKind};
 use crate::fonts;
 use crate::icons::IconCache;
 use crate::ops::{Dest, Job, OpKind, OpRequest, Source, compare_files};
-use crate::panel::{FileFilter, Panel, Side, Tab, ArchiveCache};
+use crate::panel::{FileFilter, ListingError, Panel, Side, Tab, ArchiveCache};
 use crate::septree::{self, TreeAction};
 use crate::theme::Palette;
 use crate::vfs::{self, FileEntry, ListOptions, Location, SortColumn, SortSpec};
@@ -114,6 +114,24 @@ pub struct DriveExtra {
     pub space: Option<(u64, u64)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ListingTarget {
+    Navigate,
+    NewTab,
+    History(usize),
+    Refresh,
+    Reread,
+}
+
+pub struct FolderRetry {
+    side: Side,
+    tab_id: u64,
+    generation: u64,
+    target: ListingTarget,
+    focus: Option<String>,
+    pub path: PathBuf,
+}
+
 pub enum BgMsg {
     DirSize { side: Side, loc: Location, name: String, size: u64 },
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
@@ -121,7 +139,7 @@ pub enum BgMsg {
     Message { title: String, text: String, error: bool },
     Refresh,
     /// A background directory listing finished (slow drives, servers).
-    Listed { tab_id: u64, generation: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool },
+    Listed { tab_id: u64, generation: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget },
     /// Mapped resources found while Windows is still discovering the network.
     NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry> },
     /// A connection attempt finished (session and login directory).
@@ -360,18 +378,18 @@ impl App {
                 let loc = app.panels[side.index()].tabs[i].loc.clone();
                 if app.is_slow(&loc) {
                     // Network or removable drive: don't block startup.
-                    app.spawn_listing(side, i, loc, None, false);
+                    app.spawn_listing(side, i, loc, None, ListingTarget::Navigate);
                     continue;
                 }
                 let tab = &mut app.panels[side.index()].tabs[i];
                 if tab.go(loc.clone(), None, lo, &mut app.zips).is_err() {
-                    // Saved path no longer exists: fall back to the nearest existing parent.
-                    let mut p = loc.fs_path().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("C:\\"));
-                    while !p.is_dir() && p.pop() {}
-                    if !p.is_dir() {
-                        p = PathBuf::from("C:\\");
+                    // A saved protected folder may exist but require fresh consent.
+                    let parents = loc.fs_path().into_iter().flat_map(|p| p.ancestors().skip(1));
+                    for parent in parents.chain(std::iter::once(Path::new("C:\\"))) {
+                        if tab.go(Location::fs(parent), None, lo, &mut app.zips).is_ok() {
+                            break;
+                        }
                     }
-                    let _ = tab.go(Location::fs(p), None, lo, &mut app.zips);
                 }
             }
             app.panels[side.index()].remember_drive();
@@ -441,7 +459,7 @@ impl App {
     }
 
     /// Reads `loc` for tab `index` of `side` in the background.
-    pub fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, refresh: bool) {
+    fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
         if !matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Network(_)) {
             return;
         }
@@ -452,9 +470,8 @@ impl App {
         };
         let opts = self.list_opts();
         let tab = &mut self.panels[side.index()].tabs[index];
-        let branch = tab.branch && loc == tab.loc;
+        let branch = tab.branch && loc == tab.loc && target != ListingTarget::NewTab;
         tab.loading = Some(loc.clone());
-        tab.pending_history = None;
         tab.listing_generation = tab.listing_generation.wrapping_add(1);
         let generation = tab.listing_generation;
         let tab_id = tab.id;
@@ -475,52 +492,120 @@ impl App {
                 }
                 _ => return,
             };
-            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, listing, focus, refresh });
+            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, listing, focus, target });
             ctx.request_repaint();
         });
     }
 
-    fn finish_listing(&mut self, request: (u64, u64), loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool) {
+    fn finish_listing(&mut self, request: (u64, u64), loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget) {
         let (tab_id, generation) = request;
         let lo = self.list_opts();
-        let mut failed = None;
         for side in [Side::Left, Side::Right] {
-            let Some(tab) = self.panels[side.index()].tabs.iter_mut().find(|t| t.id == tab_id) else { continue };
+            let panel = &mut self.panels[side.index()];
+            let Some(index) = panel.tabs.iter().position(|t| t.id == tab_id) else { continue };
+            let tab = &mut panel.tabs[index];
             if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
             }
             tab.loading = None;
-            if refresh {
-                tab.finish_refresh(listing, lo, &mut self.zips);
+            let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread) {
+                let error = tab.finish_refresh(listing, lo, &mut self.zips);
                 if matches!(tab.loc, Location::Network(_)) && tab.cursor == 0
                     && let Some(i) = focus.as_deref().and_then(|name| tab.index_of(name))
                 {
                     tab.set_cursor(i);
                 }
-            } else {
-                let history = tab.pending_history.take();
-                match tab.finish_go(loc, listing, focus.as_deref()) {
+                error.filter(|_| target == ListingTarget::Reread)
+            } else if target == ListingTarget::NewTab {
+                let mut new_tab = Tab::new(loc.clone(), tab.sort, tab.view);
+                match new_tab.finish_go(loc, listing, focus.as_deref()) {
                     Ok(()) => {
-                        if let Some((h, pos)) = history {
-                            tab.history = h;
-                            tab.hist_pos = pos;
+                        panel.tabs.insert(index + 1, new_tab);
+                        if panel.active >= index {
+                            panel.active += 1;
                         }
+                        None
                     }
+                    Err(e) => Some(e),
+                }
+            } else {
+                let result = if let ListingTarget::History(pos) = target {
+                    tab.finish_history(pos, loc, listing, focus.as_deref())
+                } else {
+                    tab.finish_go(loc, listing, focus.as_deref())
+                };
+                match result {
+                    Ok(()) => None,
                     Err(e) => {
                         if tab.entries.is_empty() {
                             // Nothing shown yet (startup): fall back to the system drive.
                             let _ = tab.go(Location::fs("C:\\"), None, lo, &mut self.zips);
                         }
-                        failed = Some(e);
+                        Some(e)
                     }
                 }
+            };
+            panel.remember_drive();
+            if let Some(e) = failed && self.dialog.is_none() {
+                if panel.tab().id == tab_id {
+                    self.listing_error(side, e, focus.as_deref(), target);
+                } else {
+                    self.error(e.message);
+                }
             }
-            self.panels[side.index()].remember_drive();
             break;
         }
         self.update_watches();
-        if let Some(e) = failed {
-            self.error(e);
+    }
+
+    fn listing_error(&mut self, side: Side, error: ListingError, focus: Option<&str>, target: ListingTarget) {
+        let Some(path) = error.denied.filter(|p| win::admin_listing::can_retry(p)) else {
+            self.error(error.message);
+            return;
+        };
+        let tab = self.tab(side);
+        let retry = FolderRetry {
+            side, tab_id: tab.id, generation: tab.listing_generation, target,
+            focus: focus.map(str::to_owned), path,
+        };
+        self.dialog = Some(Dialog::AdminFolder { retry, result: None });
+    }
+
+    pub fn finish_folder_retry(&mut self, retry: &FolderRetry, result: win::admin_listing::Result) {
+        let tab = self.tab_mut(retry.side);
+        if tab.id != retry.tab_id || tab.listing_generation != retry.generation {
+            return;
+        }
+        let entries = match result {
+            Ok(Some(entries)) => entries,
+            Ok(None) => return,
+            Err(error) => {
+                self.error(format!("{}: {error}", retry.path.display()));
+                return;
+            }
+        };
+        let loc = Location::Fs(retry.path.clone());
+        tab.loading = Some(loc.clone());
+        self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target);
+    }
+
+    fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>) {
+        let index = self.panels[side.index()].active;
+        if self.is_slow(&loc) {
+            self.spawn_listing(side, index, loc, focus.map(str::to_owned), ListingTarget::NewTab);
+            return;
+        }
+        let tab = self.tab(side);
+        let mut next = Tab::new(loc.clone(), tab.sort, tab.view);
+        match next.go(loc, focus, self.list_opts(), &mut self.zips) {
+            Ok(()) => {
+                let panel = &mut self.panels[side.index()];
+                panel.tabs.insert(index + 1, next);
+                panel.active = index + 1;
+                panel.remember_drive();
+                self.update_watches();
+            }
+            Err(e) => self.listing_error(side, e, focus, ListingTarget::NewTab),
         }
     }
 
@@ -528,8 +613,11 @@ impl App {
         let lo = self.list_opts();
         let tab = self.tab(side);
         let network = matches!(loc, Location::Network(_));
-        let network_navigation = network || matches!(tab.loc, Location::Network(_));
-        if self.is_slow(&loc) && (!tab.locked || network_navigation) {
+        if tab.locked && loc != tab.loc && !network {
+            self.open_new_tab(side, loc, focus);
+            return;
+        }
+        if self.is_slow(&loc) {
             if self.rename.as_ref().is_some_and(|r| r.side == side) {
                 self.rename = None;
             }
@@ -544,26 +632,16 @@ impl App {
                 let entries = crate::panel::network_entries(None, []);
                 let _ = panel.tab_mut().finish_go(loc.clone(), Ok((entries, None)), None);
             }
-            self.spawn_listing(side, self.panels[side.index()].active, loc, focus.map(str::to_string), network);
+            let target = if network { ListingTarget::Refresh } else { ListingTarget::Navigate };
+            self.spawn_listing(side, self.panels[side.index()].active, loc, focus.map(str::to_string), target);
             if network {
                 self.update_watches();
             }
             return;
         }
         let tab = self.panels[side.index()].tab_mut();
-        if tab.locked && loc != tab.loc {
-            // Locked tabs open a new tab instead of navigating away.
-            let mut t = Tab::new(loc.clone(), tab.sort, tab.view);
-            match t.go(loc, focus, lo, &mut self.zips) {
-                Ok(()) => {
-                    let p = &mut self.panels[side.index()];
-                    p.tabs.insert(p.active + 1, t);
-                    p.active += 1;
-                }
-                Err(e) => self.error(e),
-            }
-        } else if let Err(e) = tab.go(loc, focus, lo, &mut self.zips) {
-            self.error(e);
+        if let Err(e) = tab.go(loc, focus, lo, &mut self.zips) {
+            self.listing_error(side, e, focus, ListingTarget::Navigate);
             return;
         }
         if self.rename.as_ref().is_some_and(|r| r.side == side) {
@@ -574,6 +652,10 @@ impl App {
     }
 
     pub fn refresh(&mut self, side: Side) {
+        self.refresh_panel(side, ListingTarget::Refresh);
+    }
+
+    fn refresh_panel(&mut self, side: Side, target: ListingTarget) {
         let lo = self.list_opts();
         let loc = self.tab(side).loc.clone();
         if let Location::Fs(dir) = &loc {
@@ -585,11 +667,15 @@ impl App {
         if self.is_slow(&loc) {
             if self.tab(side).loading.is_none() {
                 let index = self.panels[side.index()].active;
-                self.spawn_listing(side, index, loc, None, true);
+                self.spawn_listing(side, index, loc, None, target);
             }
             return;
         }
-        self.panels[side.index()].tab_mut().refresh(lo, &mut self.zips);
+        if let Some(e) = self.panels[side.index()].tab_mut().refresh(lo, &mut self.zips)
+            && target == ListingTarget::Reread
+        {
+            self.listing_error(side, e, None, target);
+        }
         self.update_watches();
     }
 
@@ -703,15 +789,13 @@ impl App {
             let index = self.panels[side.index()].active;
             let tab = self.panels[side.index()].tab_mut();
             let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
-            let history = tab.history.clone();
-            self.spawn_listing(side, index, target.1, focus, false);
-            self.tab_mut(side).pending_history = Some((history, target.0));
+            self.spawn_listing(side, index, target.1, focus, ListingTarget::History(target.0));
             return;
         }
         let tab = self.panels[side.index()].tab_mut();
-        let pos = tab.hist_pos as isize + delta;
-        if let Err(e) = tab.history_jump(pos as usize, lo, &mut self.zips) {
-            self.error(e);
+        if let Err(e) = tab.history_jump(target.0, lo, &mut self.zips) {
+            let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
+            self.listing_error(side, e, focus.as_deref(), ListingTarget::History(target.0));
         }
         self.update_watches();
     }
@@ -956,7 +1040,7 @@ impl App {
                     self.dialog = Some(Dialog::Message { title, text, error });
                 }
                 BgMsg::Refresh => self.refresh_all(),
-                BgMsg::Listed { tab_id, generation, loc, listing, focus, refresh } => self.finish_listing((tab_id, generation), loc, listing, focus, refresh),
+                BgMsg::Listed { tab_id, generation, loc, listing, focus, target } => self.finish_listing((tab_id, generation), loc, listing, focus, target),
                 BgMsg::NetworkSeed { tab_id, generation, entries } => {
                     let opts = self.list_opts();
                     if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
@@ -1578,7 +1662,7 @@ impl App {
                 return;
             }
             let target = vfs::resolve_input_path(&cwd, arg);
-            if target.is_dir() {
+            if directory_candidate(&target) {
                 self.go(side, Location::fs(target), None);
             } else if target.is_file() && crate::archive::is_archive_name(&target.to_string_lossy()) {
                 self.go(side, Location::Archive { archive: target, inner: String::new() }, None);
@@ -1674,7 +1758,7 @@ impl App {
             return true;
         }
         let target = vfs::resolve_input_path(&base, text);
-        if target.is_dir() {
+        if directory_candidate(&target) {
             self.go(side, Location::fs(target), None);
         } else if let Some((archive, inner)) = vfs::split_archive_path(&target) {
             self.go(side, Location::Archive { archive, inner }, None);
@@ -1875,7 +1959,7 @@ impl App {
             Reread => {
                 self.drives = win::drives();
                 self.drive_requested.clear();
-                self.refresh(side);
+                self.refresh_panel(side, ListingTarget::Reread);
             }
             OpenInSide(target) => {
                 // Ctrl+Left/Right: show the directory under the cursor (or the
@@ -2005,16 +2089,14 @@ impl App {
                 }
             }
             NewTab => {
-                let t = self.atab();
+                let t = self.panels[side.index()].tab();
                 let mut nt = Tab::new(t.loc.clone(), t.sort, t.view);
-                if self.is_slow(&t.loc) {
-                    // Duplicate what is shown instead of re-reading a slow location.
+                if self.is_slow(&t.loc) || nt.go(t.loc.clone(), None, lo, &mut self.zips).is_err() {
+                    // Copy the visible snapshot for slow or protected folders.
                     nt.entries = t.entries.iter().cloned().map(|mut e| {
                         e.selected = false;
                         e
                     }).collect();
-                } else {
-                    let _ = nt.go(t.loc.clone(), None, lo, &mut self.zips);
                 }
                 let p = &mut self.panels[side.index()];
                 p.tabs.insert(p.active + 1, nt);
@@ -2026,18 +2108,7 @@ impl App {
                     Some(e) if e.is_dir && !e.is_parent => t.loc.child_dir(&e.name),
                     _ => t.loc.clone(),
                 };
-                let mut nt = Tab::new(loc.clone(), t.sort, t.view);
-                if self.is_slow(&loc) {
-                    let p = &mut self.panels[side.index()];
-                    p.tabs.insert(p.active + 1, nt);
-                    p.active += 1;
-                    let index = p.active;
-                    self.spawn_listing(side, index, loc, None, true);
-                } else if nt.go(loc, None, lo, &mut self.zips).is_ok() {
-                    let p = &mut self.panels[side.index()];
-                    p.tabs.insert(p.active + 1, nt);
-                    p.active += 1;
-                }
+                self.open_new_tab(side, loc, None);
             }
             CloseTab => {
                 let p = &mut self.panels[side.index()];
@@ -3538,6 +3609,14 @@ impl eframe::App for App {
 }
 
 // ---- free helpers ------------------------------------------------------------------------
+
+// A metadata denial must reach the same listing check as Enter on a directory.
+fn directory_candidate(path: &Path) -> bool {
+    match path.metadata() {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
 
 fn letter_of(key: Key) -> Option<char> {
     let name = key.name();

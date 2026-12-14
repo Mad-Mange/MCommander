@@ -72,6 +72,10 @@ impl Drop for ChecksumDialog {
 
 pub enum Dialog {
     Message { title: String, text: String, error: bool },
+    AdminFolder {
+        retry: crate::app::FolderRetry,
+        result: Option<Receiver<crate::win::admin_listing::Result>>,
+    },
     CreateChecksums { dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm },
     ChecksumVerification(ChecksumDialog),
     Confirm { title: String, text: String, action: ConfirmAction },
@@ -285,6 +289,46 @@ pub fn draw(app: &mut App, ctx: &Context) {
     let pal = app.pal.clone();
     let mut dialog = app.dialog.take().unwrap();
     let keep = match &mut dialog {
+        Dialog::AdminFolder { retry, result } => {
+            if let Some(rx) = result {
+                match rx.try_recv() {
+                    Ok(listing) => {
+                        app.finish_folder_retry(retry, listing);
+                        false
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        app.error("The folder reader stopped unexpectedly.");
+                        false
+                    }
+                    Err(TryRecvError::Empty) => {
+                        let (_, esc) = modal(ctx, "dlg-reading-folder", "Open folder", &pal, 360.0, |ui| {
+                            ui.spinner();
+                            ui.label("Waiting for Windows...");
+                        });
+                        !esc
+                    }
+                }
+            } else {
+                let request = format!("List folder contents:\n{}", retry.path.display());
+                match admin_prompt(ctx, &pal, &request, app.icons.shield(ctx)) {
+                    Some(Decision::AsAdministrator) => {
+                        let (tx, rx) = mpsc::channel();
+                        let owner = app.hwnd.map(|h| h.0 as isize);
+                        let path = retry.path.clone();
+                        let opts = app.list_opts();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(crate::win::admin_listing::read(owner, &path, opts));
+                            ctx.request_repaint();
+                        });
+                        *result = Some(rx);
+                        true
+                    }
+                    None => true,
+                    _ => false,
+                }
+            }
+        }
         Dialog::Message { title, text, error } => {
             let (r, esc) = modal(ctx, "dlg-msg", title, &pal, 440.0, |ui| {
                 let color = if *error { pal.error } else { pal.text };

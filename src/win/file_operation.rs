@@ -32,7 +32,7 @@ pub enum Action<'a> {
     Delete(&'a Path, bool),
 }
 
-fn local(path: &Path) -> bool {
+pub(super) fn local(path: &Path) -> bool {
     let mut parts = path.components();
     let Some(Component::Prefix(prefix)) = parts.next() else {
         return false;
@@ -54,7 +54,7 @@ fn local(path: &Path) -> bool {
     )
 }
 
-fn running_unelevated() -> bool {
+pub(super) fn running_unelevated() -> bool {
     let mut token = HANDLE::default();
     let mut elevation = TOKEN_ELEVATION::default();
     unsafe {
