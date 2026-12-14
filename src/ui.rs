@@ -1927,8 +1927,17 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     }.min((screen.width() - margin.x).max(1.0));
 
     let mut render_items = |ui: &mut Ui, max_h: f32| {
+        let previous_height = ui.available_height();
+        // An Area uses its last measured size as the starting layout bound.
+        // Give the scroll area the current space so a shorter popup cannot cap it.
+        ui.set_max_height(max_h);
         ui.set_width(width);
-        egui::ScrollArea::vertical().max_height(max_h).min_scrolled_height(0.0).show(ui, |ui| {
+        let scroll_id = "popup-items";
+        if popup.reveal_selection {
+            let state_id = ui.make_persistent_id(egui::IdSalt::new(scroll_id));
+            egui::scroll_area::State::default().store(ctx, state_id);
+        }
+        egui::ScrollArea::vertical().id_salt(scroll_id).min_scrolled_height(0.0).animated(false).show(ui, |ui| {
             let row_width = ui.available_width();
             for (i, item) in popup.items.iter().enumerate() {
                 if item.cmd.is_none() && item.label.is_empty() {
@@ -1941,9 +1950,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                 }
                 if i == popup.sel {
                     ui.painter().rect_filled(r, 2.0, pal.cursor_fill);
-                    if popup.reveal_selection {
-                        ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
-                    } else if up || down {
+                    if popup.reveal_selection || up || down {
                         ui.scroll_to_rect(r, None);
                     }
                 }
@@ -1969,6 +1976,9 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         });
         if !ui.is_sizing_pass() {
             popup.reveal_selection = false;
+            if (previous_height - ui.min_size().y).abs() > 1.0 {
+                ui.ctx().request_repaint();
+            }
         }
     };
     let area = if let Some(anchor) = anchor {
@@ -1987,16 +1997,17 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
             .show(|ui| render_items(ui, (height - margin.y).max(1.0)))
     } else {
-        let pos = match popup.placement {
+        let pos = popup.menu.and_then(|index| app.menu_rects.get(index)).map(|r| r.left_bottom()).unwrap_or_else(|| match popup.placement {
             PopupPlacement::Point(pos) => pos,
             PopupPlacement::Drive(side) => app.panel_rects[side.index()].left_top() + vec2(4.0, 40.0),
             PopupPlacement::CommandHistory => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
-        };
+        });
+        let bounds = if main_menu { screen.with_min_y(pos.y.clamp(screen.top(), screen.bottom())) } else { screen };
         Some(egui::Area::new(egui::Id::unique("mc-popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
-            .constrain_to(screen)
-            .show(ctx, |ui| frame.show(ui, |ui| render_items(ui, (screen.height() - 40.0).max(100.0))).inner))
+            .constrain_to(bounds)
+            .show(ctx, |ui| frame.show(ui, |ui| render_items(ui, (bounds.height() - margin.y).max(1.0))).inner))
     };
     // Click outside closes (ignore the click that opened the popup).
     let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
@@ -2145,6 +2156,78 @@ mod tests {
                 .map(|section| &show.galley.text()[section.byte_range.start.0..section.byte_range.end.0]).collect();
             assert_eq!(underlined, if visible { &["w"][..] } else { &[] });
         }
+    }
+
+    #[test]
+    fn popup_height_grows_after_switching_from_short_to_long_menus() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let draw = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0))),
+            events,
+            ..Default::default()
+        });
+        draw(&mut app, vec![]);
+        app.open_main_menu(6);
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        for (index, first, last) in [(7, "Keyboard", "About MCommander..."), (0, "Change Attributes...", "Quit")] {
+            draw(&mut app, dialog_key(Key::ArrowRight));
+            draw(&mut app, vec![]);
+            let frame = draw(&mut app, vec![]);
+            assert_eq!(app.popup.as_ref().unwrap().menu, Some(index));
+            assert!(popup_label_visible(&frame, first), "Missing first menu item {first}");
+            assert!(popup_label_visible(&frame, last), "Clipped last menu item {last}");
+        }
+
+        draw(&mut app, dialog_key(Key::Escape));
+        crate::bar_ui::vertical_bar_menu(&mut app, pos2(450.0, 660.0));
+        draw(&mut app, vec![]);
+        let frame = draw(&mut app, vec![]);
+        assert!(popup_label_visible(&frame, "20/80"));
+        assert!(popup_label_visible(&frame, "Hide vertical button bar"));
+    }
+
+    fn popup_label_visible(frame: &egui::FullOutput, label: &str) -> bool {
+        painted_text(frame, Rect::EVERYTHING).any(|(text, clip)| {
+            text.galley.text().trim() == label && clip.expand(1.0).contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+        })
+    }
+
+    #[test]
+    fn popup_scrolls_in_a_short_window_and_recalculates_height_after_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let mut time = 0.0;
+        let mut draw = |app: &mut App, height, events| {
+            time += 1.0;
+            render_frame(app, &ctx, egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, height))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            })
+        };
+        draw(&mut app, 210.0, vec![]);
+        app.open_main_menu(4);
+        draw(&mut app, 210.0, vec![]);
+        let frame = draw(&mut app, 210.0, vec![]);
+        assert!(popup_label_visible(&frame, "Thumbnails"));
+        assert!(!popup_label_visible(&frame, "Reread Source"));
+        draw(&mut app, 210.0, dialog_key(Key::ArrowUp));
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, popup.items.len() - 1);
+        let frame = draw(&mut app, 210.0, vec![]);
+        assert!(popup_label_visible(&frame, "Reread Source"));
+
+        app.open_main_menu(4);
+        let frame = draw(&mut app, 210.0, vec![]);
+        assert!(popup_label_visible(&frame, "Thumbnails"));
+        assert!(!popup_label_visible(&frame, "Reread Source"));
+        let frame = draw(&mut app, 720.0, vec![]);
+        assert!(popup_label_visible(&frame, "Thumbnails"));
+        assert!(popup_label_visible(&frame, "Reread Source"));
     }
 
     #[test]

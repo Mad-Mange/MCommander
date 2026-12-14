@@ -2841,8 +2841,7 @@ impl App {
             return;
         }
         self.quick = None;
-        let reveal_selection = matches!(placement, PopupPlacement::Drive(_));
-        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection, opened: Instant::now(), menu: None });
+        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None });
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
