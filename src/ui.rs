@@ -112,7 +112,7 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
         Cmd::ToggleHidden => app.cfg.show_hidden,
         Cmd::QuickView => app.quick_view,
         Cmd::BranchView => tab.branch,
-        Cmd::QuickFilter => tab.quick_filter.is_some(),
+        Cmd::QuickFilter => !tab.search_text.is_empty(),
         Cmd::ToggleTheme => app.dark,
         Cmd::SeparateTree(n) => app.cfg.separate_tree == *n,
         Cmd::ToggleSeparateTree(n) => app.cfg.separate_tree == *n,
@@ -539,9 +539,6 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let mut suffix = filter;
     if tab.branch {
         suffix.push_str("  [branch view]");
-    }
-    if let Some(q) = &tab.quick_filter {
-        suffix.push_str(&format!("  [filter: {q}]"));
     }
     if !tab.search_text.is_empty() {
         suffix.push_str(&format!("  [search: {}]", tab.search_text));
@@ -1061,16 +1058,26 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         }
     }
 
-    // Quick search box.
-    if active_panel {
-        // A quick search box, or the text of a live search filter.
-        let search = app.tab(side).search_text.as_str();
-        let text = app.quick.as_ref().map(|q| q.text.as_str()).or((!search.is_empty()).then_some(search));
-        if let Some(text) = text {
-            let label = format!("Search: {text}");
-            let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(220.0, rh + 4.0));
-            ui.painter().rect(r, 2.0, pal.input_bg, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
-            ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, label, fnt.clone(), pal.text);
+    // Quick search box, with TC's filter button (Ctrl+S) at its right end.
+    if active_panel && let Some(q) = &app.quick {
+        let label = format!("Search: {}", q.text);
+        let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(240.0, rh + 4.0));
+        ui.painter().rect(r, 2.0, pal.input_bg, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+        let button = Rect::from_min_max(pos2(r.right() - r.height(), r.top()), r.max).shrink(2.0);
+        ui.painter().with_clip_rect(r.shrink(1.0).with_max_x(button.left() - 2.0)).text(
+            pos2(r.left() + 6.0, r.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            fnt.clone(),
+            pal.text,
+        );
+        let on = app.cfg.filter_while_searching;
+        let resp = ui.interact(button, egui::Id::unique(("quickfilter", side.index())), Sense::click()).on_hover_text("Hide non-matching names (Ctrl+S)");
+        let fill = if on { pal.pressed } else if resp.hovered() { pal.hover } else { pal.input_bg };
+        ui.painter().rect(button, 2.0, fill, Stroke::new(1.0, if on { pal.accent } else { pal.button_border }), StrokeKind::Inside);
+        paint_funnel(ui.painter(), button.shrink(3.0), if on { pal.marked } else { pal.text_dim });
+        if resp.clicked() {
+            app.pending.push(Cmd::QuickFilterToggle);
         }
     }
 
@@ -1301,6 +1308,32 @@ fn status_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
     ui.painter().rect(rect, 0.0, pal.face, Stroke::new(1.0, pal.border), StrokeKind::Inside);
     ui.painter().with_clip_rect(rect.shrink(1.0)).text(pos2(rect.left() + 4.0, rect.center().y), Align2::LEFT_CENTER, text, font(app), pal.text);
+    // A quick search filter is active (Esc removes it), as TC shows it.
+    let search = &app.tab(side).search_text;
+    if !search.is_empty() {
+        let icon = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(12.0, 12.0));
+        paint_funnel(ui.painter(), icon, pal.marked);
+        let hover = Rect::from_center_size(icon.center(), vec2(20.0, rect.height()));
+        ui.interact(hover, egui::Id::unique(("filtericon", side.index())), Sense::hover())
+            .on_hover_text(format!("Quick search filter: {search} (Esc removes it)"));
+    }
+}
+
+/// A filter funnel inside `r`.
+fn paint_funnel(painter: &egui::Painter, r: Rect, color: Color32) {
+    let top = r.top() + r.height() * 0.1;
+    let neck = r.top() + r.height() * 0.55;
+    let stem = r.width() * 0.14;
+    let cx = r.center().x;
+    let points = vec![
+        pos2(r.left(), top),
+        pos2(r.right(), top),
+        pos2(cx + stem, neck),
+        pos2(cx + stem, r.bottom() - r.height() * 0.05),
+        pos2(cx - stem, r.bottom() - r.height() * 0.2),
+        pos2(cx - stem, neck),
+    ];
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 // ---- quick view ---------------------------------------------------------------------------

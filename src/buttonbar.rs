@@ -198,6 +198,10 @@ fn parse_step(s: &str) -> Step {
     if lower == "cm_wait" {
         return Step::Wait(arg.parse().unwrap_or(0).min(10_000));
     }
+    // "cm_QuickFilter 1" brings back the last filter, like Ctrl+Shift+S.
+    if (lower == "cm_quickfilter" || lower == "3019") && arg == "1" {
+        return Step::Cmd(Cmd::QuickFilterLast);
+    }
     match commands::tc_command(name) {
         Some(c) => Step::Cmd(c.cmd.clone()),
         None => Step::Unknown(name.to_string()),

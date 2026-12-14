@@ -42,7 +42,6 @@ pub enum InputKind {
     TreeMkDir,
     SelectGroup(bool),
     CustomFilter,
-    QuickFilter,
 }
 
 pub struct AttrState {
@@ -228,7 +227,6 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 InputKind::SelectGroup(true) => "Select",
                 InputKind::SelectGroup(false) => "Unselect",
                 InputKind::CustomFilter => "Custom file filter",
-                InputKind::QuickFilter => "Quick filter",
             };
             let first = *init;
             *init = false;
@@ -489,13 +487,6 @@ pub fn draw(app: &mut App, ctx: &Context) {
                     let list_changed = new.show_hidden != app.cfg.show_hidden;
                     let tree_changed = new.separate_tree != app.cfg.separate_tree;
                     app.cfg = new;
-                    if !app.cfg.filter_while_searching || app.cfg.quick_search == QuickSearchMode::Disabled {
-                        for panel in &mut app.panels {
-                            for tab in &mut panel.tabs {
-                                tab.set_search_text(String::new());
-                            }
-                        }
-                    }
                     if tree_changed {
                         app.set_separate_tree(app.cfg.separate_tree);
                     }
@@ -708,11 +699,6 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
             app.atab_mut().filter = if value.trim().is_empty() || value.trim() == "*.*" { FileFilter::All } else { FileFilter::Custom(value) };
             app.refresh(side);
         }
-        InputKind::QuickFilter => {
-            app.atab_mut().quick_filter = if value.trim().is_empty() { None } else { Some(value.trim().to_string()) };
-            app.refresh(side);
-            app.atab_mut().set_cursor(0);
-        }
     }
 }
 
@@ -834,8 +820,9 @@ fn options_ui(ui: &mut Ui, cfg: &mut Config) -> Option<usize> {
                     ui.selectable_value(&mut cfg.quick_search, m, m.label());
                 }
             });
-            let enabled = cfg.quick_search != QuickSearchMode::Disabled;
-            ui.add_enabled(enabled, egui::Checkbox::new(&mut cfg.filter_while_searching, "Hide non-matching files and folders"));
+            ui.checkbox(&mut cfg.filter_while_searching, "Hide non-matching files and folders (Ctrl+S)");
+            ui.checkbox(&mut cfg.quick_search_beginning, "Names must start with the typed text (else: *text)");
+            ui.checkbox(&mut cfg.quick_search_exact_end, "A typed dot must follow the text directly (win.i: not wincmd.ini)");
         });
         ui.end_row();
         ui.label("Mouse selection");

@@ -107,8 +107,10 @@ pub struct Tab {
     pub sort: SortSpec,
     pub view: ViewMode,
     pub filter: FileFilter,
-    pub quick_filter: Option<String>,
+    /// Quick search filter (Ctrl+S): only matching names are shown.
     pub search_text: String,
+    search_match: QuickMatch,
+    /// The rows the search filter hides, with their index in the full listing.
     search_hidden: Vec<(usize, FileEntry)>,
     pub branch: bool,
     pub history: Vec<Location>,
@@ -142,8 +144,8 @@ impl Tab {
             sort,
             view,
             filter: FileFilter::All,
-            quick_filter: None,
             search_text: String::new(),
+            search_match: QuickMatch::default(),
             search_hidden: Vec::new(),
             branch: false,
             hist_pos: 0,
@@ -177,16 +179,8 @@ impl Tab {
             FileFilter::Programs => Some(MaskSet::parse("*.exe;*.com;*.bat;*.cmd;*.ps1;*.msi;*.lnk")),
             FileFilter::Custom(m) => Some(MaskSet::parse(m)),
         };
-        let quick = self.quick_filter.as_deref().filter(|q| !q.is_empty()).map(MaskSet::parse_loose);
-        if filter.is_some() || quick.is_some() {
-            entries.retain(|e| {
-                if e.is_parent {
-                    return true;
-                }
-                let by_filter = e.is_dir || filter.as_ref().is_none_or(|f| f.matches(&e.name, false));
-                let by_quick = quick.as_ref().is_none_or(|q| q.matches(&e.name, e.is_dir));
-                by_filter && by_quick
-            });
+        if let Some(f) = &filter {
+            entries.retain(|e| e.is_parent || e.is_dir || f.matches(&e.name, false));
         }
         vfs::sort_entries(&mut entries, self.sort);
         self.entries = entries;
@@ -198,9 +192,10 @@ impl Tab {
         if self.search_text.is_empty() {
             return;
         }
-        let matches = quick_matcher(&self.search_text);
+        // `..` stays, as in TC.
+        let matches = quick_matcher(&self.search_text, self.search_match);
         for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
-            if !entry.is_parent && matches(&entry.name) {
+            if entry.is_parent || matches(&entry.name) {
                 self.entries.push(entry);
             } else {
                 self.search_hidden.push((index, entry));
@@ -240,15 +235,27 @@ impl Tab {
         }
     }
 
-    pub fn set_search_text(&mut self, text: String) {
-        if self.search_text == text {
+    /// Whether a name other than `..` matches `text`, also among the rows the
+    /// search filter hides when `hidden` is set.
+    pub fn has_match(&self, text: &str, m: QuickMatch, hidden: bool) -> bool {
+        let matches = quick_matcher(text, m);
+        let extra = self.search_hidden.iter().map(|(_, e)| e).filter(|_| hidden);
+        self.entries.iter().chain(extra).any(|e| !e.is_parent && matches(&e.name))
+    }
+
+    /// Shows only the names matching `text` (all for an empty text). The cursor
+    /// stays on its entry while that is shown, otherwise it goes to the first match.
+    pub fn set_search_text(&mut self, text: String, m: QuickMatch) {
+        if self.search_text == text && self.search_match == m {
             return;
         }
-        let focus = self.cursor_entry().map(key_of);
+        let focus = self.cursor_entry().filter(|e| !e.is_parent || text.is_empty()).map(key_of);
         self.restore_search_rows();
         self.search_text = text;
+        self.search_match = m;
         self.partition_search();
-        self.cursor = focus.and_then(|k| self.entries.iter().position(|e| key_of(e) == k)).unwrap_or(0);
+        let first = self.entries.iter().position(|e| !e.is_parent).unwrap_or(0);
+        self.cursor = focus.and_then(|k| self.entries.iter().position(|e| key_of(e) == k)).unwrap_or(first);
         self.top = 0;
         self.anchor = None;
         self.follow_cursor = true;
@@ -272,7 +279,6 @@ impl Tab {
                 self.zip = zip;
                 self.error = None;
                 if loc != self.loc {
-                    self.quick_filter = None;
                     self.search_text.clear();
                     self.history.truncate(self.hist_pos + 1);
                     if self.history.last() != Some(&loc) {
@@ -527,13 +533,37 @@ impl Tab {
     }
 }
 
-pub fn quick_matcher(text: &str) -> impl Fn(&str) -> bool {
-    let anywhere = text.starts_with('*');
-    let needle = text.trim_start_matches('*').to_lowercase();
-    move |name| {
-        let name = name.to_lowercase();
-        if anywhere { name.contains(&needle) } else { name.starts_with(&needle) }
+/// How typed quick search text matches names (TC's "Exact name match" options).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickMatch {
+    /// The name must start with the text (otherwise a `*` is put in front).
+    pub beginning: bool,
+    /// A typed dot must follow the text directly; otherwise it reads as `*.`,
+    /// so `win.i` also finds `wincmd.ini`.
+    pub exact_end: bool,
+}
+
+impl Default for QuickMatch {
+    fn default() -> Self {
+        QuickMatch { beginning: true, exact_end: false }
     }
+}
+
+/// Matches names against typed quick search text. `*` and `?` are wildcards,
+/// and a leading `*` searches anywhere in the name.
+pub fn quick_matcher(text: &str, m: QuickMatch) -> impl Fn(&str) -> bool + use<> {
+    let mut pattern = String::new();
+    if !m.beginning && !text.starts_with('*') {
+        pattern.push('*');
+    }
+    for c in text.chars() {
+        if c == '.' && !m.exact_end {
+            pattern.push('*');
+        }
+        pattern.push(c);
+    }
+    pattern.push('*');
+    move |name| crate::mask::wildcard(&pattern, name)
 }
 
 fn key_of(e: &FileEntry) -> String {
@@ -640,20 +670,24 @@ mod tests {
     #[test]
     fn live_search_narrows_and_restores_the_current_listing() {
         let (_d, mut tab, mut zips) = tab_with_files();
+        let m = QuickMatch::default();
         tab.toggle(tab.index_of("a.rs").unwrap());
-        tab.set_search_text("Z".into());
-        assert_eq!(tab.entries.len(), 1);
+        tab.set_search_text("Z".into(), m);
+        let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "zdir"]);
         assert_eq!(tab.cursor_entry().unwrap().name, "zdir");
-        tab.set_search_text("zz".into());
+        assert!(tab.has_match("a", m, true));
+        assert!(!tab.has_match("a", m, false));
+        tab.set_search_text("zz".into(), m);
         assert!(tab.targets().is_empty());
         tab.refresh(ListOptions::default(), &mut zips);
-        tab.set_search_text("*TXT".into());
-        assert_eq!(tab.entries.len(), 2);
+        tab.set_search_text("*TXT".into(), m);
+        assert_eq!(tab.entries.len(), 3);
         let all: Vec<_> = tab.full_listing().into_iter().map(|e| e.name).collect();
         assert_eq!(all, ["..", "zdir", "a.rs", "b.txt", "c.TXT", "d.md"]);
         tab.entry_named_mut("zdir").unwrap().dir_size = Some(7);
-        tab.set_cursor(1);
-        tab.set_search_text(String::new());
+        tab.set_cursor(2);
+        tab.set_search_text(String::new(), m);
         assert_eq!(tab.entries.len(), 6);
         assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
         assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
@@ -667,10 +701,20 @@ mod tests {
         tab.refresh(ListOptions::default(), &mut zips);
         let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "zdir", "d.md"]);
-        tab.filter = FileFilter::All;
-        tab.quick_filter = Some("txt".into());
-        tab.refresh(ListOptions::default(), &mut zips);
-        let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["..", "b.txt", "c.TXT"]);
+    }
+
+    #[test]
+    fn quick_search_matching_follows_tc_options() {
+        let begin = QuickMatch { beginning: true, exact_end: false };
+        let m = quick_matcher("win.i", begin);
+        assert!(m("wincmd.ini") && m("Win.ini") && !m("otherwin.ini"));
+        let m = quick_matcher("win.i", QuickMatch { beginning: true, exact_end: true });
+        assert!(m("win.ini") && !m("wincmd.ini"));
+        let m = quick_matcher("win", QuickMatch { beginning: false, exact_end: false });
+        assert!(m("otherwin.ini") && m("win.ini"));
+        let m = quick_matcher("*cmd", begin);
+        assert!(m("wincmd.ini") && !m("win.ini"));
+        let m = quick_matcher("w?n", begin);
+        assert!(m("wincmd.ini") && m("WAN.txt") && !m("ww"));
     }
 }

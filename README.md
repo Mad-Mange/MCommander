@@ -102,7 +102,9 @@ The release build is a single self-contained `mcommander.exe`; copy it anywhere 
 
 Typing goes to the command line at the bottom (`cd`, `md`, `rd` and drive changes run internally; anything else starts in the current folder; launchers of Windows programs such as VS Code's `code .` start without a console window), unless you choose a letter-only quick search mode in the options, as in Total Commander.
 
-With **Configuration > Options > Quick search > Hide non-matching files and folders** turned on, quick search filters the panel as you type instead of jumping to the first match. Names match from the beginning, or anywhere when the text starts with `*`. Up/Down move through the matches, Backspace widens the filter, and Esc or changing folders clears it. Selected files that the filter hides are left out of file operations.
+**Quick filter (Ctrl+S)** works as in Total Commander: it opens the quick search box with its filter button on, so the panel shows only the names that match what you type (`..` stays). **Ctrl+S** in the box, or the funnel button, turns the filter off and on; the choice is remembered and also applies to the normal quick search keys (it is **Configuration > Options > Quick search > Hide non-matching files and folders**). Up/Down move through the matches, Insert selects, Backspace widens the filter and Ctrl+Y clears it. A character that would match nothing is refused. **Esc** closes the box and leaves the filter on, shown by a funnel in the status line; a second **Esc**, F2/Ctrl+R, Ctrl+F10 or another folder removes it, and **Ctrl+Shift+S** brings the last filter back. Selected files that the filter hides are left out of file operations.
+
+Names match from the beginning, or anywhere when the text starts with `*`; `*` and `?` work as wildcards, and a typed dot means `*.` so `win.i` also finds `wincmd.ini`. Both can be changed in the options, and are imported from TC (`QuickSearchMatchBeginning`, `QuickSearchExactMatch`, `QuickSearchAutoFilter`).
 
 ## Settings
 
