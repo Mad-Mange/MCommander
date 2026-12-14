@@ -5,6 +5,7 @@ mod app;
 mod archive;
 mod bar_ui;
 mod buttonbar;
+mod checksum;
 mod commands;
 mod config;
 mod dialogs;

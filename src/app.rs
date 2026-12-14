@@ -2071,6 +2071,7 @@ impl App {
             }
             CompareContent => self.compare_content(),
             Checksum => self.checksum(),
+            VerifyChecksums => self.verify_checksums(),
             Hotlist => self.open_hotlist(),
             AddToHotlist => {
                 if let Some(dir) = self.atab().loc.fs_path() {
@@ -2640,7 +2641,7 @@ impl App {
             let mut lines = Vec::new();
             let mut errors = Vec::new();
             for f in &files {
-                match sha256_file(f) {
+                match crate::checksum::sha256_file(f, None) {
                     Ok(h) => lines.push(format!("{h} *{}", f.file_name().unwrap_or_default().to_string_lossy())),
                     Err(e) => errors.push(format!("{}: {e}", f.display())),
                 }
@@ -2662,6 +2663,20 @@ impl App {
             let _ = tx.send(BgMsg::Refresh);
             ctx.request_repaint();
         });
+    }
+
+    fn verify_checksums(&mut self) {
+        let files = self.sources(self.active);
+        let manifests: Option<Vec<_>> = files.into_iter().map(|source| match source {
+            Source::Fs(path) if crate::checksum::is_manifest(&path) => Some(path),
+            _ => None,
+        }).collect();
+        match manifests {
+            Some(paths) if !paths.is_empty() => {
+                self.dialog = Some(Dialog::verify_checksums(paths, self.ctx_clone()));
+            }
+            _ => self.error("Select one or more SHA-256 checksum files (.sha256 or SHA256SUMS)."),
+        }
     }
 
     fn view_current(&mut self) {
@@ -3459,22 +3474,6 @@ fn compare_files(a: &Path, b: &Path) -> std::io::Result<Option<u64>> {
     }
 }
 
-fn sha256_file(p: &Path) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut f = std::fs::File::open(p)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 pub fn fxhash(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
@@ -3628,11 +3627,4 @@ mod tests {
         assert_eq!(compare_files(&a, &b).unwrap(), Some(11));
     }
 
-    #[test]
-    fn sha256_known_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("x");
-        std::fs::write(&p, b"abc").unwrap();
-        assert_eq!(sha256_file(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    }
 }

@@ -8,6 +8,9 @@ use crate::panel::FileFilter;
 use crate::theme::Palette;
 use egui::{Align, Context, Key, Layout, RichText, Ui};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 /// Archive formats offered by the pack dialog.
 const PACK_FORMATS: [&str; 6] = [".zip", ".7z", ".tar", ".tar.gz", ".tar.xz", ".tar.bz2"];
@@ -53,8 +56,22 @@ pub struct AttrState {
     pub recursive: bool,
 }
 
+pub(crate) struct ChecksumDialog {
+    result: Option<Result<crate::checksum::Report, &'static str>>,
+    receiver: Receiver<crate::checksum::Report>,
+    cancel: Arc<AtomicBool>,
+    only_errors: bool,
+}
+
+impl Drop for ChecksumDialog {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 pub enum Dialog {
     Message { title: String, text: String, error: bool },
+    ChecksumVerification(ChecksumDialog),
     Confirm { title: String, text: String, action: ConfirmAction },
     Input { kind: InputKind, prompt: String, text: String, history: Vec<String>, init: bool },
     Transfer { mv: bool, sources: Vec<Source>, label: String, target: String, src_dir: Option<PathBuf>, init: bool },
@@ -94,6 +111,19 @@ const ATTR_BITS: [(u32, &str); 4] = [
 impl Dialog {
     pub fn input(kind: InputKind, prompt: &str, text: String, history: Vec<String>) -> Dialog {
         Dialog::Input { kind, prompt: prompt.to_string(), text, history, init: true }
+    }
+
+    pub(crate) fn verify_checksums(paths: Vec<PathBuf>, ctx: Context) -> Self {
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        std::thread::spawn(move || {
+            if let Some(report) = crate::checksum::verify(&paths, &flag) {
+                let _ = sender.send(report);
+            }
+            ctx.request_repaint();
+        });
+        Self::ChecksumVerification(ChecksumDialog { result: None, receiver, cancel, only_errors: false })
     }
 
     pub fn attributes(paths: Vec<PathBuf>) -> Dialog {
@@ -263,6 +293,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             });
             !(r || esc)
         }
+        Dialog::ChecksumVerification(state) => checksum_dialog(ctx, &pal, state),
         Dialog::Confirm { title, text, action } => {
             let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
             let title = if can_recycle && ctx.input(|i| i.modifiers.shift_only()) { "Permanently delete" } else { title.as_str() };
@@ -669,6 +700,59 @@ pub fn draw(app: &mut App, ctx: &Context) {
     if keep && app.dialog.is_none() {
         app.dialog = Some(dialog);
     }
+}
+
+fn checksum_dialog(ctx: &Context, pal: &Palette, state: &mut ChecksumDialog) -> bool {
+    use crate::checksum::Status;
+
+    if state.result.is_none() {
+        state.result = match state.receiver.try_recv() {
+            Ok(report) => Some(Ok(report)),
+            Err(TryRecvError::Disconnected) => Some(Err("Verification stopped before producing a report.")),
+            Err(TryRecvError::Empty) => None,
+        };
+    }
+    let width = (ctx.content_rect().width() - 48.0).clamp(240.0, 520.0);
+    let (close, esc) = modal(ctx, "dlg-checksum", "Verify SHA-256 checksums", pal, width, |ui| {
+        let report = match &state.result {
+            None => {
+                ui.label("Verifying checksums…");
+                return clicked_button(ui, &["Cancel"], Some(0)).is_some();
+            }
+            Some(Err(message)) => {
+                ui.colored_label(pal.error, *message);
+                return buttons(ui, &["Close"], Some(0)).is_some();
+            }
+            Some(Ok(report)) => report,
+        };
+        ui.label(format!("Errors: {}", report.errors()));
+        ui.label(format!("OK: {}   Not found: {}   Read errors: {}   Wrong checksums: {}   Invalid entries: {}",
+            report.ok, report.missing, report.read_errors, report.mismatches, report.invalid));
+        ui.separator();
+        ui.checkbox(&mut state.only_errors, "Only errors");
+        let height = (ctx.content_rect().height() - 200.0).clamp(72.0, 340.0);
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            ui.set_min_height(height);
+            if state.only_errors && report.errors() == 0 {
+                ui.label("No errors.");
+            }
+            for manifest in &report.manifests {
+                if state.only_errors && manifest.rows.iter().all(|(status, _)| *status == Status::Ok) {
+                    continue;
+                }
+                ui.label(RichText::new(&manifest.title).strong());
+                for (status, text) in &manifest.rows {
+                    if !state.only_errors || *status != Status::Ok {
+                        let color = if *status == Status::Ok { pal.text } else { pal.error };
+                        ui.colored_label(color, format!("{}: {text}", status.label()));
+                    }
+                }
+                ui.add_space(6.0);
+            }
+        });
+        buttons(ui, &["Close"], Some(0)).is_some()
+    });
+    !(close || esc)
 }
 
 fn finish_input(app: &mut App, kind: InputKind, value: String) {
