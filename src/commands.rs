@@ -103,6 +103,7 @@ pub enum Cmd {
     MkDir,
     Delete,
     DeleteNow,
+    RecycleBinMenu(egui::Pos2),
     Pack,
     Unpack,
     TestArchive,

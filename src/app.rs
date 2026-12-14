@@ -1937,6 +1937,14 @@ impl App {
                 self.dialog = Some(Dialog::input(InputKind::MkDir, "New folder (directory):", String::new(), Vec::new()));
             }
             Delete | DeleteNow => self.delete_dialog(cmd == DeleteNow),
+            RecycleBinMenu(at) => {
+                if let Some(hwnd) = self.hwnd {
+                    let client = ((at.x * self.ppp) as i32, (at.y * self.ppp) as i32);
+                    if let Err(e) = win::shell_recycle_bin_menu(hwnd, client, win::shift_down()) {
+                        self.toast(format!("Recycle Bin menu: {e}"));
+                    }
+                }
+            }
             Pack => self.pack_dialog(),
             Unpack => self.unpack_dialog(),
             TestArchive => self.test_archives(),

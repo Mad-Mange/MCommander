@@ -30,8 +30,9 @@ use windows::Win32::UI::Shell::{
     SHGetFileInfoW, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN,
-    WM_KEYUP, WM_MEASUREITEM, WM_MENUCHAR, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
+    WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_MEASUREITEM, WM_MENUCHAR, WM_SYSCHAR,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::core::PCWSTR;
 
@@ -964,21 +965,41 @@ pub fn drag_files_out(hwnd: HWND, paths: &[PathBuf]) -> Result<u32, String> {
 /// `client_pt` is in physical pixels relative to the window's client area;
 /// `None` uses the mouse position.
 pub fn shell_context_menu(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
-    use windows::Win32::UI::Shell::IContextMenu;
+    use windows::Win32::UI::Shell::{CMF_CANRENAME, IContextMenu};
     if paths.is_empty() {
         return Ok(MenuOutcome::Cancelled);
     }
     with_shell_items(paths, |folder, children| unsafe {
         let cm: IContextMenu = folder.GetUIObjectOf(hwnd, children, None)?;
-        track_shell_menu(hwnd, &cm, client_pt, extended)
+        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN)
     })
 }
 
 /// Shows Explorer's menu for the empty area of a folder (View, Paste,
 /// New > Folder / Text Document / ..., Properties and what other programs add).
 pub fn shell_background_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
+    use windows::Win32::UI::Shell::CMF_CANRENAME;
     let cm = folder_background_menu(hwnd, dir)?;
-    unsafe { track_shell_menu(hwnd, &cm, client_pt, extended) }.map_err(|e| e.message())
+    unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN) }.map_err(|e| e.message())
+}
+
+/// Shows the Windows Recycle Bin menu above the Delete button.
+pub fn shell_recycle_bin_menu(hwnd: HWND, client_pt: (i32, i32), extended: bool) -> Result<(), String> {
+    let cm = recycle_bin_menu(hwnd).map_err(|e| e.message())?;
+    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN) }.map(|_| ()).map_err(|e| e.message())
+}
+
+fn recycle_bin_menu(hwnd: HWND) -> windows::core::Result<windows::Win32::UI::Shell::IContextMenu> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_RecycleBinFolder, IShellFolder, SHBindToParent, SHGetKnownFolderIDList};
+    unsafe {
+        let pidl = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None)?;
+        let mut child = std::ptr::null_mut();
+        let result = SHBindToParent::<IShellFolder>(pidl, Some(&mut child))
+            .and_then(|parent| parent.GetUIObjectOf(hwnd, &[child.cast_const()], None));
+        CoTaskMemFree(Some(pidl.cast()));
+        result
+    }
 }
 
 /// The background context menu of `dir`, from the folder's own view object.
@@ -998,23 +1019,29 @@ fn folder_background_menu(hwnd: HWND, dir: &Path) -> Result<windows::Win32::UI::
     }
 }
 
+fn shell_menu_flags(extended: bool) -> u32 {
+    use windows::Win32::UI::Shell::{CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL};
+    CMF_NORMAL | CMF_EXPLORE | if extended { CMF_EXTENDEDVERBS } else { 0 }
+}
+
 /// Fills a popup menu from `cm`, tracks it at `client_pt` (or the mouse) and
 /// runs the chosen command.
-unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextMenu, client_pt: Option<(i32, i32)>, extended: bool) -> windows::core::Result<MenuOutcome> {
+unsafe fn track_shell_menu(
+    hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextMenu, client_pt: Option<(i32, i32)>, flags: u32, alignment: TRACK_POPUP_MENU_FLAGS,
+) -> windows::core::Result<MenuOutcome> {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::Shell::{
-        CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+        CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
         GCS_VERBW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+        CreatePopupMenu, GetCursorPos, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     };
-    use windows::core::{PCSTR, PSTR};
+    use windows::core::{Owned, PCSTR, PSTR};
     const CMIC_MASK_UNICODE: u32 = 0x4000;
     unsafe {
-        let menu = CreatePopupMenu()?;
-        let flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME | if extended { CMF_EXTENDEDVERBS } else { 0 };
-        cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags).ok()?;
+        let menu = Owned::new(CreatePopupMenu()?);
+        cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, flags).ok()?;
         let mut pt = POINT::default();
         match client_pt {
             Some((x, y)) => {
@@ -1027,7 +1054,7 @@ unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextM
         // the window procedure forwards while this menu is open.
         ACTIVE_MENU.with(|m| *m.borrow_mut() = Some(cm.clone()));
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
+        let cmd = TrackPopupMenuEx(*menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment).0, pt.x, pt.y, hwnd, None).0;
         ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
         let outcome = if cmd > 0 {
             let id = (cmd - 1) as usize;
@@ -1055,7 +1082,6 @@ unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextM
         } else {
             MenuOutcome::Cancelled
         };
-        let _ = DestroyMenu(menu);
         Ok(outcome)
     }
 }
@@ -1177,6 +1203,29 @@ mod tests {
         .unwrap();
         assert!(ok, "shell data object should offer CF_HDROP");
         assert!(with_shell_items(&[], |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn windows_recycle_bin_menu_offers_properties() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        use windows::Win32::UI::Shell::GCS_VERBW;
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, GetMenuItemCount, GetMenuItemID};
+        use windows::core::{Owned, PSTR};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let cm = recycle_bin_menu(HWND::default()).unwrap();
+            let menu = Owned::new(CreatePopupMenu().unwrap());
+            cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, shell_menu_flags(false)).ok().unwrap();
+            let has_properties = (0..GetMenuItemCount(Some(*menu))).any(|index| {
+                let id = GetMenuItemID(*menu, index);
+                let mut verb = [0u16; 64];
+                id != 0 && id != u32::MAX
+                    && cm.GetCommandString(id as usize - 1, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok()
+                    && String::from_utf16_lossy(&verb).trim_end_matches('\0').eq_ignore_ascii_case("properties")
+            });
+            assert!(has_properties, "The Windows Recycle Bin menu should expose the Properties command");
+        }
     }
 
     #[test]

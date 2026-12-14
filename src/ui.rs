@@ -245,7 +245,9 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
             ui.painter().vline(r.left(), r.y_range().shrink(4.0), Stroke::new(1.0, pal.border));
         }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(app), pal.text);
-        if resp.clicked() {
+        if resp.secondary_clicked() && matches!(cmd, Cmd::Delete | Cmd::DeleteNow) {
+            app.pending.push(Cmd::RecycleBinMenu(r.left_top()));
+        } else if resp.clicked() {
             app.pending.push(cmd);
         }
     }
@@ -2033,6 +2035,40 @@ mod tests {
 
     fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    #[test]
+    fn delete_button_routes_right_click_to_the_recycle_bin_menu() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let render = |app: &mut App, modifiers, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 24.0))),
+                events: std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| fkey_bar(app, ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        for (modifiers, label, delete) in [
+            (Modifiers::NONE, "F8 Delete", Cmd::Delete),
+            (Modifiers::SHIFT, "Shift+F8 Delete!", Cmd::DeleteNow),
+        ] {
+            let frame = render(&mut app, modifiers, vec![]);
+            let pos = dialog_label(&frame, label);
+            let click = |app: &mut App, button| {
+                for pressed in [true, false] {
+                    render(app, modifiers, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers }]);
+                }
+                std::mem::take(&mut app.pending)
+            };
+            assert!(matches!(click(&mut app, PointerButton::Secondary).as_slice(), [Cmd::RecycleBinMenu(at)] if at.x < pos.x && at.y < pos.y));
+            assert_eq!(click(&mut app, PointerButton::Primary), [delete]);
+        }
     }
 
     fn timed_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
