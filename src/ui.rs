@@ -812,6 +812,10 @@ fn entry_name(e: &FileEntry, dir_brackets: bool) -> String {
     if e.is_dir && dir_brackets { format!("[{name}]") } else { name.to_string() }
 }
 
+fn entry_size_text(entry: &FileEntry) -> String {
+    if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() } else { format::thousands(entry.effective_size()) }
+}
+
 #[derive(Clone, Copy)]
 struct BriefColumnWidth {
     key: egui::Id,
@@ -1197,15 +1201,7 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         name_painter.galley(pos2(name_x, row_rect.center().y - galley.size().y / 2.0), galley, color);
         if view == ViewMode::Full {
             let mut x = list_rect.left() + cols[0] + cols[1];
-            let size_text = if e.is_dir {
-                match e.dir_size {
-                    Some(s) => format::thousands(s),
-                    None => "<DIR>".into(),
-                }
-            } else {
-                format::thousands(e.size)
-            };
-            painter.text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER, size_text, fnt.clone(), color);
+            painter.text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER, entry_size_text(&e), fnt.clone(), color);
             x += cols[2];
             if let Some(t) = e.modified {
                 painter.with_clip_rect(Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[3], rh))).text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, format::datetime(t), fnt.clone(), color);
@@ -1574,24 +1570,62 @@ fn scroll_arrow_step(ui: &Ui, response: &egui::Response, can_step: bool) -> bool
     step && can_step
 }
 
-fn status_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
-    let pal = app.pal.clone();
-    let s = app.tab(side).stats();
-    let mut text = format!(
-        "{} / {} in {} / {} file(s), {} / {} dir(s)",
-        format::kilo(s.sel_bytes),
-        format::kilo(s.total_bytes),
-        s.sel_files,
-        s.total_files,
-        s.sel_dirs,
-        s.total_dirs
-    );
-    let bg_jobs = app.jobs.iter().filter(|j| j.background).count();
-    if bg_jobs > 0 && side == Side::Right {
-        text.push_str(&format!("   [{bg_jobs} background job(s)]"));
+fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
+    let pal = &app.pal;
+    let tab = app.tab(side);
+    let s = tab.stats();
+    let entry = tab.cursor_entry().filter(|entry| {
+        tab.view == ViewMode::Brief && (!app.quick_view || side == app.active)
+            && s.sel_files == 0 && s.sel_dirs == 0 && !entry.is_parent
+    });
+    let (name, mut text) = if let Some(entry) = entry {
+        let (stem, ext) = format::split_ext(&entry.name, entry.is_dir);
+        let name = if entry.is_dir { entry_name(entry, app.cfg.dir_brackets) } else { stem.to_owned() };
+        let size = entry_size_text(entry);
+        let date = entry.modified.map(format::datetime).unwrap_or_default();
+        let attrs = entry.attr_text();
+        let mut details = String::new();
+        for field in [ext, &size, &date, &attrs].into_iter().filter(|field| !field.is_empty()) {
+            if !details.is_empty() {
+                details.push_str("   ");
+            }
+            details.push_str(field);
+        }
+        (Some(name), details)
+    } else {
+        (None, format!(
+            "{} / {} in {} / {} file(s), {} / {} dir(s)",
+            format::kilo(s.sel_bytes),
+            format::kilo(s.total_bytes),
+            s.sel_files,
+            s.total_files,
+            s.sel_dirs,
+            s.total_dirs
+        ))
+    };
+    if side == Side::Right {
+        let bg_jobs = app.jobs.iter().filter(|j| j.background).count();
+        if bg_jobs > 0 {
+            text.push_str(&format!("   [{bg_jobs} background job(s)]"));
+        }
     }
     ui.painter().rect(rect, 0.0, pal.face, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-    ui.painter().with_clip_rect(rect.shrink(1.0)).text(pos2(rect.left() + 4.0, rect.center().y), Align2::LEFT_CENTER, text, font(app), pal.text);
+    let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
+    let font = font(app);
+    let left = rect.left() + 4.0;
+    let y = rect.center().y;
+    if let Some(name) = name {
+        let details = painter.layout_no_wrap(text, font.clone(), pal.text);
+        let details_x = (rect.right() - 4.0 - details.size().x).max(left);
+        let name_width = details_x - left - 8.0;
+        if name_width > 0.0 {
+            let galley = painter.layout_job(brief_name_job(name, &font, name_width));
+            painter.galley(pos2(left, y - galley.size().y / 2.0), galley, pal.text);
+        }
+        painter.galley(pos2(details_x, y - details.size().y / 2.0), details, pal.text);
+    } else {
+        painter.text(pos2(left, y), Align2::LEFT_CENTER, text, font, pal.text);
+    }
 }
 
 // ---- quick view ---------------------------------------------------------------------------
@@ -2943,6 +2977,45 @@ mod tests {
         assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
         app.exec(&ctx, Cmd::Full);
         assert_eq!(app.tab(Side::Left).sort.column, SortColumn::Size);
+    }
+
+    #[test]
+    fn brief_status_shows_the_cursor_entry_until_files_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), vec![0; 12_345]).unwrap();
+        std::fs::write(dir.path().join("beta.bin"), [0; 64]).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        let index = app.atab().index_of("alpha.txt").unwrap();
+        app.atab_mut().set_cursor(index);
+        let status_text = |app: &App, frame: &egui::FullOutput| {
+            let list = app.list_rects[Side::Left.index()];
+            let footer = Rect::from_min_size(list.left_bottom() + vec2(0.0, 2.0), vec2(list.width(), STATUS_H));
+            painted_text(frame, footer).map(|(shape, _)| shape.galley.text().to_owned()).collect::<Vec<_>>()
+        };
+
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let alpha = app.atab().cursor_entry().unwrap();
+        let date = format::datetime(alpha.modified.unwrap());
+        assert_eq!(status_text(&app, &frame), ["alpha".to_owned(), format!("txt   12 345   {date}   {}", alpha.attr_text())]);
+
+        draw_frame(&mut app, &ctx, vec![egui::Event::Key {
+            key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "beta.bin");
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let texts = status_text(&app, &frame);
+        assert_eq!(texts[0], "beta");
+        assert!(texts[1].starts_with("bin   64   "));
+
+        app.atab_mut().toggle(index);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(status_text(&app, &frame)[0].contains("1 / 2 file(s)"));
+
+        app.atab_mut().toggle(index);
+        app.atab_mut().view = ViewMode::Full;
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(status_text(&app, &frame)[0].contains("0 / 2 file(s)"));
     }
 
     #[test]
