@@ -2696,6 +2696,25 @@ impl App {
         self.open_popup_with_placement(items, PopupPlacement::Point(pos), 0);
     }
 
+    pub(crate) fn open_view_mode_menu(&mut self, side: Side, pos: Pos2) {
+        self.active = side;
+        let mut selected = 0;
+        let items = [("Brief", Cmd::Brief), ("Full", Cmd::Full), ("Thumbnail View", Cmd::Thumbnails)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, cmd))| {
+                let mark = if crate::ui::checked(self, &cmd) == Some(true) {
+                    selected = i;
+                    "\u{2714}"
+                } else {
+                    "\u{2003}"
+                };
+                PopupItem { label: format!("{mark}  {name}"), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(), cmd: Some(cmd) }
+            })
+            .collect();
+        self.open_popup_with_placement(items, PopupPlacement::Point(pos), selected);
+    }
+
     fn open_popup_with_placement(&mut self, items: Vec<PopupItem>, placement: PopupPlacement, sel: usize) {
         if items.is_empty() {
             return;

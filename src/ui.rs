@@ -375,13 +375,8 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if app.quick_view && side != app.active {
         quick_view(app, ui, body);
     } else {
-        let view = app.tab(side).view;
-        let list_top = if matches!(view, ViewMode::Full | ViewMode::Brief) {
-            column_header(app, ui, Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H)), side);
-            body.top() + COLHDR_H
-        } else {
-            body.top()
-        };
+        column_header(app, ui, Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H)), side);
+        let list_top = body.top() + COLHDR_H;
         file_list(app, ui, Rect::from_min_max(pos2(body.left(), list_top), body.max), side);
     }
     if app.cfg.show_status {
@@ -796,7 +791,9 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         let tx = if right_aligned { r.right() - 4.0 } else { r.left() + 4.0 };
         painter.with_clip_rect(r.intersect(rect)).text(pos2(tx, r.center().y), align, label, font(app), pal.text);
         painter.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, pal.col_sep));
-        if resp.clicked() {
+        if resp.secondary_clicked() {
+            app.open_view_mode_menu(side, resp.interact_pointer_pos().unwrap_or(r.center()));
+        } else if resp.clicked() {
             app.active = side;
             app.pending.push(Cmd::SortBy(column));
         }
@@ -3189,6 +3186,62 @@ mod tests {
         assert!(app.popup.is_some());
         assert!(app.rename.is_none());
         assert!(app.mouse_rename.is_none());
+    }
+
+    #[test]
+    fn panel_header_menu_switches_only_the_clicked_panels_view() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.tab_mut(Side::Right).view = ViewMode::Brief;
+        app.active = Side::Right;
+        draw_frame(&mut app, &ctx, vec![]);
+        let sort = app.tab(Side::Left).sort;
+        let right_click = |app: &mut App, pos| {
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        let header_at = |app: &App| app.list_rects[Side::Left.index()].left_top() + vec2(25.0, -COLHDR_H * 0.5);
+        let choose_next = |app: &mut App| {
+            draw_frame(app, &ctx, dialog_key(Key::ArrowDown));
+            draw_frame(app, &ctx, dialog_key(Key::Enter));
+            assert!(app.popup.is_none());
+            draw_frame(app, &ctx, vec![]);
+        };
+
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, 0);
+        assert_eq!(popup.items.iter().map(|item| item.detail.as_str()).collect::<Vec<_>>(), ["Ctrl+F1", "Ctrl+F2", "Ctrl+Shift+F1"]);
+        assert_eq!(popup.items[0].label, "\u{2714}  Brief");
+        assert_eq!(popup.items[1].label.trim(), "Full");
+        assert_eq!(popup.items[2].label.trim(), "Thumbnail View");
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.tab(Side::Left).sort, sort);
+        choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Full);
+
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, 1);
+        assert_eq!(popup.items[1].label, "\u{2714}  Full");
+        choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Thumbs);
+
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, 2);
+        assert_eq!(popup.items[2].label, "\u{2714}  Thumbnail View");
+        choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
+        assert_eq!(app.tab(Side::Right).view, ViewMode::Brief);
     }
 
     #[test]
