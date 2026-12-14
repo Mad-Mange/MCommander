@@ -734,7 +734,7 @@ impl Viewer {
         if max_top == 0 {
             return rect;
         }
-        let track = Rect::from_min_max(pos2(rect.right() - 12.0, rect.top()), rect.max);
+        let track = Rect::from_min_max(pos2(rect.right() - crate::ui::COMPACT_SCROLL_W, rect.top()), rect.max);
         let id = egui::Id::unique(("lister-scroll", self.id));
         if let Some(top) = crate::ui::scroll_track(ui, pal, id, track, total, rows, true, self.top) {
             self.top = top;

@@ -17,6 +17,7 @@ const COLHDR_H: f32 = 19.0;
 const STATUS_H: f32 = 19.0;
 const MIDBAR_W: f32 = 36.0;
 const SCROLL_W: f32 = 16.0;
+pub(crate) const COMPACT_SCROLL_W: f32 = 12.0;
 const BRIEF_MIN_COLUMN_W: f32 = 190.0;
 const FILE_MIN_ROW_H: f32 = 22.0;
 const FILE_ICON_W: f32 = 16.0;

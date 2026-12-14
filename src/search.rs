@@ -125,6 +125,7 @@ pub struct SearchWindow {
     saved_start: String,
     running: Option<Running>,
     results: Vec<PathBuf>,
+    first_result: usize,
     selected: usize,
     status: String,
     history: Vec<String>,
@@ -152,6 +153,7 @@ impl SearchWindow {
             saved_start: String::new(),
             running: None,
             results: Vec::new(),
+            first_result: 0,
             selected: 0,
             status: String::new(),
             history,
@@ -172,6 +174,7 @@ impl SearchWindow {
             r.cancel.store(true, Ordering::Relaxed);
         }
         self.results.clear();
+        self.first_result = 0;
         self.selected = 0;
         if self.use_everything && self.pattern.trim().is_empty() {
             self.status = "Type something to search for.".into();
@@ -379,38 +382,12 @@ impl SearchWindow {
                 });
                 ui.label(RichText::new(&self.status).weak());
                 ui.add_space(4.0);
-                // Results.
-                let row_h = 18.0;
-                egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
-                    ui.set_min_height(ui.available_height());
-                    // The button background used by solid scrollbars nearly matches the track.
-                    ui.spacing_mut().scroll.foreground_color = true;
-                    egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, self.results.len(), |ui, range| {
-                        for i in range {
-                            let text = self.results[i].to_string_lossy().into_owned();
-                            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
-                            let v = ui.visuals();
-                            let (fill, color) = if i == self.selected {
-                                (Some(v.selection.bg_fill), v.selection.stroke.color)
-                            } else if resp.hovered() {
-                                (Some(v.widgets.hovered.bg_fill), v.text_color())
-                            } else {
-                                (None, v.text_color())
-                            };
-                            if let Some(f) = fill {
-                                ui.painter().rect_filled(rect, 0.0, f);
-                            }
-                            let font = egui::TextStyle::Body.resolve(ui.style());
-                            ui.painter().with_clip_rect(rect).text(rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, text, font, color);
-                            if resp.clicked() {
-                                self.selected = i;
-                            }
-                            if resp.double_clicked() || (resp.has_focus() && crate::dialogs::enter(ui)) {
-                                action = SearchAction::GoTo(self.results[i].clone());
-                            }
-                        }
-                    });
-                });
+                let keys_active = !ctx.text_edit_focused() && !enter_in_pattern;
+                let result = egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border))
+                    .show(ui, |ui| self.draw_results(ui, pal, keys_active)).inner;
+                if !matches!(result, SearchAction::None) {
+                    action = result;
+                }
                 if !primary_clicked && !enter_in_pattern && matches!(action, SearchAction::None)
                     && self.running.is_none() && crate::dialogs::default_enter(ui)
                 {
@@ -421,12 +398,6 @@ impl SearchWindow {
             // must not also open the first result.
             if !ctx.text_edit_focused() && !self.results.is_empty() && !enter_in_pattern {
                 ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowDown) {
-                        self.selected = (self.selected + 1).min(self.results.len() - 1);
-                    }
-                    if i.key_pressed(Key::ArrowUp) {
-                        self.selected = self.selected.saturating_sub(1);
-                    }
                     if i.key_pressed(Key::F3) {
                         action = SearchAction::View(self.results[self.selected].clone());
                     }
@@ -440,6 +411,77 @@ impl SearchWindow {
                 self.act(&ctx, action);
             }
         }
+    }
+
+    fn draw_results(&mut self, ui: &mut egui::Ui, pal: &Palette, keys_active: bool) -> SearchAction {
+        let row_h = 18.0;
+        let gap = ui.spacing().item_spacing.y;
+        let row_step = row_h + gap;
+        let (viewport, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let total = self.results.len();
+        if total == 0 || !viewport.is_positive() {
+            return SearchAction::None;
+        }
+
+        let visible = ((viewport.height() + gap) / row_step).floor().max(1.0) as usize;
+        let max_top = total.saturating_sub(visible);
+        self.first_result = self.first_result.min(max_top);
+        let row_id = |index| egui::Id::unique(("find-result", self.id, index));
+        if keys_active {
+            let step = ui.input(|i| i.key_pressed(Key::ArrowDown) as isize - i.key_pressed(Key::ArrowUp) as isize);
+            if step != 0 {
+                self.selected = self.selected.saturating_add_signed(step).min(total - 1);
+                self.first_result = self.first_result.clamp((self.selected + 1).saturating_sub(visible), self.selected);
+                ui.memory_mut(|m| m.request_focus(row_id(self.selected)));
+            }
+        }
+        if ui.rect_contains_pointer(viewport) {
+            let lines = crate::ui::wheel_lines(ui, row_step, visible);
+            self.first_result = self.first_result.saturating_add_signed(lines.saturating_neg()).min(max_top);
+        }
+
+        let mut list = viewport;
+        if max_top > 0 {
+            list.max.x -= crate::ui::COMPACT_SCROLL_W;
+            let track = egui::Rect::from_min_max(egui::pos2(list.right(), viewport.top()), viewport.max);
+            let id = egui::Id::unique(("find-results-scroll", self.id));
+            if let Some(top) = crate::ui::scroll_track(ui, pal, id, track, total, visible, true, self.first_result) {
+                self.first_result = top;
+            }
+        }
+
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let mut action = SearchAction::None;
+        for i in self.first_result..(self.first_result + visible + 1).min(total) {
+            let y = list.top() + (i - self.first_result) as f32 * row_step;
+            let row = egui::Rect::from_min_size(egui::pos2(list.left(), y), egui::vec2(list.width(), row_h));
+            let visible_row = row.intersect(list);
+            if !visible_row.is_positive() {
+                break;
+            }
+            let resp = ui.interact(visible_row, row_id(i), egui::Sense::click());
+            if resp.clicked() {
+                self.selected = i;
+            }
+            let v = ui.visuals();
+            let (fill, color) = if i == self.selected {
+                (Some(v.selection.bg_fill), v.selection.stroke.color)
+            } else if resp.hovered() {
+                (Some(v.widgets.hovered.bg_fill), v.text_color())
+            } else {
+                (None, v.text_color())
+            };
+            let painter = ui.painter().with_clip_rect(visible_row);
+            if let Some(fill) = fill {
+                painter.rect_filled(row, 0.0, fill);
+            }
+            painter.text(row.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER,
+                self.results[i].to_string_lossy(), font.clone(), color);
+            if resp.double_clicked() || (keys_active && resp.has_focus() && crate::dialogs::enter(ui)) {
+                action = SearchAction::GoTo(self.results[i].clone());
+            }
+        }
+        action
     }
 
     fn cancel(&mut self) {
@@ -726,39 +768,96 @@ impl TextMatcher {
 mod tests {
     use super::*;
 
-    #[test]
-    fn overflowing_search_results_have_a_contrasting_scroll_thumb() {
-        for pal in [Palette::light(), Palette::dark()] {
-            let ctx = egui::Context::default();
-            ctx.set_visuals(pal.visuals());
-            crate::app::setup_font_style(&ctx, 14.0);
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 620.0));
-            let mut search = SearchWindow::new(PathBuf::from(r"C:\results"), Vec::new(), pal.clone());
-            let long_path = "long-folder\\".repeat(16);
-            let mut time = 0.0;
-            let mut render = |count| {
-                search.results = (0..count).map(|i| PathBuf::from(format!(r"C:\{long_path}{i}.txt"))).collect();
-                let mut thumb = None;
-                for _ in 0..3 {
-                    time += 0.2;
-                    let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
-                    let mut frame = ctx.run_ui(input, |ui| search.ui(ui));
-                    frame.textures_delta.clear();
-                    thumb = frame.shapes.iter().find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Rect(shape) if shape.fill == pal.text && shape.rect.width() <= 6.0
-                            && shape.rect.right() > screen.right() - 24.0 && shape.rect.top() > screen.top() + 120.0 =>
-                        {
-                            Some(shape.rect.intersect(clipped.clip_rect))
-                        }
-                        _ => None,
-                    });
-                }
-                thumb
-            };
+    fn results_frame(search: &mut SearchWindow, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 620.0));
+        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| search.ui(ui));
+        frame.textures_delta.clear();
+        frame
+    }
 
-            assert!(render(1).is_none());
-            assert!(render(262).is_some_and(|rect| rect.is_positive()), "visible thumb in dark={}", pal.dark);
+    fn scroll_rect(frame: &egui::FullOutput, color: egui::Color32) -> Option<egui::Rect> {
+        frame.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Rect(shape) if shape.fill == color
+                && shape.rect.width() <= crate::ui::COMPACT_SCROLL_W && shape.rect.right() > 750.0 =>
+            {
+                Some(shape.rect.intersect(clipped.clip_rect))
+            }
+            _ => None,
+        }).filter(|rect| rect.is_positive()).max_by(|a, b| a.height().total_cmp(&b.height()))
+    }
+
+    fn search_with_results(pal: &Palette) -> (SearchWindow, egui::Context) {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(pal.visuals());
+        crate::app::setup_font_style(&ctx, 14.0);
+        let mut search = SearchWindow::new(PathBuf::from(r"C:\results"), Vec::new(), pal.clone());
+        search.focus_pattern = false;
+        let long_path = "long-folder\\".repeat(16);
+        search.results = (0..262).map(|i| PathBuf::from(format!(r"C:\{long_path}{i}.txt"))).collect();
+        // The form's grid measures its columns on the first frame.
+        results_frame(&mut search, &ctx, vec![]);
+        (search, ctx)
+    }
+
+    #[test]
+    fn overflowing_search_results_use_the_shared_scrollbar_in_both_themes() {
+        for pal in [Palette::light(), Palette::dark()] {
+            let (mut search, ctx) = search_with_results(&pal);
+            let idle = results_frame(&mut search, &ctx, vec![]);
+            let track = scroll_rect(&idle, pal.scrollbar_track).unwrap();
+            let thin = scroll_rect(&idle, pal.scrollbar_thumb).unwrap();
+            assert!(thin.is_positive());
+
+            let hover = results_frame(&mut search, &ctx, vec![egui::Event::PointerMoved(track.center())]);
+            assert!(scroll_rect(&hover, pal.text_dim).unwrap().width() > thin.width());
+            let arrows = hover.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Path(path)
+                if path.fill == pal.text_dim && track.contains(path.visual_bounding_rect().center()))).count();
+            let arrow_bounds: Vec<_> = hover.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Path(path) if path.fill == pal.text_dim => Some((path.visual_bounding_rect(), s.clip_rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(arrows, 2, "track {track:?}, arrows {arrow_bounds:?}");
+
+            search.results.truncate(1);
+            let short = results_frame(&mut search, &ctx, vec![]);
+            assert!(scroll_rect(&short, pal.scrollbar_track).is_none());
         }
+    }
+
+    #[test]
+    fn search_scrollbar_and_wheel_move_results_without_changing_selection() {
+        use egui::{Event, Modifiers, PointerButton, vec2};
+
+        let pal = Palette::light();
+        let (mut search, ctx) = search_with_results(&pal);
+        let frame = results_frame(&mut search, &ctx, vec![]);
+        let track = scroll_rect(&frame, pal.scrollbar_track).unwrap();
+        let forward = track.center_bottom() - vec2(0.0, crate::ui::COMPACT_SCROLL_W / 2.0);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        results_frame(&mut search, &ctx, vec![Event::PointerMoved(forward), button(forward, true)]);
+        results_frame(&mut search, &ctx, vec![button(forward, false)]);
+        assert_eq!(search.first_result, 1);
+
+        let frame = results_frame(&mut search, &ctx, vec![Event::PointerMoved(track.center() - vec2(25.0, 0.0)), Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(search.first_result, 4);
+        let thumb = scroll_rect(&frame, pal.scrollbar_thumb).unwrap().center();
+        results_frame(&mut search, &ctx, vec![Event::PointerMoved(thumb), button(thumb, true)]);
+        results_frame(&mut search, &ctx, vec![Event::PointerMoved(forward)]);
+        let end = results_frame(&mut search, &ctx, vec![button(forward, false)]);
+        assert_eq!(search.selected, 0);
+        assert!(end.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().ends_with(r"\261.txt"))));
+
+        results_frame(&mut search, &ctx, vec![Event::Key {
+            key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!((search.selected, search.first_result), (1, 1));
+        search.use_everything = true;
+        search.pattern.clear();
+        search.launch_search(&ctx);
+        assert_eq!(search.first_result, 0);
     }
 
     #[test]
