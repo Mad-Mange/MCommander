@@ -383,6 +383,8 @@ impl SearchWindow {
                 let row_h = 18.0;
                 egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
                     ui.set_min_height(ui.available_height());
+                    // The button background used by solid scrollbars nearly matches the track.
+                    ui.spacing_mut().scroll.foreground_color = true;
                     egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, self.results.len(), |ui, range| {
                         for i in range {
                             let text = self.results[i].to_string_lossy().into_owned();
@@ -723,6 +725,41 @@ impl TextMatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflowing_search_results_have_a_contrasting_scroll_thumb() {
+        for pal in [Palette::light(), Palette::dark()] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(pal.visuals());
+            crate::app::setup_font_style(&ctx, 14.0);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 620.0));
+            let mut search = SearchWindow::new(PathBuf::from(r"C:\results"), Vec::new(), pal.clone());
+            let long_path = "long-folder\\".repeat(16);
+            let mut time = 0.0;
+            let mut render = |count| {
+                search.results = (0..count).map(|i| PathBuf::from(format!(r"C:\{long_path}{i}.txt"))).collect();
+                let mut thumb = None;
+                for _ in 0..3 {
+                    time += 0.2;
+                    let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() };
+                    let mut frame = ctx.run_ui(input, |ui| search.ui(ui));
+                    frame.textures_delta.clear();
+                    thumb = frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(shape) if shape.fill == pal.text && shape.rect.width() <= 6.0
+                            && shape.rect.right() > screen.right() - 24.0 && shape.rect.top() > screen.top() + 120.0 =>
+                        {
+                            Some(shape.rect.intersect(clipped.clip_rect))
+                        }
+                        _ => None,
+                    });
+                }
+                thumb
+            };
+
+            assert!(render(1).is_none());
+            assert!(render(262).is_some_and(|rect| rect.is_positive()), "visible thumb in dark={}", pal.dark);
+        }
+    }
 
     #[test]
     fn finds_by_name_and_content() {
