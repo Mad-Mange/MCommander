@@ -432,14 +432,24 @@ pub fn system_to_zip_time(t: SystemTime) -> zip::DateTime {
 /// Builds the destination path for an archive member relative to `base`,
 /// refusing anything that would escape `dest` (zip-slip).
 pub fn safe_join(dest: &Path, rel: &str) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
     let rel = normalize_inner(rel)?;
     let mut out = dest.to_path_buf();
     for part in rel.split('/') {
         let comp = Path::new(part);
-        if comp.components().count() != 1 || !matches!(comp.components().next(), Some(Component::Normal(_))) {
+        if part.contains(['\0', ':', '*', '?']) || part.ends_with(['.', ' '])
+            || comp.components().count() != 1 || !matches!(comp.components().next(), Some(Component::Normal(_))) {
             return None;
         }
         out.push(part);
+        // A junction or symlink below the chosen folder can redirect a privileged write.
+        match std::fs::symlink_metadata(&out) {
+            Ok(meta) if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 => return None,
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
     }
     Some(out)
 }
@@ -631,6 +641,8 @@ mod tests {
         assert!(safe_join(Path::new("c:\\t"), "a/b.txt").is_some());
         assert!(safe_join(Path::new("c:\\t"), "a/../../b.txt").is_none());
         assert!(safe_join(Path::new("c:\\t"), "c:/windows/x").is_none());
+        assert!(safe_join(Path::new("c:\\t"), "file.txt:stream").is_none());
+        assert!(safe_join(Path::new("c:\\t"), "dir/.. /other").is_none());
         assert!(within("a/b", "a"));
         assert!(!within("ab/c", "a"));
         assert!(within("x", ""));

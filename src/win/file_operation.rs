@@ -2,7 +2,7 @@
 
 use super::{pcwstr, wide_path};
 use std::io;
-use std::path::{Component, Path, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_INVALIDARG, ERROR_CANCELLED, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, GetDriveTypeW};
@@ -17,11 +17,18 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HRESULT, PCWSTR};
 
+/// Keep staged data alive until Windows finishes copying and the worker verifies it.
+pub struct ExtractedFile {
+    pub temp: tempfile::TempPath,
+    pub target: PathBuf,
+}
+
 #[derive(Clone, Copy)]
 pub enum Action<'a> {
     CreateDir(&'a Path),
     Copy(&'a Path, &'a Path),
     SaveArchive(&'a Path, &'a Path),
+    Extract(&'a Path, &'a [ExtractedFile]),
     Move(&'a Path, &'a Path),
     Delete(&'a Path, bool),
 }
@@ -75,6 +82,7 @@ impl Action<'_> {
         match self {
             Self::CreateDir(p) | Self::Delete(p, _) => local(p),
             Self::SaveArchive(src, dst) => local(src) && local(dst) && crate::archive::is_archive_name(&dst.to_string_lossy()),
+            Self::Extract(_, files) => !files.is_empty() && files.iter().all(|f| local(&f.temp) && local(&f.target)),
             Self::Copy(src, dst) | Self::Move(src, dst) => local(src) && local(dst),
         }
     }
@@ -84,6 +92,17 @@ impl Action<'_> {
             Self::CreateDir(p) => format!("Create folder:\n{}", p.display()),
             Self::Copy(a, b) => format!("Copy:\n{}\nTo:\n{}", a.display(), b.display()),
             Self::SaveArchive(_, dst) => format!("Save archive:\n{}", dst.display()),
+            Self::Extract(archive, files) => {
+                let mut text = format!("Extract from:\n{}\nTo:", archive.display());
+                for file in files.iter().take(8) {
+                    text.push('\n');
+                    text.push_str(&file.target.to_string_lossy());
+                }
+                if files.len() > 8 {
+                    text.push_str(&format!("\n... and {} more files", files.len() - 8));
+                }
+                text
+            }
             Self::Move(a, b) => format!("Move or rename:\n{}\nTo:\n{}", a.display(), b.display()),
             Self::Delete(p, true) => format!("Move to the recycle bin:\n{}", p.display()),
             Self::Delete(p, false) => format!("Permanently delete:\n{}", p.display()),
@@ -97,7 +116,7 @@ impl Action<'_> {
         } else {
             flags |= FOF_SILENT;
         }
-        if matches!(self, Self::SaveArchive(..)) {
+        if matches!(self, Self::SaveArchive(..) | Self::Extract(..)) {
             flags |= FOF_NOCOPYSECURITYATTRIBS;
         }
         // Never answer overwrite prompts automatically on a privileged retry.
@@ -148,6 +167,14 @@ impl Action<'_> {
             op.SetOperationFlags(self.flags(approved))?;
             match self {
                 Self::Delete(path, _) => op.DeleteItem(&item(path)?, None)?,
+                Self::Extract(_, files) => {
+                    // Queue exact files only. Never hand a user-writable directory to the Shell.
+                    for file in files {
+                        let parent = file.target.parent().ok_or(E_INVALIDARG)?;
+                        let name = wide_path(Path::new(file.target.file_name().ok_or(E_INVALIDARG)?));
+                        op.CopyItem(&item(&file.temp)?, &item(parent)?, pcwstr(&name), None)?;
+                    }
+                }
                 Self::CreateDir(dst) | Self::Copy(_, dst) | Self::SaveArchive(_, dst) | Self::Move(_, dst) => {
                     let parent = dst.parent().ok_or(E_INVALIDARG)?;
                     let name = wide_path(Path::new(dst.file_name().ok_or(E_INVALIDARG)?));
@@ -157,7 +184,7 @@ impl Action<'_> {
                         Self::Copy(src, _) | Self::SaveArchive(src, _) => op.CopyItem(&item(src)?, &item(parent)?, name, None)?,
                         Self::Move(src, _) if src.parent() == Some(parent) => op.RenameItem(&item(src)?, name, None)?,
                         Self::Move(src, _) => op.MoveItem(&item(src)?, &item(parent)?, name, None)?,
-                        Self::Delete(..) => unreachable!(),
+                        Self::Delete(..) | Self::Extract(..) => unreachable!(),
                     }
                 }
             }
@@ -208,6 +235,29 @@ mod tests {
         Action::Delete(&moved, false).perform(0, false).unwrap();
         assert!(!moved.exists());
         assert_eq!(std::fs::read(&source).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn shell_copies_only_the_selected_extracted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("Пример.zip");
+        let dest = dir.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dir.path().join("unrelated.txt"), b"unrelated").unwrap();
+        let mut files = Vec::new();
+        for name in ["Первый файл.txt", "second.bin"] {
+            let (mut out, temp) = crate::archive::temp_output(dir.path()).unwrap();
+            std::io::Write::write_all(&mut out, name.as_bytes()).unwrap();
+            files.push(ExtractedFile { temp, target: dest.join(name) });
+        }
+        let action = Action::Extract(&archive, &files);
+        assert!(action.flags(true).contains(FOFX_SHOWELEVATIONPROMPT));
+        assert!(!action.flags(true).contains(FOF_NOCONFIRMATION));
+        action.perform(0, false).unwrap();
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), files.len());
+        for f in files {
+            assert_eq!(std::fs::read(&f.target).unwrap(), std::fs::read(&f.temp).unwrap());
+        }
     }
 
     #[test]

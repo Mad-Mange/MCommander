@@ -8,7 +8,7 @@ mod remote;
 
 use crate::archive::{self, AddItem, ArchiveIndex};
 use crate::mask::apply_rename_mask;
-use crate::win::file_operation::Action;
+use crate::win::file_operation::{Action, ExtractedFile};
 use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -450,8 +450,8 @@ impl Worker {
                     }
                 }
                 if let Some(idx) = &zip_index {
-                    self.extract(idx, &zip_sources, &dir, &req.mask)?;
-                    if is_move && !self.cancelled() {
+                    let complete = self.extract(idx, &zip_sources, &dir, &req.mask)?;
+                    if is_move && complete && !self.cancelled() {
                         let removed: HashSet<String> = zip_sources
                             .iter()
                             .filter_map(|s| if let Source::Archive { inner, .. } = s { Some(inner.clone()) } else { None })
@@ -640,7 +640,7 @@ impl Worker {
 
     // ---- archives --------------------------------------------------------
 
-    fn extract(&mut self, idx: &ArchiveIndex, sources: &[&Source], dest: &Path, mask: &str) -> R<()> {
+    fn extract(&mut self, idx: &ArchiveIndex, sources: &[&Source], dest: &Path, mask: &str) -> R<bool> {
         // Each selected item with the length of its parent prefix: extracted
         // paths are relative to the folder shown in the panel.
         struct Sel {
@@ -664,14 +664,19 @@ impl Worker {
                 dirs.push(&sel.inner);
             }
             for d in dirs {
-                if let Some(t) = archive::safe_join(dest, &d[sel.base..]) {
-                    let _ = std::fs::create_dir_all(t);
+                if self.cancelled() {
+                    return Err(CANCELLED.into());
                 }
+                let t = archive::safe_join(dest, &d[sel.base..]).ok_or_else(|| format!("Unsafe directory in archive: {d}"))?;
+                self.create_dir(&t)?;
             }
         }
         let shared = self.sh.clone();
         let mut buf = vec![0u8; 256 * 1024];
         let mut cancelled = false;
+        let mut complete = true;
+        let mut staged = Vec::new();
+        let mut denied = None;
         let result = archive::for_each_entry(
             idx,
             &|p| sels.iter().any(|s| archive::within(p, &s.inner)),
@@ -682,12 +687,14 @@ impl Worker {
                     rel = apply_rename_mask(mask, &rel);
                 }
                 let Some(mut target) = archive::safe_join(dest, &rel) else {
+                    complete = false;
                     self.error(format!("Unsafe path in archive skipped: {}", it.path));
                     return Ok(true);
                 };
                 match self.resolve(&target, it.size, it.modified) {
                     Resolution::Write => clear_readonly(&target),
                     Resolution::Skip => {
+                        complete = false;
                         self.skip_file(it.size);
                         return Ok(true);
                     }
@@ -697,8 +704,9 @@ impl Worker {
                         return Ok(false);
                     }
                 }
-                if let Some(parent) = target.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                if let Some(parent) = target.parent() && !parent.is_dir() && let Err(e) = self.create_dir(parent) {
+                    cancelled = e == CANCELLED;
+                    return Err(std::io::Error::other(e));
                 }
                 self.update(|p| {
                     p.current = it.path.clone();
@@ -706,8 +714,22 @@ impl Worker {
                     p.cur_done = 0;
                     p.cur_total = it.size;
                 });
-                let res = (|| -> std::io::Result<()> {
-                    let mut out = std::fs::File::create(&target)?;
+                let mut direct = false;
+                let res = (|| -> std::io::Result<Option<tempfile::TempPath>> {
+                    // A solid archive cannot be rewound. Stage only entries denied at
+                    // the destination and finish decoding before requesting elevation.
+                    let (mut out, tmp) = match std::fs::File::create(&target) {
+                        Ok(out) => {
+                            direct = true;
+                            (out, None)
+                        }
+                        Err(e) if Action::Copy(&std::env::temp_dir(), &target).can_retry(&e) && !target.is_dir() => {
+                            let (out, tmp) = archive::temp_output(&std::env::temp_dir())?;
+                            denied.get_or_insert(e);
+                            (out, Some(tmp))
+                        }
+                        Err(e) => return Err(e),
+                    };
                     let mut done = 0u64;
                     loop {
                         let n = data.read(&mut buf)?;
@@ -727,16 +749,22 @@ impl Worker {
                     if let Some(t) = it.modified {
                         let _ = out.set_modified(t);
                     }
-                    Ok(())
+                    Ok(tmp)
                 })();
                 match res {
-                    Ok(()) => self.update(|p| p.files_done += 1),
+                    Ok(None) => self.update(|p| p.files_done += 1),
+                    Ok(Some(temp)) => staged.push(ExtractedFile { temp, target }),
                     Err(_) if self.cancelled() => {
-                        let _ = std::fs::remove_file(&target);
+                        if direct {
+                            let _ = std::fs::remove_file(&target);
+                        }
                         cancelled = true;
                         return Ok(false);
                     }
-                    Err(e) => self.error(format!("{}: {e}", it.path)),
+                    Err(e) => {
+                        complete = false;
+                        self.error(format!("{}: {e}", target.display()));
+                    }
                 }
                 Ok(true)
             },
@@ -746,9 +774,24 @@ impl Worker {
             return Err(CANCELLED.into());
         }
         result.map_err(|e| format!("{}: {e}", idx.path.display()))?;
-        let names: Vec<String> = sources.iter().map(|s| s.name()).collect();
-        self.update(|p| p.done_sources.extend(names));
-        Ok(())
+        if let Some(e) = denied && !staged.is_empty() {
+            self.retry_denied(Err(e), Action::Extract(&idx.path, &staged))?;
+            for file in &staged {
+                if self.cancelled() {
+                    return Err(CANCELLED.into());
+                }
+                // A skipped Shell overwrite must not remove the source from a ZIP on F6.
+                if compare_files(&file.temp, &file.target).map_err(|e| format!("{}: {e}", file.target.display()))?.is_some() {
+                    return Err(format!("{}: the saved file differs from the extracted file.", file.target.display()));
+                }
+                self.update(|p| p.files_done += 1);
+            }
+        }
+        if complete {
+            let names: Vec<String> = sources.iter().map(|s| s.name()).collect();
+            self.update(|p| p.done_sources.extend(names));
+        }
+        Ok(complete)
     }
 
     /// Progress callback for archive writers: counts files and bytes.
@@ -1327,6 +1370,41 @@ mod tests {
             mask: "*.*".into(),
         });
         assert!(!p.errors.is_empty());
+    }
+
+    #[test]
+    fn incomplete_extraction_does_not_remove_zip_members_on_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = dir.path().join("test.zip");
+        let src = dir.path().join("data.txt");
+        std::fs::write(&src, b"archive contents").unwrap();
+        let add = archive::expand_sources(&[src], "").unwrap();
+        archive::rebuild(&zip, &|_| true, &add, &mut |_, _| true, &AtomicBool::new(false)).unwrap();
+        let original = std::fs::read(&zip).unwrap();
+        let dest = dir.path().join("out");
+        std::fs::create_dir(&dest).unwrap();
+        let existing = dest.join("data.txt");
+        std::fs::write(&existing, b"existing").unwrap();
+        let request = || OpRequest {
+            kind: OpKind::Move,
+            sources: vec![Source::Archive { archive: zip.clone(), inner: "data.txt".into(), is_dir: false }],
+            dest: Some(Dest::Dir(dest.clone())),
+            mask: "*.*".into(),
+        };
+        for decision in [Decision::Skip, Decision::Cancel] {
+            let p = run_with_conflict(request(), decision);
+            assert_eq!(p.cancelled, decision == Decision::Cancel);
+            assert!(p.done_sources.is_empty());
+            assert_eq!(std::fs::read(&existing).unwrap(), b"existing");
+            assert_eq!(std::fs::read(&zip).unwrap(), original);
+        }
+        // A sharing violation must not request elevation or discard the ZIP entry.
+        use std::os::windows::fs::OpenOptionsExt;
+        let _lock = std::fs::File::options().read(true).share_mode(0).open(&existing).unwrap();
+        let p = run(request());
+        assert!(!p.errors.is_empty());
+        assert!(p.done_sources.is_empty());
+        assert_eq!(std::fs::read(&zip).unwrap(), original);
     }
 
     #[test]
