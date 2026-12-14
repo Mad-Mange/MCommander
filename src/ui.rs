@@ -1469,7 +1469,7 @@ fn scrollbar(app: &mut App, ui: &mut Ui, track: Rect, side: Side, total: usize, 
 }
 
 /// A scroll bar in `track` for `total` steps of which `visible` fit, at
-/// `pos`; returns the new position while it is clicked or dragged.
+/// `pos`; returns the new position on a click, drag, or arrow repeat.
 #[allow(clippy::too_many_arguments)]
 pub fn scroll_track(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, track: Rect, total: usize, visible: usize, vertical: bool, pos: usize) -> Option<usize> {
     ui.painter().rect_filled(track, 0.0, pal.scrollbar_track);
@@ -1477,14 +1477,24 @@ pub fn scroll_track(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, trac
         return None;
     }
     let len = if vertical { track.height() } else { track.width() };
-    let thumb_len = (len * visible as f32 / total as f32).max(20.0).min(len);
-    let travel = len - thumb_len;
+    let breadth = if vertical { track.width() } else { track.height() };
+    // Keep the thumb's travel fixed when the arrows appear on hover.
+    let arrow_len = if len > 20.0 + 2.0 * breadth { breadth } else { 0.0 };
+    let axis = if vertical { vec2(0.0, 1.0) } else { vec2(1.0, 0.0) };
+    let rail = Rect::from_min_max(track.min + axis * arrow_len, track.max - axis * arrow_len);
+    let rail_len = len - 2.0 * arrow_len;
+    let arrows = (arrow_len > 0.0).then(|| [
+        ui.interact(Rect::from_min_max(track.min, rail.max - axis * rail_len), id.with("back"), Sense::click()),
+        ui.interact(Rect::from_min_max(rail.min + axis * rail_len, track.max), id.with("forward"), Sense::click()),
+    ]);
+    let thumb_len = (rail_len * visible as f32 / total as f32).max(20.0).min(rail_len);
+    let travel = rail_len - thumb_len;
     let max_pos = total - visible;
     let thumb_offset = |pos: usize| travel * pos.min(max_pos) as f32 / max_pos as f32;
-    let along = |p: Pos2| if vertical { p.y - track.top() } else { p.x - track.left() };
-    let resp = ui.interact(track, id, Sense::click_and_drag());
+    let along = |p: Pos2| (p - rail.min).dot(axis);
+    let resp = ui.interact(rail, id, Sense::click_and_drag());
     let primary = egui::PointerButton::Primary;
-    let new_pos = resp.interact_pointer_pos().filter(|_| travel > 0.0).and_then(|pointer| {
+    let mut new_pos = resp.interact_pointer_pos().filter(|_| travel > 0.0).and_then(|pointer| {
         let grab = if resp.dragged_by(primary) || resp.drag_stopped_by(primary) {
             let grab_id = id.with("thumb-grab");
             if resp.drag_started_by(primary) {
@@ -1502,15 +1512,66 @@ pub fn scroll_track(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, trac
         let fraction = ((along(pointer) - grab) / travel).clamp(0.0, 1.0);
         Some((fraction * max_pos as f32).round() as usize)
     });
+    let is_active = |response: &egui::Response| response.hovered() || response.is_pointer_button_down_on();
+    let expanded = is_active(&resp) || arrows.as_ref().is_some_and(|arrows| arrows.iter().any(is_active));
+    if let Some([back, forward]) = arrows {
+        for (response, direction, next) in [
+            (back, -axis, pos.min(max_pos).saturating_sub(1)),
+            (forward, axis, pos.saturating_add(1).min(max_pos)),
+        ] {
+            if scroll_arrow_step(ui, &response, next != pos) {
+                new_pos = Some(next);
+            }
+            if expanded {
+                let center = response.rect.center();
+                let across = vec2(-direction.y, direction.x) * (breadth * 0.23);
+                let base = center - direction * (breadth * 0.13);
+                let tip = center + direction * (breadth * 0.18);
+                ui.painter().add(egui::Shape::convex_polygon(vec![tip, base + across, base - across], pal.text_dim, Stroke::NONE));
+            }
+        }
+    }
     let offset = thumb_offset(new_pos.unwrap_or(pos));
-    let thumb = if vertical {
-        Rect::from_min_size(pos2(track.left() + 3.0, track.top() + offset), vec2(track.width() - 6.0, thumb_len))
-    } else {
-        Rect::from_min_size(pos2(track.left() + offset, track.top() + 3.0), vec2(thumb_len, track.height() - 6.0))
-    };
-    let hot = resp.hovered() || resp.dragged();
-    ui.painter().rect_filled(thumb, 3.0, if hot { pal.scrollbar_thumb.gamma_multiply(1.3) } else { pal.scrollbar_thumb });
+    let width = if expanded { breadth * 0.65 } else { breadth * 0.28 };
+    let center = rail.min + axis * (offset + thumb_len / 2.0)
+        + vec2(axis.y, axis.x) * (breadth / 2.0);
+    let size = if vertical { vec2(width, thumb_len) } else { vec2(thumb_len, width) };
+    let thumb = Rect::from_center_size(center, size);
+    ui.painter().rect_filled(thumb, 3.0, if expanded { pal.text_dim } else { pal.scrollbar_thumb });
+    if new_pos.is_some_and(|next| next != pos) {
+        ui.ctx().request_repaint();
+    }
     new_pos
+}
+
+fn scroll_arrow_step(ui: &Ui, response: &egui::Response, can_step: bool) -> bool {
+    const REPEAT_DELAY: f64 = 0.4;
+    const REPEAT_INTERVAL: f64 = 0.06;
+
+    let primary = egui::PointerButton::Primary;
+    let (now, pressed, down) = ui.input(|i| (i.time, i.pointer.button_pressed(primary), i.pointer.button_down(primary)));
+    let held = down && response.is_pointer_button_down_on();
+    let first = pressed && (held || response.clicked_by(primary));
+    let repeat_id = response.id.with("repeat");
+    let mut next = ui.data_mut(|data| {
+        if first && held {
+            data.insert_temp(repeat_id, now + REPEAT_DELAY);
+        }
+        if !held {
+            data.remove::<f64>(repeat_id);
+        }
+        data.get_temp::<f64>(repeat_id)
+    });
+    let mut step = first;
+    if let Some(deadline) = next.as_mut().filter(|_| can_step && response.contains_pointer()) {
+        if now >= *deadline {
+            *deadline = now + REPEAT_INTERVAL;
+            ui.data_mut(|data| data.insert_temp(repeat_id, *deadline));
+            step = true;
+        }
+        ui.ctx().request_repaint_after_secs((*deadline - now) as f32);
+    }
+    step && can_step
 }
 
 fn status_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
@@ -1963,6 +2024,60 @@ mod tests {
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers },
         ]
+    }
+
+    #[test]
+    fn scrollbar_expands_and_arrows_step_and_repeat_on_both_axes() {
+        for vertical in [true, false] {
+            let ctx = egui::Context::default();
+            let pal = crate::theme::Palette::light();
+            let size = if vertical { vec2(16.0, 160.0) } else { vec2(160.0, 16.0) };
+            let track = Rect::from_min_size(pos2(40.0, 40.0), size);
+            let back = track.min + vec2(8.0, 8.0);
+            let forward = track.max - vec2(8.0, 8.0);
+            let mut top = 0;
+            let mut frame = |time, events| {
+                let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    if let Some(next) = scroll_track(ui, &pal, egui::Id::unique("test-scrollbar"), track, 13, 10, vertical, top) {
+                        top = next;
+                    }
+                });
+                output.textures_delta.clear();
+                let thumb_width = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.fill == pal.scrollbar_thumb || shape.fill == pal.text_dim => {
+                        Some(if vertical { shape.rect.width() } else { shape.rect.height() })
+                    }
+                    _ => None,
+                }).unwrap();
+                let arrows = output.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Path(shape) if shape.fill == pal.text_dim)).count();
+                (top, thumb_width, arrows)
+            };
+            let button = |pos, pressed| pointer_button(pos, pressed, egui::Modifiers::NONE);
+
+            let (_, idle_width, idle_arrows) = frame(0.0, vec![]);
+            let (_, hover_width, hover_arrows) = frame(0.05, vec![egui::Event::PointerMoved(forward)]);
+            assert!(hover_width > idle_width);
+            assert_eq!((idle_arrows, hover_arrows), (0, 2));
+            assert_eq!(frame(0.1, button(forward, true)).0, 1);
+            assert_eq!(frame(0.2, button(forward, false)).0, 1);
+
+            assert_eq!(frame(0.3, button(forward, true)).0, 2);
+            assert_eq!(frame(0.69, vec![]).0, 2);
+            assert_eq!(frame(0.71, vec![]).0, 3);
+            assert_eq!(frame(0.8, vec![]).0, 3);
+            assert_eq!(frame(0.9, button(forward, false)).0, 3);
+
+            assert_eq!(frame(1.0, button(back, true)).0, 2);
+            assert_eq!(frame(1.41, vec![]).0, 1);
+            assert_eq!(frame(1.49, vec![]).0, 0);
+            assert_eq!(frame(1.56, vec![]).0, 0);
+            assert_eq!(frame(1.6, button(back, false)).0, 0);
+
+            let quick_click = [button(forward, true), button(forward, false)].concat();
+            assert_eq!(frame(1.7, quick_click).0, 1);
+            assert_eq!(frame(2.2, vec![egui::Event::PointerMoved(pos2(10.0, 10.0))]), (1, idle_width, 0));
+        }
     }
 
     fn filename_pos(app: &App, frame: &egui::FullOutput, side: Side, name: &str) -> Pos2 {

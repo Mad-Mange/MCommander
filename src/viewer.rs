@@ -846,7 +846,7 @@ mod tests {
             };
             let track = find_rect(pal.scrollbar_track);
             let thumb = find_rect(pal.scrollbar_thumb);
-            let start = pos2(thumb.center().x, thumb.top() + 2.0);
+            let start = pos2(track.left() + 2.0, thumb.top() + 2.0);
 
             frame(&mut viewer, vec![Event::PointerMoved(start), button(start, true)]);
             frame(&mut viewer, vec![button(start, false)]);
@@ -854,7 +854,8 @@ mod tests {
 
             frame(&mut viewer, vec![button(start, true)]);
             frame(&mut viewer, vec![Event::PointerMoved(start + vec2(0.0, 8.0))]);
-            let expected = (8.0 * last as f32 / (track.height() - thumb.height())).round() as usize;
+            let rail_height = track.height() - 2.0 * (thumb.top() - track.top());
+            let expected = (8.0 * last as f32 / (rail_height - thumb.height())).round() as usize;
             assert_eq!(viewer.top, expected, "{mode:?} at {scale}x");
 
             let outside = pos2(track.left() - 50.0, track.bottom() + 10.0);
