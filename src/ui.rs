@@ -485,9 +485,7 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if app.quick_view && side != app.active {
         quick_view(app, ui, body);
     } else {
-        column_header(app, ui, Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H)), side);
-        let list_top = body.top() + COLHDR_H;
-        file_list(app, ui, Rect::from_min_max(pos2(body.left(), list_top), body.max), side);
+        file_list(app, ui, body, side);
     }
     if app.cfg.show_status {
         status_line(app, ui, Rect::from_min_max(pos2(rect.left() + 2.0, rect.bottom() - STATUS_H), pos2(rect.right() - 2.0, rect.bottom() - 1.0)), side);
@@ -863,7 +861,7 @@ fn columns(app: &App, width: f32, side: Side) -> [f32; 5] {
     [name, ext, size, date, attr]
 }
 
-fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
+fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width: f32) {
     let pal = app.pal.clone();
     let full = app.tab(side).view == ViewMode::Full;
     let headers = [
@@ -874,7 +872,7 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         (SortColumn::Attr, "Attr"),
     ];
     let (widths, count) = if full {
-        (columns(app, rect.width() - SCROLL_W, side), headers.len())
+        (columns(app, list_width, side), headers.len())
     } else {
         let width = rect.width() / 4.0;
         ([width, width, width, width, 0.0], 4)
@@ -1063,29 +1061,47 @@ fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name:
     app.mouse_rename = Some(click);
 }
 
-fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
+fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
+    let header = Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H));
+    let rect = Rect::from_min_max(header.left_bottom(), body.max);
     app.list_rects[side.index()] = rect;
     let pal = app.pal.clone();
     let rh = file_row_height(app);
     let view = app.tab(side).view;
-    let list_rect = Rect::from_min_max(rect.min, pos2(rect.right() - if view != ViewMode::Brief { SCROLL_W } else { 0.0 }, rect.bottom()));
-    let rows = ((list_rect.height() - if view == ViewMode::Brief { SCROLL_W } else { 0.0 }) / rh).floor().max(1.0) as usize;
     let n = app.tab(side).entries.len();
     let fnt = font(app);
+    let cells_in = |span: f32, cell: f32| (span / cell).floor().max(1.0) as usize;
     // Brief view lays entries out in columns of `rows` entries.
     let (col_w, ncols_vis) = if view == ViewMode::Brief {
-        let width = brief_column_width(app, ui, side, &fnt, list_rect.width());
-        (width, ((list_rect.width() / width).floor() as usize).max(1))
+        let width = brief_column_width(app, ui, side, &fnt, rect.width());
+        (width, cells_in(rect.width(), width))
     } else {
         (0.0, 1)
     };
-    // Thumbnails view: a grid of square cells with the name underneath.
+    // Test the full area first so a scrollbar cannot create its own overflow.
+    let mut rows = cells_in(rect.height(), rh);
     let cell = vec2(THUMB_CELL, THUMB_CELL + rh);
-    let tcols = ((list_rect.width() / cell.x).floor() as usize).max(1);
-    let trows = ((list_rect.height() / cell.y).floor() as usize).max(1);
+    let trows = cells_in(rect.height(), cell.y);
+    let mut tcols = cells_in(rect.width(), cell.x);
+    let hscroll = view == ViewMode::Brief && n.div_ceil(rows) > ncols_vis;
+    let vscroll = match view {
+        ViewMode::Full => n > rows,
+        ViewMode::Thumbs => n.div_ceil(tcols) > trows,
+        ViewMode::Brief => false,
+    };
+    let mut list_rect = rect;
+    if hscroll {
+        list_rect.max.y = (rect.bottom() - SCROLL_W).max(rect.top());
+        rows = cells_in(list_rect.height(), rh);
+    }
+    if vscroll {
+        list_rect.max.x = (rect.right() - SCROLL_W).max(rect.left());
+        tcols = cells_in(list_rect.width(), cell.x);
+    }
+    column_header(app, ui, header, side, list_rect.width());
     let max_top = match view {
         ViewMode::Full => n.saturating_sub(rows),
-        ViewMode::Brief => (n.saturating_sub(1) / rows).saturating_sub(ncols_vis - 1) * rows,
+        ViewMode::Brief => n.div_ceil(rows).saturating_sub(ncols_vis) * rows,
         ViewMode::Thumbs => n.div_ceil(tcols).saturating_sub(trows) * tcols,
     };
     {
@@ -1405,13 +1421,13 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     // `unit` = entries per scroll step (a row, a column or a grid row).
     let vtrack = Rect::from_min_max(pos2(list_rect.right(), rect.top()), rect.max);
     match view {
-        ViewMode::Full => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
-        ViewMode::Thumbs => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
-        ViewMode::Brief => {
-            let track = Rect::from_min_max(pos2(rect.left(), rect.bottom() - SCROLL_W), rect.max);
-            let total_cols = n.div_ceil(rows.max(1));
-            scrollbar(app, ui, track, side, total_cols, ncols_vis, false, rows);
+        ViewMode::Full if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
+        ViewMode::Thumbs if vscroll => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
+        ViewMode::Brief if hscroll => {
+            let track = Rect::from_min_max(pos2(rect.left(), list_rect.bottom()), rect.max);
+            scrollbar(app, ui, track, side, n.div_ceil(rows), ncols_vis, false, rows);
         }
+        _ => {}
     }
 }
 
@@ -2399,6 +2415,74 @@ mod tests {
             let quick_click = [button(forward, true), button(forward, false)].concat();
             assert_eq!(frame(1.7, quick_click).0, 1);
             assert_eq!(frame(2.2, vec![egui::Event::PointerMoved(pos2(10.0, 10.0))]), (1, idle_width, 0));
+        }
+    }
+
+    #[test]
+    fn file_panels_show_scrollbars_only_when_entries_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 1..12 {
+            std::fs::write(dir.path().join(format!("{i:02}.txt")), b"a").unwrap();
+        }
+
+        for (view, width, rows, cols) in [
+            (ViewMode::Full, 640.0, 12, 1),
+            (ViewMode::Brief, 2.0 * BRIEF_MIN_COLUMN_W + 8.0, 6, 2),
+            (ViewMode::Thumbs, 3.0 * THUMB_CELL + 8.0, 4, 3),
+        ] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            let right = app.tab_mut(Side::Right);
+            right.view = view;
+            right.entries.truncate(1);
+            let rh = file_row_height(&app);
+            let row_step = if view == ViewMode::Thumbs { THUMB_CELL + rh } else { rh };
+            let fit = COLHDR_H + rows as f32 * row_step;
+            let short = fit - 1.0;
+            let render = |app: &mut App, height, events| {
+                let left = Rect::from_min_size(pos2(8.0, 8.0), vec2(width, height));
+                let right = left.translate(vec2(width + 8.0, 0.0));
+                let screen = Rect::from_min_max(Pos2::ZERO, right.max + vec2(8.0, 8.0));
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    file_list(app, ui, left, Side::Left);
+                    file_list(app, ui, right, Side::Right);
+                });
+                frame.textures_delta.clear();
+                frame
+            };
+            let track_color = app.pal.scrollbar_track;
+            let tracks = |frame: &egui::FullOutput| {
+                frame.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.fill == track_color => Some(shape.rect),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let frame = render(&mut app, short, vec![]);
+            let track = match tracks(&frame).as_slice() {
+                [track] => *track,
+                other => panic!("Expected a scrollbar only in the left {view:?} panel, got {other:?}"),
+            };
+            let list = app.list_rects[Side::Left.index()];
+            assert_eq!(track.right_bottom(), list.right_bottom());
+            if view == ViewMode::Brief {
+                assert_eq!(track.height(), SCROLL_W);
+            } else {
+                assert_eq!(track.width(), SCROLL_W);
+            }
+            let forward = track.right_bottom() - vec2(SCROLL_W / 2.0, SCROLL_W / 2.0);
+            for pressed in [true, false] {
+                render(&mut app, short, pointer_button(forward, pressed, egui::Modifiers::NONE));
+            }
+            assert!(app.tab(Side::Left).top > 0, "{view:?}");
+
+            let frame = render(&mut app, fit, vec![]);
+            assert!(tracks(&frame).is_empty(), "{view:?}");
+            let left = app.tab(Side::Left);
+            assert_eq!((left.entries.len(), left.page_rows, left.grid_cols, left.top), (rows * cols, rows, cols, 0), "{view:?}");
+            if view == ViewMode::Full {
+                let header = Rect::from_min_size(list.left_top() - vec2(0.0, COLHDR_H), vec2(width, COLHDR_H));
+                let (_, clip) = painted_text(&frame, header).find(|(text, _)| text.galley.text() == "Attr").unwrap();
+                assert_eq!(clip.right(), list.right());
+            }
         }
     }
 
