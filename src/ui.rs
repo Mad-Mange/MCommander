@@ -267,6 +267,10 @@ pub(crate) fn command_line_menu_open(ctx: &egui::Context) -> bool {
     egui::Popup::is_id_open(ctx, command_line_menu_id())
 }
 
+pub(crate) fn request_command_line_menu(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.insert_temp(command_line_menu_id().with("open"), true));
+}
+
 fn command_line(app: &mut App, ui: &mut Ui) {
     let prompt = match app.atab().loc.host_dir() {
         Some(_) if !matches!(app.atab().loc, Location::Fs(_)) => format!("{}>", app.atab().loc.host_dir().unwrap().display()),
@@ -286,6 +290,8 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
         ui.painter().galley(pos2(r.right() - galley.size().x - 2.0, r.center().y - galley.size().y / 2.0), galley, app.pal.text);
         let keys_free = app.panel_keys_active() && app.menu_focus.is_none();
+        let menu_id = command_line_menu_id();
+        let keyboard_open = ui.data_mut(|data| data.remove_temp::<bool>(menu_id.with("open"))).unwrap_or(false);
         let context_menu_open = command_line_menu_open(ui.ctx());
         let drive_menu = app.dialog.is_none() && app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_)));
         let pointer_action = (keys_free || drive_menu) && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
@@ -316,7 +322,7 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         let preserve_selection = secondary_press && egui::TextEdit::load_state(ui.ctx(), id)
             .and_then(|state| state.cursor.char_range()).is_some_and(|range| !range.is_empty());
         let saved_pointer = preserve_selection.then(|| ui.input_mut(|input| std::mem::take(&mut input.pointer)));
-        let output = egui::TextEdit::singleline(&mut app.cmdline)
+        let mut output = egui::TextEdit::singleline(&mut app.cmdline)
             .id(id)
             .desired_width(ui.available_width() - 22.0)
             .font(fnt)
@@ -334,28 +340,42 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         if let Some(policy) = previous_focus_policy {
             ui.ctx().options_mut(|options| options.input_options.surrender_focus_on = policy);
         }
-        if resp.clicked() || resp.secondary_clicked() && keys_free {
+        if resp.clicked() || keys_free && (resp.secondary_clicked() || keyboard_open) {
             app.cmd_active = true;
         }
         if keys_free && !context_menu_open && !resp.has_focus() {
             resp.request_focus();
         }
-        if keys_free {
-            let selection_key = id.with("context-selection");
-            let selection = if resp.secondary_clicked() {
-                let selection = output.state.cursor.char_range();
-                ui.data_mut(|data| data.insert_temp(selection_key, selection));
-                selection
+        if keys_free && (context_menu_open || keyboard_open || resp.secondary_clicked()) {
+            let state_id = menu_id.with("state");
+            let (selection, keyboard, mut focus_first) = if keyboard_open || resp.secondary_clicked() {
+                (output.state.cursor.char_range(), keyboard_open, keyboard_open)
             } else {
-                ui.data(|data| data.get_temp(selection_key)).flatten()
+                ui.data(|data| data.get_temp(state_id)).unwrap_or_default()
             };
-            if let Some(menu) = egui::Popup::context_menu(&resp).id(command_line_menu_id()).show(|ui| {
+            let mut popup = egui::Popup::context_menu(&resp).id(menu_id);
+            if keyboard {
+                popup = popup.anchor(&resp);
+            }
+            if keyboard_open {
+                popup = popup.open_memory(Some(egui::SetOpenCommand::Bool(true)));
+            }
+            let action = popup.show(|ui| {
                 let can_undo = output.state.undoer().has_undo(&(selection.unwrap_or_default(), app.cmdline.clone()));
-                command_line_menu(ui, can_undo, selection.is_some_and(|range| !range.is_empty()), !app.cmdline.is_empty())
-            }) && let Some(event) = menu.inner {
+                let focus = !ui.is_sizing_pass() && std::mem::take(&mut focus_first);
+                command_line_menu(ui, can_undo, selection.is_some_and(|range| !range.is_empty()), !app.cmdline.is_empty(), focus)
+            }).and_then(|menu| menu.inner);
+            if command_line_menu_open(ui.ctx()) {
+                ui.data_mut(|data| data.insert_temp(state_id, (selection, keyboard, focus_first)));
+            }
+            if let Some(event) = action {
                 ui.data_mut(|data| data.insert_temp(edit_key, Some((selection, event))));
                 resp.request_focus();
                 ui.ctx().request_repaint();
+            } else if keyboard && !command_line_menu_open(ui.ctx()) && ui.input(|input| input.key_pressed(Key::Escape)) {
+                output.state.cursor.set_char_range(selection);
+                output.state.store(ui.ctx(), id);
+                resp.request_focus();
             }
         }
         let (dr, dresp) = ui.allocate_exact_size(vec2(18.0, resp.rect.height()), Sense::click());
@@ -369,26 +389,33 @@ fn command_line(app: &mut App, ui: &mut Ui) {
     });
 }
 
-fn command_line_menu(ui: &mut Ui, can_undo: bool, selected: bool, has_text: bool) -> Option<egui::Event> {
+fn command_line_menu(ui: &mut Ui, can_undo: bool, selected: bool, has_text: bool, mut focus_first: bool) -> Option<egui::Event> {
     use egui::{Event, Modifiers};
 
     let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-    let mut action = ui.add_enabled(can_undo, egui::Button::new("Undo").shortcut_text("Ctrl+Z")).clicked().then(|| key(Key::Z, Modifiers::COMMAND));
+    let mut button = |ui: &mut Ui, enabled, label, shortcut| {
+        let response = ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut));
+        if enabled && std::mem::take(&mut focus_first) {
+            response.request_focus();
+        }
+        response.clicked()
+    };
+    let mut action = button(ui, can_undo, "Undo", "Ctrl+Z").then(|| key(Key::Z, Modifiers::COMMAND));
     ui.separator();
-    if ui.add_enabled(selected, egui::Button::new("Cut").shortcut_text("Ctrl+X")).clicked() {
+    if button(ui, selected, "Cut", "Ctrl+X") {
         action = Some(Event::Cut);
     }
-    if ui.add_enabled(selected, egui::Button::new("Copy").shortcut_text("Ctrl+C")).clicked() {
+    if button(ui, selected, "Copy", "Ctrl+C") {
         action = Some(Event::Copy);
     }
-    if ui.add_enabled(crate::win::clipboard_has_text(), egui::Button::new("Paste").shortcut_text("Ctrl+V")).clicked() {
+    if button(ui, crate::win::clipboard_has_text(), "Paste", "Ctrl+V") {
         action = crate::win::clipboard_text().map(|text| Event::Paste(text.replace("\r\n", "\n")));
     }
-    if ui.add_enabled(selected, egui::Button::new("Delete").shortcut_text("Del")).clicked() {
+    if button(ui, selected, "Delete", "Del") {
         action = Some(key(Key::Delete, Modifiers::NONE));
     }
     ui.separator();
-    if ui.add_enabled(has_text, egui::Button::new("Select All").shortcut_text("Ctrl+A")).clicked() {
+    if button(ui, has_text, "Select All", "Ctrl+A") {
         action = Some(key(Key::A, Modifiers::COMMAND));
     }
     if action.is_some() {
@@ -3220,6 +3247,63 @@ mod tests {
         ctx.data_mut(|data| data.insert_temp(id.with("context-edit"), Some((Some(word), Event::Paste("вставка".into())))));
         render(&mut app, vec![]);
         assert_eq!(app.cmdline, "echo вставка");
+    }
+
+    #[test]
+    fn menu_key_opens_the_command_line_menu_and_supports_keyboard_selection() {
+        use egui::{Event, Modifiers, text::{CCursor, CCursorRange}};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        render(&mut app, vec![]);
+        render(&mut app, dialog_key(Key::Menu));
+        assert!(app.popup.is_some(), "The Menu key should use the file panel when idle");
+        render(&mut app, dialog_key(Key::Escape));
+        render(&mut app, vec![]);
+        render(&mut app, vec![Event::Text("echo Привет".into())]);
+
+        let id = egui::Id::unique("cmdline");
+        let selection = CCursorRange::two(CCursor::new(5), CCursor::new(11));
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state.cursor.set_char_range(Some(selection));
+        state.store(&ctx, id);
+        assert!(ctx.pointer_hover_pos().is_none());
+
+        render(&mut app, dialog_key(Key::Menu));
+        let frame = render(&mut app, vec![]);
+        assert!(command_line_menu_open(&ctx));
+        assert!(app.popup.is_none());
+        let copy = dialog_label(&frame, "Copy");
+        let command = ctx.read_response(id).unwrap().rect;
+        assert!(copy.y < command.top(), "The keyboard menu should fit above the command line");
+        let copy_focused = || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.rect.contains(copy));
+        for _ in 0..3 {
+            if copy_focused() {
+                break;
+            }
+            render(&mut app, dialog_key(Key::ArrowDown));
+            render(&mut app, vec![]);
+        }
+        assert!(copy_focused());
+        render(&mut app, dialog_key(Key::Enter));
+        let copied = render(&mut app, vec![]);
+        assert!(copied.platform_output.commands.contains(&egui::OutputCommand::CopyText("Привет".into())));
+        assert_eq!(app.cmdline, "echo Привет");
+        assert!(!command_line_menu_open(&ctx));
+
+        let shift_f10 = [true, false].map(|pressed| Event::Key {
+            key: Key::F10, physical_key: Some(Key::F10), pressed, repeat: false, modifiers: Modifiers::SHIFT,
+        });
+        render(&mut app, shift_f10.into());
+        render(&mut app, vec![]);
+        assert!(command_line_menu_open(&ctx));
+        render(&mut app, dialog_key(Key::Escape));
+        assert!(!command_line_menu_open(&ctx));
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
+        assert_eq!(app.cmdline, "echo Привет");
     }
 
     #[test]

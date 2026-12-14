@@ -406,6 +406,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F5 if shift => CopySame,
         Key::F6 if shift => Rename,
         Key::F8 if shift => DeleteNow,
+        Key::Menu if none => ContextMenu,
         Key::F10 if shift => ContextMenu,
         Key::F1 if alt => DriveMenu(Side::Left),
         Key::F2 if alt => DriveMenu(Side::Right),

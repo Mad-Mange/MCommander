@@ -1229,10 +1229,11 @@ impl App {
         let cmd_active = self.cmd_active;
         let cmdline_visible = self.cfg.show_cmdline;
         let mut typing_into_cmdline = !kc.cmdline_empty || cmd_active;
+        let mut open_cmdline_menu = false;
 
         ctx.input_mut(|i| {
             i.events.retain(|ev| match ev {
-                Event::Key { key, pressed: true, modifiers: m, .. } => {
+                Event::Key { key, pressed: true, repeat, modifiers: m, .. } => {
                     let key = *key;
                     // Quick search box keys.
                     if quick_open {
@@ -1295,6 +1296,15 @@ impl App {
                         return false;
                     }
                     if let Some(c) = map_key(key, *m, kc) {
+                        if c == Cmd::ContextMenu {
+                            if cmdline_visible && typing_into_cmdline {
+                                open_cmdline_menu |= !repeat;
+                                return false;
+                            }
+                            if *repeat {
+                                return false;
+                            }
+                        }
                         if cmdline_visible && typing_into_cmdline && (c == Cmd::SelectAll || key == Key::Delete) {
                             return true;
                         }
@@ -1345,6 +1355,9 @@ impl App {
                 _ => true,
             });
         });
+        if open_cmdline_menu {
+            crate::ui::request_command_line_menu(ctx);
+        }
 
         if close_quick {
             self.quick = None;
@@ -1408,6 +1421,7 @@ impl App {
     fn tree_keys(&mut self, ctx: &egui::Context, t: usize) -> Vec<TreeAction> {
         use TreeAction as A;
         let quick_open = self.trees[t].quick.is_some();
+        let editing_command = self.cfg.show_cmdline && (!self.cmdline.is_empty() || self.cmd_active);
         let qs_mode = self.cfg.quick_search;
         let mut actions = Vec::new();
         let mut eat_space = false;
@@ -1448,7 +1462,8 @@ impl App {
                         Key::F6 if shift => A::Rename,
                         Key::F7 if none => A::MkDir,
                         Key::F2 if none => A::Reload,
-                        Key::F10 if shift => A::ContextMenu { at: None, extended: true },
+                        Key::Menu if none && !editing_command => A::ContextMenu { at: None, extended: false },
+                        Key::F10 if shift && !editing_command => A::ContextMenu { at: None, extended: true },
                         _ => {
                             // Ctrl+Alt+letter / Alt+letter quick search, as in the panels.
                             let trigger = match qs_mode {
