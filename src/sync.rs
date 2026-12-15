@@ -226,9 +226,9 @@ impl SyncTool {
         };
         let rows: Vec<usize> = (0..self.items.len()).filter(|&i| self.visible(&self.items[i])).collect();
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
-            ui.set_min_height(320.0);
             let row_h = 19.0;
-            egui::ScrollArea::vertical().max_height(320.0).auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+            let height = crate::dialogs::list_height(ui, 320.0, 44.0);
+            crate::dialogs::scroll_panel_with(ui, pal, "sync-results", height, |area, ui| area.auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
                 let font = egui::FontId::proportional(12.5);
                 let mono = egui::FontId::monospace(12.0);
                 for (n, &i) in rows[range.clone()].iter().enumerate() {
@@ -274,7 +274,7 @@ impl SyncTool {
                         };
                     }
                 }
-            });
+            }));
         });
         let to_right = self.items.iter().filter(|i| i.action == Action::ToRight).count();
         let to_left = self.items.iter().filter(|i| i.action == Action::ToLeft).count();

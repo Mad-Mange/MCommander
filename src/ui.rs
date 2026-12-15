@@ -1530,6 +1530,11 @@ fn scrollbar(app: &mut App, ui: &mut Ui, track: Rect, side: Side, total: usize, 
 /// `pos`; returns the new position on a click, drag, or arrow repeat.
 #[allow(clippy::too_many_arguments)]
 pub fn scroll_track(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, track: Rect, total: usize, visible: usize, vertical: bool, pos: usize) -> Option<usize> {
+    scroll_track_with_step(ui, pal, id, track, total, visible, vertical, pos, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scroll_track_with_step(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, track: Rect, total: usize, visible: usize, vertical: bool, pos: usize, step: usize) -> Option<usize> {
     ui.painter().rect_filled(track, 0.0, pal.scrollbar_track);
     if total <= visible || !track.is_positive() {
         return None;
@@ -1574,8 +1579,8 @@ pub fn scroll_track(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, trac
     let expanded = is_active(&resp) || arrows.as_ref().is_some_and(|arrows| arrows.iter().any(is_active));
     if let Some([back, forward]) = arrows {
         for (response, direction, next) in [
-            (back, -axis, pos.min(max_pos).saturating_sub(1)),
-            (forward, axis, pos.saturating_add(1).min(max_pos)),
+            (back, -axis, pos.min(max_pos).saturating_sub(step)),
+            (forward, axis, pos.saturating_add(step).min(max_pos)),
         ] {
             if scroll_arrow_step(ui, &response, next != pos) {
                 new_pos = Some(next);
@@ -3404,9 +3409,52 @@ mod tests {
         render(&mut app, tall, vec![]);
         let frame = render(&mut app, tall, vec![]);
         assert!(label_rect(&frame, tall, "Theme").is_some());
-        let (prompt, _) = label_rect(&frame, tall, "Command prompt").unwrap();
+        assert!(label_rect(&frame, tall, "Command prompt").is_some());
+        let (settings_file, _) = painted_text(&frame, tall)
+            .find(|(text, _)| text.galley.text().starts_with("Settings file:")).unwrap();
+        let content_end = settings_file.pos.y + settings_file.galley.size().y;
         let (ok, _) = label_rect(&frame, tall, "OK").unwrap();
-        assert!(ok.y - prompt.y < 75.0, "The buttons must follow the settings without a large gap");
+        assert!(ok.y - content_end < 36.0, "The buttons must follow the settings without a large gap. Content ends at {content_end}, OK: {ok:?}");
+    }
+
+    #[test]
+    fn dialogs_keep_actions_visible_at_the_minimum_window_height() {
+        use crate::dialogs::{ConfirmAction, Dialog};
+        use crate::remote::{ConnParams, Protocol, sites::Site};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 420.0));
+        let long_text = (0..40).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+        let entries = (0..40).map(|i| crate::config::HotlistEntry {
+            name: format!("Folder {i}"), path: dir.path().to_string_lossy().into_owned(),
+        }).collect();
+        app.cfg.sites = (0..40).map(|i| Site::new(&format!("Connection {i}"), ConnParams::new(Protocol::Ftp, "localhost"))).collect();
+
+        for (dialog, title, action, scrolls) in [
+            (Dialog::Message { title: "Short message".into(), text: "Done".into(), error: false }, "Short message", "OK", false),
+            (Dialog::Message { title: "Long message".into(), text: long_text.clone(), error: false }, "Long message", "OK", true),
+            (Dialog::Confirm { title: "Confirm operation".into(), text: long_text, action: ConfirmAction::Delete(vec![], true) }, "Confirm operation", "No", true),
+            (Dialog::Keyboard, "Keyboard", "OK", true),
+            (Dialog::Hotlist { entries, sel: 0 }, "Directory hotlist", "OK", true),
+            (Dialog::Sites { sel: 0 }, "Connect to server", "Close", true),
+            (Dialog::Sync(Box::new(crate::sync::SyncTool::new(dir.path(), dir.path()))), "Synchronize directories", "Close", false),
+        ] {
+            app.dialog = Some(dialog);
+            let draw = |app: &mut App| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+            draw(&mut app);
+            let frame = draw(&mut app);
+            let visible = |label| painted_text(&frame, screen).any(|(text, clip)| {
+                text.galley.text() == label && clip.contains(text.pos + text.galley.size() * 0.5)
+            });
+            assert!(visible(title), "{title}: title is clipped");
+            assert!(visible(action), "{title}: {action} is clipped");
+            let tracks = frame.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Rect(shape)
+                if shape.fill == app.pal.scrollbar_track && shape.rect.height() > 48.0
+                && (shape.rect.width() - COMPACT_SCROLL_W).abs() < 1.0)).count();
+            assert_eq!(tracks, usize::from(scrolls), "{title}: unexpected scrollbars");
+        }
     }
 
     #[test]

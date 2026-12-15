@@ -376,12 +376,13 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
             }
             let mut action = None;
             let (r, esc) = modal(ctx, "dlg-sites", "Connect to server", &pal, 620.0, |ui| {
+                let height = crate::dialogs::list_height(ui, 260.0, 88.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(440.0);
                         egui::Frame::NONE.fill(pal.input_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(436.0, 260.0));
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            ui.set_min_height(height);
+                            crate::dialogs::scroll_panel_with(ui, &pal, "sites", height, |area, ui| area.auto_shrink([false, false]).show(ui, |ui| {
                                 if n == 0 {
                                     ui.label(RichText::new("No saved connections yet. Click \"New connection...\".").weak());
                                 }
@@ -398,7 +399,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                                         }
                                     }
                                 });
-                            });
+                            }));
                         });
                     });
                     ui.vertical(|ui| {

@@ -163,6 +163,10 @@ fn modal_frame(ctx: &Context) -> egui::Frame {
 /// Shows a modal with a title; returns the inner value and whether Escape
 /// was pressed.
 pub(crate) fn modal<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
+    modal_layout(ctx, id, title, pal, width, |ui| scroll_panel(ui, pal, "dialog-body", f32::INFINITY, add))
+}
+
+fn modal_layout<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
     let frame = modal_frame(ctx).fill(pal.face);
     let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame);
     if !egui::Popup::is_any_open(ctx)
@@ -175,14 +179,77 @@ pub(crate) fn modal<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, widt
         ui.set_width(width);
         ui.label(RichText::new(title).strong().size(ui.style().text_styles[&egui::TextStyle::Body].size + 1.5));
         ui.add_space(8.0);
-        add(ui)
+        // An Area starts with its last measured size, even if the viewport has changed.
+        let body = ui.available_rect_before_wrap();
+        let title_height = body.top() - ui.min_rect().top();
+        let max_height = (ctx.content_rect().height() - frame.total_margin().sum().y - title_height - 12.0).max(0.0);
+        let bounds = egui::Rect::from_min_size(body.min, egui::vec2(width, max_height));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), add).inner
     });
     let esc = resp.is_top_modal && !resp.any_popup_open && ctx.input(|i| i.key_pressed(Key::Escape));
     (resp.inner, esc)
 }
 
+pub(crate) fn scroll_panel<R>(ui: &mut Ui, pal: &Palette, id: &str, max_height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    scroll_panel_with(ui, pal, id, max_height, |area, ui| area.show(ui, add))
+}
+
+pub(crate) fn scroll_panel_with<R>(
+    ui: &mut Ui, pal: &Palette, id: &str, max_height: f32,
+    draw: impl FnOnce(egui::ScrollArea, &mut Ui) -> egui::scroll_area::ScrollAreaOutput<R>,
+) -> R {
+    use egui::scroll_area::ScrollBarVisibility;
+
+    let width = crate::ui::COMPACT_SCROLL_W;
+    let scroll_id = ui.make_persistent_id(("shared-scroll-track", id));
+    let offset_id = scroll_id.with("track-offset");
+    let next_offset = ui.data_mut(|data| data.remove_temp::<f32>(offset_id));
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(max_height)
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true])
+        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+        .content_margin(egui::Margin { right: width as i8, ..egui::Margin::ZERO });
+    if let Some(offset) = next_offset {
+        area = area.vertical_scroll_offset(offset);
+    }
+    let output = draw(area, ui);
+    let view = output.inner_rect;
+    let overflow = output.content_size.y - view.height();
+    if overflow > 1.0 && view.is_positive() {
+        let track = egui::Rect::from_min_max(view.right_top() - egui::vec2(width, 0.0), view.right_bottom());
+        let visible = view.height().round() as usize;
+        let total = visible + overflow.ceil() as usize;
+        let offset = output.state.clamped_offset().y.round() as usize;
+        let step = (ui.spacing().interact_size.y + ui.spacing().item_spacing.y).round() as usize;
+        if let Some(next) = crate::ui::scroll_track_with_step(ui, pal, scroll_id, track, total, visible, true, offset, step)
+            && next != offset
+        {
+            ui.data_mut(|data| data.insert_temp(offset_id, (next as f32).min(overflow)));
+            ui.ctx().request_repaint();
+        }
+    }
+    output.inner
+}
+
+/// Caps a list while leaving room for controls below it. The dialog body can
+/// still scroll when there is too little room for both the list and the controls.
+pub(crate) fn list_height(ui: &Ui, preferred: f32, below: f32) -> f32 {
+    (ui.available_height() - below).clamp(48.0, preferred)
+}
+
 const ACTION_HEIGHT: f32 = 24.0;
 const ACTION_TOP_SPACE: f32 = 10.0;
+
+fn action_footer_height(ui: &Ui) -> f32 {
+    ACTION_TOP_SPACE + ACTION_HEIGHT + ui.spacing().item_spacing.y
+}
+
+fn scroll_above_actions(ui: &mut Ui, pal: &Palette, id: &str, add: impl FnOnce(&mut Ui)) {
+    let height = (ui.available_height() - action_footer_height(ui)).max(0.0);
+    scroll_panel(ui, pal, id, height, add);
+}
 
 pub(crate) fn action_button<'a>(ui: &Ui, label: &'a str, width: f32, default: bool) -> egui::Button<'a> {
     let button = egui::Button::new(label).min_size(egui::vec2(width, ACTION_HEIGHT));
@@ -233,7 +300,10 @@ fn button_choices(ui: &mut Ui, labels: &[&str], width: f32, default: Option<usiz
 
 fn clicked_button(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<(usize, egui::Response)> {
     ui.add_space(ACTION_TOP_SPACE);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| button_choices(ui, labels, 84.0, default)).inner
+    let bounds = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), ACTION_HEIGHT));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bounds).layout(Layout::right_to_left(Align::Center)), |ui| {
+        button_choices(ui, labels, 84.0, default)
+    }).inner
 }
 
 /// A focused control handles Enter first. The default is used only if Enter is still unhandled.
@@ -391,9 +461,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Message { title, text, error } => {
-            let (r, esc) = modal(ctx, "dlg-msg", title, &pal, 440.0, |ui| {
+            let (r, esc) = modal_layout(ctx, "dlg-msg", title, &pal, 440.0, |ui| {
                 let color = if *error { pal.error } else { pal.text };
-                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                scroll_above_actions(ui, &pal, "message", |ui| {
                     ui.add(egui::Label::new(RichText::new(text.as_str()).color(color)).wrap());
                 });
                 buttons(ui, &["OK"], Some(0)).is_some()
@@ -424,11 +494,13 @@ pub fn draw(app: &mut App, ctx: &Context) {
         Dialog::Confirm { title, text, action } => {
             let can_recycle = matches!(action, ConfirmAction::Delete(_, true));
             let title = if can_recycle && ctx.input(|i| i.modifiers.shift_only()) { "Permanently delete" } else { title.as_str() };
-            let (r, esc) = modal(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
-                ui.add(egui::Label::new(text.as_str()).wrap());
-                if can_recycle {
-                    ui.add(egui::Label::new(RichText::new("Hold Shift when choosing Yes to bypass the recycle bin.").weak()).wrap());
-                }
+            let (r, esc) = modal_layout(ctx, "dlg-confirm", title, &pal, 420.0, |ui| {
+                scroll_above_actions(ui, &pal, "confirmation", |ui| {
+                    ui.add(egui::Label::new(text.as_str()).wrap());
+                    if can_recycle {
+                        ui.add(egui::Label::new(RichText::new("Hold Shift when choosing Yes to bypass the recycle bin.").weak()).wrap());
+                    }
+                });
                 clicked_button(ui, &["Yes", "No"], Some(0))
                     .map(|(i, response)| (i, i == 0 && can_recycle && shift_on_confirmation(ui, &response)))
                     .or_else(|| default_enter(ui).then_some((0, false)))
@@ -661,7 +733,8 @@ pub fn draw(app: &mut App, ctx: &Context) {
         Dialog::Hotlist { entries, sel } => {
             let current = app.atab().loc.fs_path().map(|p| (app.atab().loc.caption(), p.to_string_lossy().into_owned()));
             let (r, esc) = modal(ctx, "dlg-hotlist", "Directory hotlist", &pal, 640.0, |ui| {
-                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                let height = list_height(ui, 280.0, 72.0);
+                scroll_panel(ui, &pal, "hotlist", height, |ui| {
                     egui::Grid::new("hotgrid").num_columns(3).spacing([6.0, 3.0]).show(ui, |ui| {
                         for (i, e) in entries.iter_mut().enumerate() {
                             if ui.radio(*sel == i, "").clicked() {
@@ -715,7 +788,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             }
         }
         Dialog::Options { config, font_error } => {
-            let (r, esc) = modal(ctx, "dlg-options", "Options", &pal, 560.0, |ui| options_ui(ui, config, font_error));
+            let (r, esc) = modal_layout(ctx, "dlg-options", "Options", &pal, 560.0, |ui| options_ui(ui, &pal, config, font_error));
             match (r, esc) {
                 (Some(0), _) if config.font_family != app.cfg.font_family && !fonts::set_ui_family(ctx, &config.font_family) => {
                     *font_error = Some(format!("Could not load {}. Select another font family.", config.font_family));
@@ -799,9 +872,9 @@ pub fn draw(app: &mut App, ctx: &Context) {
             !(r || esc)
         }
         Dialog::Keyboard => {
-            let (r, esc) = modal(ctx, "dlg-keys", "Keyboard", &pal, 620.0, |ui| {
-                egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
-                    egui::Grid::new("keys").num_columns(2).striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
+            let (r, esc) = modal_layout(ctx, "dlg-keys", "Keyboard", &pal, 620.0, |ui| {
+                scroll_above_actions(ui, &pal, "keys", |ui| {
+                    egui::Grid::new("keys").num_columns(2).max_col_width(400.0).striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
                         for (k, d) in crate::commands::KEYBOARD_HELP {
                             ui.label(RichText::new(*k).strong());
                             ui.label(*d);
@@ -856,9 +929,8 @@ fn checksum_dialog(ctx: &Context, pal: &Palette, state: &mut ChecksumDialog) -> 
             report.ok, report.missing, report.read_errors, report.mismatches, report.invalid));
         ui.separator();
         ui.checkbox(&mut state.only_errors, "Only errors");
-        let height = (ctx.content_rect().height() - 200.0).clamp(72.0, 340.0);
-        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-            ui.set_min_height(height);
+        let height = list_height(ui, 340.0, action_footer_height(ui));
+        scroll_panel(ui, pal, "checksum-results", height, |ui| {
             if state.only_errors && report.errors() == 0 {
                 ui.label("No errors.");
             }
@@ -1053,31 +1125,13 @@ fn apply_attributes(st: &AttrState) -> Result<usize, String> {
     if errors.is_empty() { Ok(all.len()) } else { Err(errors.join("\n")) }
 }
 
-fn options_ui(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) -> Option<usize> {
-    let frame_height = modal_frame(ui.ctx()).total_margin().sum().y;
-    let window_clearance = 12.0;
-    let footer_height = ACTION_TOP_SPACE + ACTION_HEIGHT + ui.spacing().item_spacing.y;
-    let remaining = ui.available_rect_before_wrap();
-    let title_height = remaining.top() - ui.min_rect().top();
-    // The modal Area starts with its previous size, which may be stale after a resize.
-    let fields_height = (ui.ctx().content_rect().height()
-        - frame_height - window_clearance - title_height - footer_height).max(0.0);
-    let fields = egui::Rect::from_min_size(remaining.min, egui::vec2(remaining.width(), fields_height));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(fields), |ui| {
-        let scroll = &mut ui.spacing_mut().scroll;
-        scroll.bar_width = 8.0;
-        scroll.foreground_color = true;
-        egui::ScrollArea::vertical()
-            .min_scrolled_height(0.0)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                options_fields(ui, cfg, font_error);
-                ui.add_space(4.0);
-                ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
-            });
+fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Option<String>) -> Option<usize> {
+    scroll_above_actions(ui, pal, "options-fields", |ui| {
+        options_fields(ui, cfg, font_error);
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
     });
-    let footer = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(remaining.width(), footer_height));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| buttons(ui, &["OK", "Cancel"], Some(0))).inner
+    buttons(ui, &["OK", "Cancel"], Some(0))
 }
 
 fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) {
@@ -1192,15 +1246,16 @@ fn bar(ui: &mut Ui, frac: f32, text: String) {
 fn admin_prompt(ctx: &Context, pal: &Palette, request: &str, shield: Option<egui::TextureId>) -> Option<Decision> {
     let width = (ctx.content_rect().width() - 48.0).clamp(304.0, 500.0);
     let (choice, esc) = modal(ctx, "dlg-admin", "Access denied", pal, width, |ui| {
-        egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+        let height = list_height(ui, 240.0, 76.0);
+        scroll_panel(ui, pal, "admin-request", height, |ui| {
             ui.add(egui::Label::new(request).wrap());
         });
         ui.add_space(8.0);
         ui.label("Retry this operation with administrator permissions?");
         ui.add_space(12.0);
         let focus = initial_button_focus(ui, 2, Some(0));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let size = egui::vec2(144.0, 24.0);
+        ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), ACTION_HEIGHT), Layout::right_to_left(Align::Center), |ui| {
+            let size = egui::vec2(144.0, ACTION_HEIGHT);
             let admin = match shield {
                 Some(id) => egui::Button::image_and_text((id, egui::Vec2::splat(16.0)), "As Administrator"),
                 None => egui::Button::new("As Administrator"),
@@ -1327,6 +1382,64 @@ fn draw_job(app: &mut App, ctx: &Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modal_uses_the_shared_scroll_track_when_its_content_overflows() {
+        use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape, vec2};
+
+        for pal in [Palette::light(), Palette::dark()] {
+            let ctx = Context::default();
+            ctx.set_visuals(pal.visuals());
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            let draw = |height, events| {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, height));
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |_| {
+                    modal(&ctx, "test-dialog-scrollbar", "Test dialog", &pal, 440.0, |ui| {
+                        for row in 0..28 {
+                            ui.label(format!("Field {row}"));
+                        }
+                        buttons(ui, &["OK"], Some(0))
+                    });
+                });
+                frame.textures_delta.clear();
+                frame
+            };
+            let track = |frame: &egui::FullOutput, color| frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape) if shape.fill == color && shape.rect.width() <= crate::ui::COMPACT_SCROLL_W + 1.0
+                    && shape.rect.height() > 20.0 => Some(shape.rect),
+                _ => None,
+            });
+            let visible = |frame: &egui::FullOutput, label| frame.shapes.iter().any(|clipped| match &clipped.shape {
+                Shape::Text(text) => text.galley.text() == label && clipped.clip_rect.contains(text.pos + text.galley.size() * 0.5),
+                _ => false,
+            });
+            let short = 230.0;
+            draw(short, vec![]);
+            let frame = draw(short, vec![]);
+            let rail = track(&frame, pal.scrollbar_track).unwrap();
+            let thumb = track(&frame, pal.scrollbar_thumb).unwrap();
+            assert!(rail.contains_rect(thumb));
+            assert!(visible(&frame, "Field 0"));
+            assert!(!visible(&frame, "Field 27"));
+
+            let from = thumb.center();
+            let to = rail.center_bottom() + vec2(0.0, 8.0);
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            draw(short, vec![Event::PointerMoved(from)]);
+            draw(short, vec![button(from, true)]);
+            draw(short, vec![Event::PointerMoved(to)]);
+            draw(short, vec![button(to, false)]);
+            let frame = draw(short, vec![]);
+            assert!(visible(&frame, "Field 27"));
+            assert!(visible(&frame, "OK"));
+
+            draw(820.0, vec![]);
+            let frame = draw(820.0, vec![]);
+            assert!(track(&frame, pal.scrollbar_track).is_none());
+            assert!(visible(&frame, "Field 0"));
+            assert!(visible(&frame, "Field 27"));
+        }
+    }
 
     #[test]
     fn administrator_retry_requires_an_explicit_choice() {

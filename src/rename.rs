@@ -354,7 +354,8 @@ impl RenameTool {
         let preview = self.preview();
         let errors = preview.iter().filter(|p| p.is_err()).count();
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            let height = crate::dialogs::list_height(ui, 300.0, 44.0);
+            crate::dialogs::scroll_panel(ui, pal, "rename-preview", height, |ui| {
                 egui::Grid::new("mrt-preview").num_columns(2).striped(true).min_col_width(360.0).show(ui, |ui| {
                     ui.label(RichText::new("Old name").strong());
                     ui.label(RichText::new("New name").strong());

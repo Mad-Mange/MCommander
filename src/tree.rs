@@ -133,7 +133,8 @@ impl TreeDialog {
         }
         let row_h = 18.0;
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(420.0).auto_shrink([false, false]).show(ui, |ui| {
+            let height = crate::dialogs::list_height(ui, 420.0, 72.0);
+            crate::dialogs::scroll_panel_with(ui, pal, "directory-tree", height, |area, ui| area.auto_shrink([false, false]).show(ui, |ui| {
                 for (p, depth) in &rows {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                     if *p == self.selected {
@@ -174,7 +175,7 @@ impl TreeDialog {
                         result = TreeResult::Go(p.clone());
                     }
                 }
-            });
+            }));
         });
         ui.add_space(6.0);
         ui.add(egui::Label::new(egui::RichText::new(self.selected.to_string_lossy()).weak()).truncate());

@@ -644,7 +644,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         let matches: Vec<&crate::commands::TcCommand> =
             crate::commands::tc_commands().iter().filter(|c| f.is_empty() || c.name.to_lowercase().contains(&f) || c.help.to_lowercase().contains(&f)).collect();
         let mut picked = if entered { matches.first().map(|c| c.name) } else { None };
-        egui::ScrollArea::vertical().max_height(180.0).id_salt("bar-cmds").show(ui, |ui| {
+        crate::dialogs::scroll_panel(ui, &pal, "bar-cmds", 180.0, |ui| {
             egui::Grid::new("bar-cmd-grid").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
                 for c in &matches {
                     if ui.selectable_label(false, c.name).clicked() {
@@ -669,7 +669,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         let file = spec.rsplit_once(',').filter(|(_, i)| i.trim().parse::<i32>().is_ok()).map_or(spec.as_str(), |(f, _)| f).trim().to_string();
         let is_wcm = Path::new(&file).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("wcmicons.dll"));
         let mut picked: Option<String> = None;
-        egui::ScrollArea::vertical().max_height(150.0).id_salt("bar-icons").show(ui, |ui| {
+        crate::dialogs::scroll_panel(ui, &pal, "bar-icons", 150.0, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if file.is_empty() || is_wcm {
                     // MCommander's own pictures, stored under TC's icon numbers.
