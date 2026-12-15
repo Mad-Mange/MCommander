@@ -121,6 +121,7 @@ pub struct Config {
     pub cmd_history: Vec<String>,
     pub select_history: Vec<String>,
     pub search_history: Vec<String>,
+    pub search_presets: Vec<crate::search::Preset>,
     pub imported_from: Option<String>,
     /// Saved FTP/SFTP connections.
     pub sites: Vec<crate::remote::sites::Site>,
@@ -170,6 +171,7 @@ impl Default for Config {
             cmd_history: Vec::new(),
             select_history: vec!["*.*".into()],
             search_history: Vec::new(),
+            search_presets: Vec::new(),
             imported_from: None,
             sites: Vec::new(),
             ftp_history: Vec::new(),
@@ -349,6 +351,7 @@ impl Config {
                 if l.is_empty() { d.select_history.clone() } else { l }
             },
             search_history: list("SearchHistory"),
+            search_presets: crate::search::Preset::read(ini),
             imported_from: ini.get("Configuration", "ImportedFrom").map(str::to_string),
             sites: crate::remote::sites::from_ini(ini),
             ftp_history: list("FtpHistory"),
@@ -430,6 +433,9 @@ impl Config {
             for (i, v) in list.iter().take(MAX_HISTORY).enumerate() {
                 ini.set(sec, &i.to_string(), v);
             }
+        }
+        for (i, preset) in self.search_presets.iter().enumerate() {
+            preset.write(&mut ini, i);
         }
         crate::remote::sites::to_ini(&mut ini, &self.sites);
         ini

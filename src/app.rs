@@ -2478,11 +2478,18 @@ impl App {
                 }
             }
             Search => {
-                let start = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-                if let Some(s) = &self.search {
-                    s.reveal(ctx, start);
+                let tab = self.atab();
+                let start = tab.loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+                let selected = if matches!(tab.loc, Location::Fs(_) | Location::Results { .. }) {
+                    tab.entries.iter().filter(|e| e.selected && !e.is_parent)
+                        .map(|e| e.full_path.clone().unwrap_or_else(|| start.join(&e.name))).collect()
                 } else {
-                    self.search = Some(crate::search::SearchHandle::new(start, self.cfg.search_history.clone(), &self.pal));
+                    Vec::new()
+                };
+                if let Some(s) = &self.search {
+                    s.reveal(ctx, start, selected);
+                } else {
+                    self.search = Some(crate::search::SearchHandle::new(start, selected, &self.cfg, &self.pal));
                 }
             }
             CompareContent => self.compare_content(),
@@ -3864,6 +3871,10 @@ impl eframe::App for App {
                 match action {
                     A::None => {}
                     A::Close => s.hide(&ctx),
+                    A::PresetsChanged(presets) => {
+                        self.cfg.search_presets = presets;
+                        self.save_config();
+                    }
                     A::GoTo(p) => {
                         if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
                             let name = name.to_string_lossy().into_owned();

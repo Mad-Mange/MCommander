@@ -1,5 +1,10 @@
 //! Find files (Alt+F7): a separate window that searches on a background thread.
 
+mod criteria;
+mod form;
+use criteria::{Criteria, Limits};
+pub use criteria::Preset;
+
 use crate::mask::MaskSet;
 use crate::theme::Palette;
 use egui::{Key, RichText, ViewportBuilder, ViewportId};
@@ -15,15 +20,21 @@ pub enum SearchAction {
     GoTo(PathBuf),
     Feed(Vec<PathBuf>),
     View(PathBuf),
+    PresetsChanged(Vec<Preset>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Query {
     pub mask: MaskSet,
+    pub name_regex: Option<regex::Regex>,
     pub text: Option<String>,
     pub case_sensitive: bool,
     pub regex: bool,
-    pub subdirs: bool,
+    pub depth: Option<usize>,
+    pub whole_words: bool,
+    pub exclude_text: bool,
+    pub limits: Limits,
+    pub selection: bool,
     pub include_dirs: bool,
     pub include_hidden: bool,
     /// Raw search string; when set, names are looked up through Everything (es.exe).
@@ -36,6 +47,7 @@ struct Running {
     done: Arc<AtomicBool>,
     scanned: Arc<AtomicU64>,
     error: Arc<Mutex<Option<String>>>,
+    capped: bool,
 }
 
 /// The most results asked of Everything when no file contents are searched.
@@ -49,8 +61,10 @@ pub struct SearchHandle {
 }
 
 impl SearchHandle {
-    pub fn new(start: PathBuf, history: Vec<String>, pal: &Palette) -> SearchHandle {
-        let w = SearchWindow::new(start, history, pal.clone());
+    pub fn new(start: PathBuf, selected: Vec<PathBuf>, cfg: &crate::config::Config, pal: &Palette) -> SearchHandle {
+        let mut w = SearchWindow::new(start, cfg.search_history.clone(), pal.clone());
+        w.selected_paths = selected;
+        w.presets = cfg.search_presets.clone();
         SearchHandle { id: w.id, state: Arc::new(Mutex::new(w)) }
     }
 
@@ -91,15 +105,20 @@ impl SearchHandle {
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Visible(false));
     }
 
-    pub fn reveal(&self, ctx: &egui::Context, start: PathBuf) {
+    pub fn reveal(&self, ctx: &egui::Context, start: PathBuf, selected: Vec<PathBuf>) {
         let mut w = self.state.lock().unwrap();
+        w.selected_paths = selected;
+        if w.hidden || w.selected_paths.is_empty() {
+            w.only_selected = false;
+        }
         if w.hidden {
-            if w.use_everything {
+            if w.criteria.use_everything {
                 w.saved_start = start.to_string_lossy().into_owned();
             } else {
                 w.start = start.to_string_lossy().into_owned();
             }
             w.focus_pattern = true;
+            w.page = Page::General;
         }
         w.hidden = false;
         ctx.send_viewport_cmd_to(self.id, egui::ViewportCommand::Visible(true));
@@ -108,21 +127,22 @@ impl SearchHandle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Page { General, Advanced, Presets }
+
 pub struct SearchWindow {
     id: ViewportId,
     pal: Palette,
     actions: Vec<SearchAction>,
-    pattern: String,
+    criteria: Criteria,
+    page: Page,
+    selected_paths: Vec<PathBuf>,
+    only_selected: bool,
+    presets: Vec<Preset>,
+    preset_name: String,
     start: String,
-    text: String,
-    use_text: bool,
-    case_sensitive: bool,
-    regex: bool,
-    subdirs: bool,
-    include_dirs: bool,
-    include_hidden: bool,
-    use_everything: bool,
     saved_start: String,
+    saved_depth: Option<usize>,
     running: Option<Running>,
     results: Vec<PathBuf>,
     first_result: usize,
@@ -140,17 +160,15 @@ impl SearchWindow {
             id: ViewportId::from_hash_of("find-files"),
             pal,
             actions: Vec::new(),
-            pattern: history.first().cloned().unwrap_or_else(|| "*.*".into()),
+            criteria: Criteria { pattern: history.first().cloned().unwrap_or_else(|| "*.*".into()), ..Default::default() },
+            page: Page::General,
+            selected_paths: Vec::new(),
+            only_selected: false,
+            presets: Vec::new(),
+            preset_name: String::new(),
             start: start.to_string_lossy().into_owned(),
-            text: String::new(),
-            use_text: false,
-            case_sensitive: false,
-            regex: false,
-            subdirs: true,
-            include_dirs: true,
-            include_hidden: false,
-            use_everything: false,
             saved_start: String::new(),
+            saved_depth: None,
             running: None,
             results: Vec::new(),
             first_result: 0,
@@ -164,8 +182,10 @@ impl SearchWindow {
     }
 
     fn start_search(&mut self, ctx: &egui::Context) {
-        crate::config::Config::push_history(&mut self.history, &self.pattern);
         self.launch_search(ctx);
+        if self.running.is_some() {
+            crate::config::Config::push_history(&mut self.history, &self.criteria.pattern);
+        }
     }
 
     fn launch_search(&mut self, ctx: &egui::Context) {
@@ -176,24 +196,24 @@ impl SearchWindow {
         self.results.clear();
         self.first_result = 0;
         self.selected = 0;
-        if self.use_everything && self.pattern.trim().is_empty() {
-            self.status = "Type something to search for.".into();
-            return;
-        }
-        let query = Query {
-            mask: MaskSet::parse_loose(&self.pattern),
-            text: (self.use_text && !self.text.is_empty()).then(|| self.text.clone()),
-            case_sensitive: self.case_sensitive,
-            regex: self.regex,
-            subdirs: self.subdirs,
-            include_dirs: self.include_dirs && !(self.use_text && !self.text.is_empty()),
-            include_hidden: self.include_hidden,
-            everything: self.use_everything.then(|| self.pattern.clone()),
+        let mut query = match self.criteria.query() {
+            Ok(query) => query,
+            Err(message) => {
+                self.status = message;
+                return;
+            }
         };
-        let roots: Vec<PathBuf> = if self.use_everything && self.start.trim().is_empty() {
+        query.selection = self.only_selected && !self.criteria.use_everything;
+        let roots: Vec<PathBuf> = if query.selection {
+            self.selected_paths.clone()
+        } else if self.criteria.use_everything && self.start.trim().is_empty() {
+            if query.depth == Some(0) {
+                self.status = "Enter a folder to search the current folder only.".into();
+                return;
+            }
             vec![PathBuf::new()]
         } else {
-            self.start.split(';').map(|s| PathBuf::from(s.trim())).filter(|p| p.is_dir()).collect()
+            self.start.split(';').map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect()
         };
         if roots.is_empty() {
             self.status = "The start directory does not exist.".into();
@@ -205,6 +225,7 @@ impl SearchWindow {
         let scanned = Arc::new(AtomicU64::new(0));
         let error = Arc::new(Mutex::new(None));
         let (c2, d2, s2, e2, ctx2, id) = (cancel.clone(), done.clone(), scanned.clone(), error.clone(), ctx.clone(), self.id);
+        let capped = query.everything.is_some() && query.cap_results();
         std::thread::spawn(move || {
             let result = run_search(&roots, &query, &c2, &s2, |batch| {
                 let _ = tx.send(batch);
@@ -214,7 +235,7 @@ impl SearchWindow {
             d2.store(true, Ordering::Release);
             ctx2.request_repaint_of(id);
         });
-        self.running = Some(Running { rx, cancel, done, scanned, error });
+        self.running = Some(Running { rx, cancel, done, scanned, error, capped });
         self.status = "Searching...".into();
     }
 
@@ -230,7 +251,7 @@ impl SearchWindow {
         if done {
             let cancelled = r.cancel.load(Ordering::Relaxed);
             let error = r.error.lock().unwrap().take();
-            let capped = self.use_everything && !(self.use_text && !self.text.is_empty()) && self.results.len() >= ES_MAX_RESULTS;
+            let capped = r.capped && self.results.len() >= ES_MAX_RESULTS;
             self.status = match error {
                 Some(e) if !cancelled => e,
                 _ => format!(
@@ -283,81 +304,22 @@ impl SearchWindow {
                 ctx.request_repaint_after(std::time::Duration::from_millis(150));
             }
             egui::CentralPanel::default().frame(egui::Frame::new().fill(pal.face).inner_margin(12.0)).show(ui, |ui| {
-                egui::Grid::new("findgrid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-                    ui.label("Search for:");
-                    let hint = if self.use_everything { "foo bar   *.txt   ext:rs   case:Foo   (Everything's search syntax)" } else { "*.txt *.md | *.bak   (no wildcards = part of name)" };
-                    let resp = ui.add(crate::text_edit::field(&mut self.pattern, f32::INFINITY).hint_text(hint));
-                    if resp.changed() && self.use_everything {
-                        self.launch_search(&ctx);
-                    }
-                    if self.focus_pattern {
-                        resp.request_focus();
-                        self.focus_pattern = false;
-                    }
-                    if resp.lost_focus() && crate::dialogs::default_enter(ui) {
-                        enter_in_pattern = true;
-                        if self.running.is_none() {
-                            self.start_search(&ctx);
-                        } else if self.use_everything {
-                            crate::config::Config::push_history(&mut self.history, &self.pattern);
-                        }
-                    }
-                    ui.end_row();
-                    ui.label("Search in:");
-                    ui.add(crate::text_edit::field(&mut self.start, f32::INFINITY).hint_text(if self.use_everything { "(empty = everywhere)" } else { "" }));
-                    ui.end_row();
-                    ui.label("");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut self.subdirs, "Search subdirectories");
-                        ui.checkbox(&mut self.include_dirs, "Find directories too");
-                        ui.add_enabled(!self.use_everything, egui::Checkbox::new(&mut self.include_hidden, "Include hidden/system"));
-                        let toggled = ui
-                            .checkbox(&mut self.use_everything, "'Everything'")
-                            .on_hover_text("Instant name search through Everything (es.exe). Uses Everything's search syntax instead of masks; its own settings decide whether hidden files are found.")
-                            .changed();
-                        if toggled {
-                            if self.use_everything {
-                                self.saved_start = std::mem::take(&mut self.start);
-                                self.focus_pattern = true;
-                                self.launch_search(&ctx);
-                            } else {
-                                self.cancel();
-                                self.start = std::mem::take(&mut self.saved_start);
-                            }
-                        }
-                    });
-                    ui.end_row();
-                    ui.checkbox(&mut self.use_text, "Find text:");
-                    ui.add_enabled(self.use_text, crate::text_edit::field(&mut self.text, f32::INFINITY));
-                    ui.end_row();
-                    ui.label("");
-                    ui.add_enabled_ui(self.use_text, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut self.case_sensitive, "Case sensitive");
-                            ui.checkbox(&mut self.regex, "RegEx");
-                        });
-                    });
-                    ui.end_row();
+                self.tabs(ui);
+                let form_height = (ui.available_height() - 152.0).max(84.0);
+                let id = match self.page { Page::General => "find-general", Page::Advanced => "find-advanced", Page::Presets => "find-presets" };
+                crate::dialogs::scroll_panel(ui, pal, id, form_height, |ui| {
+                    enter_in_pattern = self.form(ui);
                 });
-                if !self.history.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Recent:").weak());
-                        for h in self.history.clone().iter().take(8) {
-                            if ui.small_button(h).clicked() {
-                                self.pattern = h.clone();
-                                if self.use_everything {
-                                    self.launch_search(&ctx);
-                                }
-                            }
-                        }
-                    });
-                }
                 ui.add_space(6.0);
                 let mut primary_clicked = false;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if self.running.is_none() {
                         let start = crate::dialogs::action_button(ui, "Start search", 110.0, true);
-                        if ui.add(start).clicked() {
+                        let preset = (self.page == Page::Presets).then(|| self.preset_index()).flatten();
+                        if ui.add_enabled(self.page != Page::Presets || preset.is_some(), start).clicked() {
+                            if let Some(i) = preset {
+                                self.load_preset(i);
+                            }
                             self.start_search(&ctx);
                             primary_clicked = true;
                         }
@@ -380,7 +342,7 @@ impl SearchWindow {
                         ui.spinner();
                     }
                 });
-                ui.label(RichText::new(&self.status).weak());
+                ui.add(egui::Label::new(RichText::new(&self.status).weak()).truncate()).on_hover_text(&self.status);
                 ui.add_space(4.0);
                 let keys_active = !ctx.text_edit_focused() && !egui::Popup::is_any_open(&ctx) && !enter_in_pattern;
                 let result = egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border))
@@ -388,7 +350,7 @@ impl SearchWindow {
                 if !matches!(result, SearchAction::None) {
                     action = result;
                 }
-                if !primary_clicked && !enter_in_pattern && matches!(action, SearchAction::None)
+                if self.page != Page::Presets && !primary_clicked && !enter_in_pattern && matches!(action, SearchAction::None)
                     && self.running.is_none() && crate::dialogs::default_enter(ui)
                 {
                     self.start_search(&ctx);
@@ -403,7 +365,7 @@ impl SearchWindow {
                     }
                 });
             }
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if !egui::Popup::is_any_open(&ctx) && ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.cancel();
                 action = SearchAction::Close;
             }
@@ -530,12 +492,12 @@ fn es_args(root: &Path, q: &Query, search: &str, instance: Option<&str>) -> Vec<
     if let Some(name) = instance {
         args.extend(["-instance".to_string(), name.to_string()]);
     }
-    // With a text filter a cut-off list would silently hide matches.
-    if q.text.is_none() {
+    // Applying a limit before local filtering would silently hide matches.
+    if q.cap_results() {
         args.extend(["-n".to_string(), ES_MAX_RESULTS.to_string()]);
     }
     if !root.as_os_str().is_empty() {
-        args.extend([if q.subdirs { "-path" } else { "-parent" }.to_string(), es_path_arg(root)]);
+        args.extend([if q.depth == Some(0) { "-parent" } else { "-path" }.to_string(), es_path_arg(root)]);
     }
     if !q.include_dirs {
         args.push("/a-d".to_string());
@@ -608,10 +570,11 @@ fn run_everything(es: &Path, roots: &[PathBuf], q: &Query, search: &str, matcher
         let mut on_line = |text: &str| {
             scanned.fetch_add(1, Ordering::Relaxed);
             let p = PathBuf::from(text);
-            if let Some(m) = matcher {
-                if p.is_dir() || !m.file_contains(&p, cancel) {
-                    return;
-                }
+            if q.limits != Limits::default() && !p.metadata().is_ok_and(|meta| q.limits.matches(&meta)) {
+                return;
+            }
+            if let Some(m) = matcher && !m.accepts(&p, q.exclude_text, cancel) {
+                return;
             }
             batch.push(p);
             if batch.len() >= 200 || last_emit.elapsed().as_millis() > 200 {
@@ -645,23 +608,88 @@ fn run_everything(es: &Path, roots: &[PathBuf], q: &Query, search: &str, matcher
     result
 }
 
+impl Query {
+    fn text_matcher(&self) -> Result<Option<TextMatcher>, String> {
+        self.text.as_ref().map(|t| TextMatcher::new(t, self.case_sensitive, self.regex, self.whole_words))
+            .transpose().map_err(|e| format!("Invalid regular expression: {e}"))
+    }
+
+    fn cap_results(&self) -> bool {
+        self.text.is_none() && self.limits == Limits::default()
+    }
+
+    fn accepts(&self, path: &Path, meta: &std::fs::Metadata, matcher: Option<&TextMatcher>, cancel: &AtomicBool) -> bool {
+        if meta.is_dir() && (!self.include_dirs || matcher.is_some()) {
+            return false;
+        }
+        let Some(name) = path.file_name() else { return false };
+        let name = name.to_string_lossy();
+        let matches = match &self.name_regex {
+            Some(regex) => regex.is_match(&name),
+            None => self.mask.matches(&name, meta.is_dir()),
+        };
+        matches && self.limits.matches(meta) && matcher.is_none_or(|m| m.accepts(path, self.exclude_text, cancel))
+    }
+}
+
 /// Finds files and reports them in batches: by walking the roots, or through
 /// Everything if the query asks for it. An error is for the user to read.
 pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &AtomicU64, mut emit: impl FnMut(Vec<PathBuf>)) -> Result<(), String> {
     use std::os::windows::fs::MetadataExt;
-    let matcher = q.text.as_ref().map(|t| TextMatcher::new(t, q.case_sensitive, q.regex)).transpose().map_err(|e| format!("Invalid regular expression: {e}"))?;
+    let matcher = q.text_matcher()?;
     if let Some(search) = &q.everything {
+        if let Some(root) = roots.iter().find(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
+            return Err(format!("Invalid search folder: {}", root.display()));
+        }
         let es = find_es().ok_or("Everything's es.exe was not found: put it in PATH or next to MCommander (voidtools.com/downloads).")?;
         return run_everything(&es, roots, q, search, matcher.as_ref(), cancel, scanned, &mut emit);
     }
     let mut batch = Vec::new();
     let mut last_emit = std::time::Instant::now();
-    let mut stack: Vec<PathBuf> = roots.to_vec();
-    while let Some(dir) = stack.pop() {
+    let mut stack = Vec::new();
+    let mut root_error = None;
+    let mut report = |path: PathBuf| {
+        batch.push(path);
+        if batch.len() >= 200 || last_emit.elapsed().as_millis() > 200 {
+            emit(std::mem::take(&mut batch));
+            last_emit = std::time::Instant::now();
+        }
+    };
+    for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if q.selection {
+            let meta = match root.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(e) => {
+                    root_error.get_or_insert_with(|| format!("{}: {e}", root.display()));
+                    continue;
+                }
+            };
+            if !meta.is_dir() {
+                scanned.fetch_add(1, Ordering::Relaxed);
+                if q.accepts(root, &meta, matcher.as_ref(), cancel) {
+                    report(root.clone());
+                }
+                continue;
+            }
+        }
+        stack.push((root.clone(), 0));
+    }
+    while let Some((dir, depth)) = stack.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if depth == 0 {
+                    root_error.get_or_insert_with(|| format!("{}: {e}", dir.display()));
+                }
+                continue;
+            }
+        };
         for e in rd.flatten() {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -672,75 +700,79 @@ pub fn run_search(roots: &[PathBuf], q: &Query, cancel: &AtomicBool, scanned: &A
             if !q.include_hidden && attrs & (crate::format::ATTR_HIDDEN | crate::format::ATTR_SYSTEM) != 0 {
                 continue;
             }
-            let name = e.file_name().to_string_lossy().into_owned();
-            let is_dir = meta.is_dir();
-            if is_dir && q.subdirs && attrs & crate::format::ATTR_REPARSE == 0 {
-                stack.push(e.path());
+            let path = e.path();
+            if meta.is_dir() && q.depth.is_none_or(|limit| depth < limit) && attrs & crate::format::ATTR_REPARSE == 0 {
+                stack.push((path.clone(), depth + 1));
             }
-            if is_dir && !q.include_dirs {
-                continue;
-            }
-            if !q.mask.matches(&name, is_dir) {
-                continue;
-            }
-            if let Some(m) = &matcher {
-                if is_dir || !m.file_contains(&e.path(), cancel) {
-                    continue;
-                }
-            }
-            batch.push(e.path());
-            if batch.len() >= 200 || last_emit.elapsed().as_millis() > 200 {
-                emit(std::mem::take(&mut batch));
-                last_emit = std::time::Instant::now();
+            if q.accepts(&path, &meta, matcher.as_ref(), cancel) {
+                report(path);
             }
         }
     }
     if !batch.is_empty() {
         emit(batch);
     }
-    Ok(())
+    root_error.map_or(Ok(()), Err)
 }
 
 pub enum TextMatcher {
     Bytes { needles: Vec<Vec<u8>>, case_sensitive: bool },
     Regex(regex::bytes::Regex),
+    Decoded(regex::Regex, usize),
 }
 
 impl TextMatcher {
-    pub fn new(text: &str, case_sensitive: bool, regex: bool) -> Result<TextMatcher, String> {
+    pub fn new(text: &str, case_sensitive: bool, regex: bool, whole_words: bool) -> Result<TextMatcher, String> {
         if regex {
             let pat = if case_sensitive { text.to_string() } else { format!("(?i){text}") };
             return regex::bytes::Regex::new(&pat).map(TextMatcher::Regex).map_err(|e| e.to_string());
+        }
+        if whole_words || (!case_sensitive && !text.is_ascii()) {
+            let mut pattern = regex::escape(text);
+            if whole_words {
+                pattern = format!(r"\b{pattern}\b");
+            }
+            let re = regex::RegexBuilder::new(&pattern).case_insensitive(!case_sensitive).build().map_err(|e| e.to_string())?;
+            return Ok(Self::Decoded(re, text.len() * 4 + 8));
         }
         let norm = |s: &str| if case_sensitive { s.to_string() } else { s.to_lowercase() };
         let t = norm(text);
         let utf8 = t.as_bytes().to_vec();
         let utf16: Vec<u8> = t.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
-        let (ansi, _, _) = encoding_rs::WINDOWS_1252.encode(&t);
+        let (ansi, _, unmappable) = encoding_rs::WINDOWS_1252.encode(&t);
         let mut needles = vec![utf8, utf16];
-        if ansi.as_ref() != needles[0].as_slice() {
+        if !unmappable && ansi.as_ref() != needles[0].as_slice() {
             needles.push(ansi.into_owned());
         }
         Ok(TextMatcher::Bytes { needles, case_sensitive })
     }
 
-    pub fn file_contains(&self, path: &Path, cancel: &AtomicBool) -> bool {
-        let Ok(mut f) = std::fs::File::open(path) else { return false };
-        let overlap = 1024;
+    fn accepts(&self, path: &Path, exclude: bool, cancel: &AtomicBool) -> bool {
+        // An unreadable or cancelled file is never a successful negative match.
+        self.file_contains(path, cancel).is_ok_and(|found| found != exclude)
+    }
+
+    fn file_contains(&self, path: &Path, cancel: &AtomicBool) -> std::io::Result<bool> {
+        let mut f = std::fs::File::open(path)?;
+        if let Self::Decoded(re, overlap) = self {
+            return contains_decoded(&mut f, re, *overlap, cancel);
+        }
+        let overlap = match self {
+            Self::Bytes { needles, .. } => needles.iter().map(Vec::len).max().unwrap_or(0),
+            _ => 1024,
+        };
         let mut buf = vec![0u8; 1 << 20];
         let mut carry: Vec<u8> = Vec::new();
         loop {
             if cancel.load(Ordering::Relaxed) {
-                return false;
+                return Err(std::io::ErrorKind::Interrupted.into());
             }
-            let n = match f.read(&mut buf) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => n,
-            };
+            let n = f.read(&mut buf)?;
+            if n == 0 { return Ok(false); }
             let mut chunk = std::mem::take(&mut carry);
             chunk.extend_from_slice(&buf[..n]);
             if self.matches(&chunk) {
-                return true;
+                return Ok(true);
             }
             let keep = chunk.len().min(overlap);
             carry = chunk[chunk.len() - keep..].to_vec();
@@ -749,6 +781,7 @@ impl TextMatcher {
 
     fn matches(&self, data: &[u8]) -> bool {
         match self {
+            TextMatcher::Decoded(..) => unreachable!("decoded text uses a separate stream"),
             TextMatcher::Regex(re) => re.is_match(data),
             TextMatcher::Bytes { needles, case_sensitive } => {
                 let lowered;
@@ -764,12 +797,53 @@ impl TextMatcher {
     }
 }
 
+/// Retain both word boundaries when a match crosses a read or a UTF-16 code unit.
+fn contains_decoded(file: &mut impl Read, re: &regex::Regex, overlap: usize, cancel: &AtomicBool) -> std::io::Result<bool> {
+    use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
+    let mut buffer = vec![0; 64 * 1024];
+    let mut text = String::new();
+    let mut decoder = None;
+    let mut trimmed = false;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        let n = file.read(&mut buffer)?;
+        let bytes = &buffer[..n];
+        let decoder = decoder.get_or_insert_with(|| {
+            let encoding = Encoding::for_bom(bytes).map(|(enc, _)| enc).unwrap_or_else(|| {
+                if std::str::from_utf8(bytes).is_err_and(|e| e.error_len().is_some()) { WINDOWS_1252 } else { UTF_8 }
+            });
+            encoding.new_decoder_with_bom_removal()
+        });
+        text.reserve(decoder.max_utf8_buffer_length(n).unwrap());
+        let (_, used, _) = decoder.decode_to_string(bytes, &mut text, n == 0);
+        debug_assert_eq!(used, n);
+        // The end of a chunk is not necessarily the end of a word.
+        if re.find_iter(&text).any(|m| (!trimmed || m.start() > 0) && (n == 0 || m.end() < text.len())) {
+            return Ok(true);
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        if text.len() > overlap {
+            let cut = text.floor_char_boundary(text.len() - overlap);
+            text.drain(..cut);
+            trimmed |= cut != 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn results_frame(search: &mut SearchWindow, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(780.0, 620.0));
+        search_frame(search, ctx, screen, events)
+    }
+
+    fn search_frame(search: &mut SearchWindow, ctx: &egui::Context, screen: egui::Rect, events: Vec<egui::Event>) -> egui::FullOutput {
         let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| search.ui(ui));
         frame.textures_delta.clear();
         frame
@@ -794,9 +868,51 @@ mod tests {
         search.focus_pattern = false;
         let long_path = "long-folder\\".repeat(16);
         search.results = (0..262).map(|i| PathBuf::from(format!(r"C:\{long_path}{i}.txt"))).collect();
-        // The form's grid measures its columns on the first frame.
+        // Prime the viewport before sending pointer events.
         results_frame(&mut search, &ctx, vec![]);
         (search, ctx)
+    }
+
+    #[test]
+    fn search_tabs_save_and_restore_filters_in_a_short_window() {
+        for pal in [Palette::light(), Palette::dark()] {
+            let (mut search, ctx) = search_with_results(&pal);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 360.0));
+            let frame = |search: &mut SearchWindow, events| search_frame(search, &ctx, screen, events);
+            let click = |search: &mut SearchWindow, label: &str| {
+                let output = frame(search, vec![]);
+                let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        let center = t.pos + t.galley.size() * 0.5;
+                        s.clip_rect.contains(center).then_some(center)
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("Missing or clipped: {label}"));
+                assert!(screen.contains(pos));
+                for pressed in [true, false] {
+                    frame(search, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    }]);
+                }
+            };
+            click(&mut search, "Advanced");
+            click(&mut search, "Last 7 days");
+            assert!(search.criteria.advanced.active());
+            let saved = search.criteria.clone();
+            click(&mut search, "Load/Save");
+            search.preset_name = "Recent".into();
+            click(&mut search, "Save");
+            assert!(matches!(search.actions.pop(), Some(SearchAction::PresetsChanged(p)) if p.len() == 1));
+            search.criteria = Criteria::default();
+            search.start = r"C:\new".into();
+            click(&mut search, "Load");
+            assert_eq!(search.criteria, saved);
+            assert_eq!(search.start, r"C:\new");
+            assert!(search.page == Page::General);
+            click(&mut search, "Load/Save");
+            click(&mut search, "Delete");
+            assert!(matches!(search.actions.pop(), Some(SearchAction::PresetsChanged(p)) if p.is_empty()));
+        }
     }
 
     #[test]
@@ -854,10 +970,127 @@ mod tests {
             key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: Modifiers::NONE,
         }]);
         assert_eq!((search.selected, search.first_result), (1, 1));
-        search.use_everything = true;
-        search.pattern.clear();
+        search.criteria.use_everything = true;
+        search.criteria.pattern.clear();
         search.launch_search(&ctx);
         assert_eq!(search.first_result, 0);
+    }
+
+    #[test]
+    fn selected_files_and_directories_honor_depth_and_filename_regex() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let selected = root.join("Выбор 1");
+        let sub = selected.join("sub");
+        std::fs::create_dir_all(sub.join("deep")).unwrap();
+        for path in [root.join("A0.txt"), root.join("A1.txt"), selected.join("A2.txt"),
+            sub.join("a3.TXT"), sub.join("copy a3.txt"), sub.join("deep").join("A4.txt")]
+        {
+            std::fs::write(path, "data").unwrap();
+        }
+        let roots = [root.join("A1.txt"), selected.clone()];
+        let run = |depth| {
+            let mut query = Criteria { pattern: r"^a\d\.txt$".into(), name_regex: true, depth, ..Default::default() }.query().unwrap();
+            query.selection = true;
+            let mut paths = Vec::new();
+            run_search(&roots, &query, &AtomicBool::new(false), &AtomicU64::new(0), |b| paths.extend(b)).unwrap();
+            paths
+        };
+        assert_eq!(run(Some(0)), [root.join("A1.txt"), selected.join("A2.txt")]);
+        assert_eq!(run(Some(1)), [root.join("A1.txt"), selected.join("A2.txt"), sub.join("a3.TXT")]);
+        assert_eq!(run(None).len(), 4);
+        assert!(Criteria { pattern: "(".into(), name_regex: true, ..Default::default() }.query().is_err());
+    }
+
+    #[test]
+    fn missing_search_root_reports_the_error_and_keeps_other_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let hit = dir.path().join("file.txt");
+        std::fs::write(&hit, "content").unwrap();
+        let roots = [dir.path().to_owned(), dir.path().join("missing")];
+        let mut paths = Vec::new();
+        let query = Criteria::default().query().unwrap();
+        let result = run_search(&roots, &query, &AtomicBool::new(false), &AtomicU64::new(0), |b| paths.extend(b));
+        assert!(result.unwrap_err().contains("missing"));
+        assert_eq!(paths, [hit]);
+    }
+
+    #[test]
+    fn advanced_limits_are_inclusive_and_applied_after_descending_into_subfolders() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("child");
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("one.bin");
+        std::fs::write(&path, [0; 1024]).unwrap();
+        std::fs::write(folder.join("small.bin"), [0; 1023]).unwrap();
+        std::fs::write(folder.join("large.bin"), [0; 1025]).unwrap();
+        let day = chrono::DateTime::<chrono::Local>::from(path.metadata().unwrap().modified().unwrap()).date_naive();
+        let advanced = criteria::Advanced {
+            min_size: "1".into(), max_size: "1".into(), unit: 1,
+            from: day.format("%d.%m.%Y").to_string(), to: day.to_string(), read_only: false,
+        };
+        let mut c = Criteria { advanced, ..Default::default() };
+        let mut paths = Vec::new();
+        let q = c.query().unwrap();
+        assert!(!q.include_dirs);
+        run_search(&[dir.path().to_owned()], &q, &AtomicBool::new(false), &AtomicU64::new(0), |b| paths.extend(b)).unwrap();
+        assert_eq!(paths, std::slice::from_ref(&path));
+        c.advanced.read_only = true;
+        assert!(!c.query().unwrap().limits.matches(&path.metadata().unwrap()));
+        c.advanced.read_only = false;
+        c.advanced.to.clear();
+        c.advanced.from = day.succ_opt().unwrap().to_string();
+        assert!(!c.query().unwrap().limits.matches(&path.metadata().unwrap()));
+        c.advanced.to = day.to_string();
+        assert!(c.query().is_err());
+        c.advanced.from = "2026-02-31".into();
+        assert!(c.query().is_err());
+        c.advanced.from.clear();
+        for invalid in ["-1", "2", "abc", "18446744073709551615"] {
+            c.advanced.min_size = invalid.into();
+            assert!(c.query().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn whole_words_and_negative_search_require_successful_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("текст.txt");
+        let words = TextMatcher::new("слово", false, false, true).unwrap();
+        let literal = TextMatcher::new("сло", false, false, false).unwrap();
+        let cancel = AtomicBool::new(false);
+        assert!(!words.accepts(&file, true, &cancel));
+        for (text, hit) in [("словосочетание", false), ("Это СЛОВО!", true), ("", false)] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(words.accepts(&file, false, &cancel), hit);
+            assert_eq!(words.accepts(&file, true, &cancel), !hit);
+            assert_eq!(literal.accepts(&file, false, &cancel), !text.is_empty());
+            let utf16: Vec<_> = std::iter::once(0xfeff).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+            std::fs::write(&file, utf16).unwrap();
+            assert_eq!(words.accepts(&file, false, &cancel), hit);
+            assert_eq!(literal.accepts(&file, false, &cancel), !text.is_empty());
+        }
+        assert!(!words.accepts(&file, true, &AtomicBool::new(true)));
+        let word = TextMatcher::new("word", false, false, true).unwrap();
+        for (offset, suffix, hit) in [(4, "ing", false), (2, "!", true), (4, "", true)] {
+            std::fs::write(&file, format!("{}word{suffix}", " ".repeat(65536 - offset))).unwrap();
+            assert_eq!(word.accepts(&file, false, &cancel), hit);
+        }
+    }
+
+    #[test]
+    fn saved_search_round_trips_filters_and_unicode_without_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config { file: dir.path().join("test.ini"), ..Default::default() };
+        let criteria = Criteria {
+            pattern: r"^лог\d+".into(), name_regex: true, depth: Some(2), include_hidden: true,
+            use_text: true, text: " запрос = \"тест\" ".into(), exclude_text: true, whole_words: true,
+            advanced: criteria::Advanced { min_size: "12".into(), unit: 2, read_only: true, ..Default::default() },
+            ..Default::default()
+        };
+        cfg.search_presets.push(Preset { name: "Логи".into(), criteria });
+        cfg.save().unwrap();
+        assert_eq!(crate::config::Config::load(cfg.file).search_presets, cfg.search_presets);
     }
 
     #[test]
@@ -883,16 +1116,16 @@ mod tests {
             text: None,
             case_sensitive: false,
             regex: false,
-            subdirs: true,
             include_dirs: false,
             include_hidden: true,
             everything: None,
+            ..Default::default()
         };
         assert_eq!(run(base.clone()), ["notes.txt", "other.txt", "wide.txt"]);
         assert_eq!(run(Query { text: Some("hello".into()), ..base.clone() }), ["notes.txt", "wide.txt"]);
         assert_eq!(run(Query { text: Some("Hello".into()), case_sensitive: true, ..base.clone() }), ["notes.txt"]);
         assert_eq!(run(Query { text: Some(r"W\w+d".into()), regex: true, ..base.clone() }), ["notes.txt"]);
-        assert_eq!(run(Query { subdirs: false, mask: MaskSet::parse_loose("read"), ..base.clone() }), ["readme.md"]);
+        assert_eq!(run(Query { depth: Some(0), mask: MaskSet::parse_loose("read"), ..base.clone() }), ["readme.md"]);
         assert_eq!(run(Query { mask: MaskSet::parse_loose("b"), include_dirs: true, ..base }), ["b"]);
     }
 
@@ -909,10 +1142,10 @@ mod tests {
             text: None,
             case_sensitive: false,
             regex: false,
-            subdirs: true,
             include_dirs: true,
             include_hidden: false,
             everything: None,
+            ..Default::default()
         }
     }
 
@@ -925,7 +1158,7 @@ mod tests {
         assert_eq!(es_args(Path::new(""), &q, "  foo bar  ", None), tail(&["-n", "100000", "-s*", "foo bar"]));
         // A folder, with and without its subfolders.
         assert_eq!(es_args(Path::new(r"D:\AI stuff"), &q, "x", None), tail(&["-n", "100000", "-path", r#""D:\AI stuff""#, "-s*", "x"]));
-        let flat = Query { subdirs: false, ..q.clone() };
+        let flat = Query { depth: Some(0), ..q.clone() };
         assert_eq!(es_args(Path::new(r"D:\AI stuff"), &flat, "x", None), tail(&["-n", "100000", "-parent", r#""D:\AI stuff""#, "-s*", "x"]));
         // Files only; no cut-off when file contents are searched.
         let files = Query { include_dirs: false, text: Some("needle".into()), ..q.clone() };
@@ -1016,12 +1249,30 @@ mod tests {
     }
 
     #[test]
+    fn everything_filters_metadata_before_reporting_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let hit = dir.path().join("hit.txt");
+        let miss = dir.path().join("miss.txt");
+        std::fs::write(&hit, "1234").unwrap();
+        std::fs::write(&miss, "123").unwrap();
+        let q = Criteria {
+            use_everything: true,
+            advanced: criteria::Advanced { min_size: "4".into(), ..Default::default() },
+            ..Default::default()
+        }.query().unwrap();
+        assert!(!es_args(dir.path(), &q, "*", None).iter().any(|a| a == "-n"));
+        let (paths, result) = through_es(&q, &[PathBuf::new()], &format!("list:{};{}", hit.display(), miss.display()));
+        result.unwrap();
+        assert_eq!(paths, [hit.to_string_lossy()]);
+    }
+
+    #[test]
     fn es_results_can_be_filtered_by_file_contents() {
         let dir = tempfile::tempdir().unwrap();
         let (hit, miss) = (dir.path().join("hit.txt"), dir.path().join("miss.txt"));
         std::fs::write(&hit, "a needle here").unwrap();
         std::fs::write(&miss, "nothing").unwrap();
-        let matcher = TextMatcher::new("needle", false, false).unwrap();
+        let matcher = TextMatcher::new("needle", false, false, false).unwrap();
         let q = Query { text: Some("needle".into()), ..everything_query() };
         let search = format!("list:{};{}", hit.display(), miss.display());
         let mut out = Vec::new();
