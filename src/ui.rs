@@ -889,6 +889,8 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
         ([width, width, width, width, 0.0], 4)
     };
     let sort = app.tab(side).sort;
+    let fnt = font(app);
+    let arrow_size = fnt.size.min(rect.height() - 4.0);
     // Columns that don't fit a narrow panel are cut off at its edge.
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, pal.col_header_bg);
@@ -903,12 +905,24 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width:
         } else if resp.hovered() {
             painter.rect_filled(r, 0.0, pal.hover);
         }
-        let descending = matches!(column, SortColumn::Size | SortColumn::Date) != sort.reverse;
-        let label = if sorted { format!("{}{title}", if descending { "\u{2193}" } else { "\u{2191}" }) } else { title.to_string() };
-        let right_aligned = full && column == SortColumn::Size;
-        let align = if right_aligned { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-        let tx = if right_aligned { r.right() - 4.0 } else { r.left() + 4.0 };
-        painter.with_clip_rect(r.intersect(rect)).text(pos2(tx, r.center().y), align, label, font(app), pal.text);
+        let content = painter.with_clip_rect(r.intersect(rect));
+        let label = content.layout_no_wrap(title.to_owned(), fnt.clone(), pal.text);
+        let arrow_space = if sorted { arrow_size + 2.0 } else { 0.0 };
+        let left = r.left() + 4.0 + arrow_space;
+        let right = r.right() - 4.0 - label.size().x;
+        let tx = match (full && column == SortColumn::Size, sorted) {
+            (true, true) => right.max(left),
+            (true, false) => right,
+            _ => left,
+        };
+        if sorted {
+            let descending = matches!(column, SortColumn::Size | SortColumn::Date) != sort.reverse;
+            let center = pos2(tx - arrow_space + arrow_size * 0.5, r.center().y);
+            let arrow_rect = Rect::from_center_size(center, vec2(arrow_size, arrow_size));
+            paint_icons::paint(&content, arrow_rect, Icon::SortArrow { descending }, pal.text);
+        }
+        let label_pos = Align2::LEFT_CENTER.anchor_size(pos2(tx, r.center().y), label.size()).min;
+        content.galley(label_pos, label, pal.text);
         painter.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, pal.col_sep));
         if resp.secondary_clicked() {
             app.open_view_mode_menu(side, resp.interact_pointer_pos().unwrap_or(r.center()));
@@ -5253,20 +5267,32 @@ mod tests {
                 draw_frame(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
             }
         };
+        let assert_arrow = |app: &mut App, title: &str, descending| {
+            let frame = draw_frame(app, &ctx, Vec::new());
+            let (label, clip) = painted_text(&frame, header).find(|(text, _)| text.galley.text() == title).unwrap();
+            let head = frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path) if clipped.clip_rect == clip && path.closed && path.fill == app.pal.text => {
+                    Some(path.points.as_slice())
+                }
+                _ => None,
+            }).unwrap();
+            let [tip, right, left] = head else { panic!("Expected an arrowhead") };
+            assert_eq!(tip.y > right.y, descending);
+            assert!(head.iter().all(|p| clip.contains(*p) && p.x < label.pos.x));
+            assert!(right.x - left.x >= 8.0);
+        };
         let initial_right_sort = app.tab(Side::Right).sort;
         click_header(&mut app, 1);
         assert_eq!(app.tab(Side::Left).sort.column, SortColumn::Ext);
         assert_eq!(app.active, Side::Left);
         assert_eq!(app.tab(Side::Right).sort, initial_right_sort);
         assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
-        let frame = draw_frame(&mut app, &ctx, Vec::new());
-        assert!(painted_text(&frame, header).any(|(text, _)| text.galley.text() == "↑Ext"));
+        assert_arrow(&mut app, "Ext", false);
 
         click_header(&mut app, 1);
         assert!(app.tab(Side::Left).sort.reverse);
         assert_eq!(app.tab(Side::Left).entries[1].name, "a.zip");
-        let frame = draw_frame(&mut app, &ctx, Vec::new());
-        assert!(painted_text(&frame, header).any(|(text, _)| text.galley.text() == "↓Ext"));
+        assert_arrow(&mut app, "Ext", true);
 
         for (index, column) in [(0, SortColumn::Name), (3, SortColumn::Date), (2, SortColumn::Size)] {
             click_header(&mut app, index);
@@ -5276,6 +5302,11 @@ mod tests {
         assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
         app.exec(&ctx, Cmd::Full);
         assert_eq!(app.tab(Side::Left).sort.column, SortColumn::Size);
+        app.cfg.columns[1] = 20.0;
+        for theme in [crate::config::ThemeMode::Light, crate::config::ThemeMode::Dark] {
+            app.cfg.theme = theme;
+            assert_arrow(&mut app, "Size", true);
+        }
     }
 
     #[test]
