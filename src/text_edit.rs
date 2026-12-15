@@ -118,7 +118,8 @@ impl Widget for Field<'_> {
         } else {
             ui.data(|data| data.get_temp(state_id)).unwrap_or_default()
         };
-        let mut popup = Popup::context_menu(&resp).id(menu_id);
+        let layout = crate::menu::Layout::new(ui.ctx());
+        let mut popup = Popup::context_menu(&resp).id(menu_id).frame(layout.frame(ui.ctx()));
         if keyboard {
             popup = popup.anchor(&resp);
         }
@@ -127,7 +128,7 @@ impl Widget for Field<'_> {
         }
         let action = popup.show(|ui| {
             let focus = !ui.is_sizing_pass() && std::mem::take(&mut focus_first);
-            menu(ui, can_undo, selection.is_some_and(|r| !r.is_empty()), !text.as_str().is_empty(), self.password, focus)
+            menu(ui, &layout, can_undo, selection.is_some_and(|r| !r.is_empty()), !text.as_str().is_empty(), self.password, focus)
         }).and_then(|menu| menu.inner);
         if menu_open(ui.ctx(), id) {
             ui.data_mut(|data| data.insert_temp(state_id, (selection, keyboard, focus_first, can_undo)));
@@ -150,10 +151,10 @@ impl Widget for Field<'_> {
     }
 }
 
-fn menu(ui: &mut Ui, can_undo: bool, selected: bool, has_text: bool, password: bool, mut focus_first: bool) -> Option<Event> {
+fn menu(ui: &mut Ui, layout: &crate::menu::Layout, can_undo: bool, selected: bool, has_text: bool, password: bool, mut focus_first: bool) -> Option<Event> {
     let key = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     let mut button = |ui: &mut Ui, enabled, label, shortcut| {
-        let response = ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut));
+        let response = layout.button(ui, enabled, label, shortcut);
         if enabled && std::mem::take(&mut focus_first) {
             response.request_focus();
         }

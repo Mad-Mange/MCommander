@@ -14,6 +14,7 @@ mod format;
 mod icons;
 mod ini;
 mod mask;
+mod menu;
 mod ops;
 mod paint_icons;
 mod panel;

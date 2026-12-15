@@ -1922,8 +1922,7 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
 
 pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let Some(popup) = &mut app.popup else { return };
-    let pal = app.pal.clone();
-    let fnt = FontId::proportional(app.cfg.font_size);
+    let mut layout = crate::menu::Layout::new(ctx);
     let n = popup.items.len();
     let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
     let previous_selection = popup.sel;
@@ -1955,25 +1954,26 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
-    if !selectable(popup.sel, &popup.items) {
-        if let Some(i) = (0..n).find(|&i| selectable(i, &popup.items)) {
-            popup.sel = i;
-        }
+    // A disabled row under the mouse is an anchor for arrows, never a command.
+    if popup.reveal_selection && !selectable(popup.sel, &popup.items)
+        && let Some(i) = (0..n).find(|&i| selectable(i, &popup.items))
+    {
+        popup.sel = i;
     }
     let mut chosen: Option<Cmd> = None;
     let mut close = esc;
-    if enter || was_history && (left || right) {
-        chosen = popup.items.get(popup.sel).and_then(|i| i.cmd.clone());
-        close = true;
-    }
     let screen = ctx.content_rect();
     let style = ctx.global_style();
-    let frame = egui::Frame::popup(&style).fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(3.0);
+    let frame = layout.frame(ctx);
     let margin = frame.total_margin().sum();
-    let row_h = app_row_height(&fnt);
+    let row_h = layout.height();
     let main_menu = popup.menu.is_some();
     let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
-    let icon_column = if drive_menu { DRIVE_MENU_ICON_COLUMN } else { 0.0 };
+    if drive_menu {
+        layout.column = DRIVE_MENU_ICON_COLUMN;
+    } else if was_history {
+        layout.column = 0.0;
+    }
     let anchor = match popup.placement {
         PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
         PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline-preview")),
@@ -1982,10 +1982,8 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let width = if let Some(field) = anchor.as_ref().filter(|_| was_history) {
         (field.rect.width() - margin.x).max(1.0)
     } else {
-        let measure = |s: &str| ctx.fonts_mut(|f| f.layout_no_wrap(s.to_owned(), fnt.clone(), pal.text)).size().x;
-        let label_w = popup.items.iter().map(|i| measure(&i.label)).fold(0.0, f32::max);
-        let detail_w = popup.items.iter().map(|i| measure(&i.detail)).fold(0.0, f32::max);
-        (label_w + detail_w + icon_column + 48.0).clamp(200.0, (screen.width() - 20.0).max(200.0))
+        layout.width(ctx, popup.items.iter().map(|i| (i.label.as_str(), i.detail.as_str())))
+            .clamp(200.0, (screen.width() - 20.0).max(200.0))
     }.min((screen.width() - margin.x).max(1.0));
 
     let mut render_items = |ui: &mut Ui, max_h: f32| {
@@ -2001,24 +1999,35 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         }
         egui::ScrollArea::vertical().id_salt(scroll_id).min_scrolled_height(0.0).animated(false).show(ui, |ui| {
             let row_width = ui.available_width();
+            let tracking = !popup.reveal_selection && !up && !down && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+            // Reserve one background behind all rows. A later hover can supersede an earlier row.
+            let background = ui.painter().add(egui::Shape::Noop);
+            let mut highlight = None;
             for (i, item) in popup.items.iter().enumerate() {
                 if item.cmd.is_none() && item.label.is_empty() {
-                    ui.separator();
+                    if ui.separator().hovered() && tracking {
+                        popup.sel = i;
+                    }
                     continue;
                 }
-                let (r, resp) = ui.allocate_exact_size(vec2(row_width, row_h), Sense::click());
-                if !popup.reveal_selection && resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+                let sense = if item.cmd.is_some() { Sense::click() } else { Sense::hover() };
+                let (r, resp) = ui.allocate_exact_size(vec2(row_width, row_h), sense);
+                if tracking && resp.hovered() {
                     popup.sel = i;
                 }
-                if i == popup.sel {
-                    ui.painter().rect_filled(r, 2.0, pal.cursor_fill);
+                if i == popup.sel && item.cmd.is_some() {
+                    highlight = Some((i, r));
                     if popup.reveal_selection || up || down {
                         ui.scroll_to_rect(r, None);
                     }
                 }
-                let color = if item.cmd.is_some() { pal.text } else { pal.text_dim };
-                let left = r.left() + 8.0;
+                let row = crate::menu::Row {
+                    label: &item.label, detail: &item.detail, enabled: item.cmd.is_some(), checked: item.checked,
+                };
+                layout.paint(ui, r, &row);
                 if drive_menu {
+                    let color = layout.palette.text;
+                    let left = r.left() + crate::menu::INSET;
                     let icon_r = Rect::from_min_size(pos2(left, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
                     match item.cmd {
                         Some(Cmd::GotoDrive(_, letter)) => paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color),
@@ -2026,14 +2035,13 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
                         _ => {}
                     }
                 }
-                ui.painter().text(pos2(left + icon_column, r.center().y), Align2::LEFT_CENTER, &item.label, fnt.clone(), color);
-                if !item.detail.is_empty() {
-                    ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, &item.detail, fnt.clone(), color);
-                }
                 if resp.clicked() && item.cmd.is_some() {
                     chosen = item.cmd.clone();
                     close = true;
                 }
+            }
+            if let Some((i, rect)) = highlight && i == popup.sel {
+                ui.painter().set(background, layout.highlight(rect));
             }
         });
         if !ui.is_sizing_pass() {
@@ -2071,6 +2079,10 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             .constrain_to(bounds)
             .show(ctx, |ui| frame.show(ui, |ui| render_items(ui, (bounds.height() - margin.y).max(1.0))).inner))
     };
+    if !close && (enter || was_history && (left || right)) {
+        chosen = popup.items[popup.sel].cmd.clone();
+        close = chosen.is_some();
+    }
     // Click outside closes (ignore the click that opened the popup).
     let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
         && popup.opened.elapsed() > std::time::Duration::from_millis(150)
@@ -2120,10 +2132,6 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
             .sum()
     });
     if dy == 0.0 { 0 } else { (dy.abs().ceil() as isize).max(1) * dy.signum() as isize }
-}
-
-fn app_row_height(f: &FontId) -> f32 {
-    (f.size + 8.0).round()
 }
 
 #[cfg(test)]
@@ -2260,6 +2268,47 @@ mod tests {
         painted_text(frame, Rect::EVERYTHING).any(|(text, clip)| {
             text.galley.text().trim() == label && clip.expand(1.0).contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
         })
+    }
+
+    #[test]
+    fn main_tab_and_edit_menus_align_labels_and_shortcuts_around_a_check_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let settle = |app: &mut App| {
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![])
+        };
+        let offsets = |frame: &egui::FullOutput, id, label: &str, shortcut: &str| {
+            let bounds = ctx.read_response(id).unwrap().rect;
+            let rect = |name: &str| {
+                let (t, _) = painted_text(frame, bounds).find(|(t, _)| t.galley.text() == name).unwrap();
+                t.galley.rect.translate(t.pos.to_vec2())
+            };
+            (rect(label).left() - bounds.left(), bounds.right() - rect(shortcut).right())
+        };
+        settle(&mut app);
+        app.active = Side::Left;
+        app.open_main_menu(4);
+        let frame = settle(&mut app);
+        let menu = egui::Id::unique("mc-popup");
+        let expected = offsets(&frame, menu, "Brief", "Ctrl+F1");
+        assert!(expected.0 >= 24.0 && expected.1 >= 8.0);
+        assert!(dialog_label(&frame, "✔").x < dialog_label(&frame, "Brief").x);
+        let aligned = |(left, right): (f32, f32)| {
+            assert!((left - expected.0).abs() <= 1.0 && (right - expected.1).abs() <= 1.0,
+                "Expected {expected:?}, got ({left}, {right})");
+        };
+        aligned(offsets(&frame, menu, "Full", "Ctrl+F2"));
+        app.open_tab_menu(Side::Left, 0, pos2(100.0, 100.0));
+        aligned(offsets(&settle(&mut app), menu, "Duplicate this tab", "Ctrl+Shift+T"));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("test".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Menu));
+        let frame = settle(&mut app);
+        let edit = egui::Id::unique("cmdline").with("context-menu");
+        aligned(offsets(&frame, edit, "Undo", "Ctrl+Z"));
+        aligned(offsets(&frame, edit, "Select All", "Ctrl+A"));
     }
 
     #[test]
@@ -4451,6 +4500,51 @@ mod tests {
     }
 
     #[test]
+    fn hovering_disabled_tab_commands_never_highlights_or_activates_another_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let side = app.active;
+        app.exec(&ctx, Cmd::NewTab);
+        app.go(side, Location::fs(&child), None);
+        draw_frame(&mut app, &ctx, vec![]);
+        app.open_tab_menu(side, 1, pos2(100.0, 100.0));
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let menu = ctx.read_response(egui::Id::unique("mc-popup")).unwrap().rect;
+        let color = app.pal.cursor_fill;
+        let check = |frame: egui::FullOutput, target: Option<Pos2>| {
+            let rows: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == color && menu.contains_rect(r.rect) => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(rows.len(), usize::from(target.is_some()), "Unexpected highlights: {rows:?}, target {target:?}");
+            if let Some(pos) = target {
+                assert!(rows[0].contains(pos));
+            }
+        };
+        let first = dialog_label(&frame, "Duplicate this tab");
+        let disabled = dialog_label(&frame, "Close duplicate tabs");
+        let last = dialog_label(&frame, "Show list of all tabs");
+        let hover = |app: &mut App, pos| draw_frame(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        check(hover(&mut app, first), Some(first));
+        check(hover(&mut app, last), Some(last));
+        for dx in [0.0, 4.0, 8.0, 0.0] {
+            check(hover(&mut app, disabled + vec2(dx, 0.0)), None);
+            check(draw_frame(&mut app, &ctx, vec![]), None);
+        }
+        for pressed in [true, false] {
+            check(draw_frame(&mut app, &ctx, pointer_button(disabled, pressed, egui::Modifiers::NONE)), None);
+        }
+        check(draw_frame(&mut app, &ctx, dialog_key(Key::Enter)), None);
+        assert_eq!(app.panels[side.index()].tabs.len(), 2);
+        assert!(app.popup.is_some());
+        check(draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown)), Some(last));
+    }
+
+    #[test]
     fn tab_menu_targets_the_clicked_tab_and_keeps_background_duplicates_inactive() {
         use egui::{Event, Modifiers, PointerButton};
         let dir = tempfile::tempdir().unwrap();
@@ -4592,9 +4686,9 @@ mod tests {
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.sel, 0);
         assert_eq!(popup.items.iter().map(|item| item.detail.as_str()).collect::<Vec<_>>(), ["Ctrl+F1", "Ctrl+F2", "Ctrl+Shift+F1"]);
-        assert_eq!(popup.items[0].label, "\u{2714}  Brief");
-        assert_eq!(popup.items[1].label.trim(), "Full");
-        assert_eq!(popup.items[2].label.trim(), "Thumbnail View");
+        assert_eq!(popup.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Brief", "Full", "Thumbnail View"]);
+        assert!(popup.items[0].checked);
+        assert!(!popup.items[1].checked && !popup.items[2].checked);
         assert_eq!(app.active, Side::Left);
         assert_eq!(app.tab(Side::Left).sort, sort);
         choose_next(&mut app);
@@ -4604,7 +4698,7 @@ mod tests {
         right_click(&mut app, at);
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.sel, 1);
-        assert_eq!(popup.items[1].label, "\u{2714}  Full");
+        assert!(popup.items[1].checked);
         choose_next(&mut app);
         assert_eq!(app.tab(Side::Left).view, ViewMode::Thumbs);
 
@@ -4612,7 +4706,7 @@ mod tests {
         right_click(&mut app, at);
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.sel, 2);
-        assert_eq!(popup.items[2].label, "\u{2714}  Thumbnail View");
+        assert!(popup.items[2].checked);
         choose_next(&mut app);
         assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
         assert_eq!(app.tab(Side::Right).view, ViewMode::Brief);

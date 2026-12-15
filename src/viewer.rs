@@ -534,13 +534,14 @@ impl Viewer {
     }
 
     fn copy_context_menu(&mut self, response: &egui::Response) {
-        response.context_menu(|ui| {
+        let layout = crate::menu::Layout::new(&response.ctx);
+        egui::Popup::context_menu(response).frame(layout.frame(&response.ctx)).show(|ui| {
             let has_selection = if self.mode == Mode::Hex { self.selected_hex_range().is_some() } else { self.selected_text_range().is_some() };
             for (label, shortcut, format) in [
                 ("Copy as text", "Ctrl+C", CopyFormat::Text),
                 ("Copy as hexadecimal", "Ctrl+Shift+C", CopyFormat::Hex),
             ] {
-                if ui.add_enabled(has_selection, egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+                if layout.button(ui, has_selection, label, shortcut).clicked() {
                     self.copy_selection(ui.ctx(), format);
                     ui.close();
                 }

@@ -236,9 +236,9 @@ impl App {
             .filter(|b| !b.is_break())
             .map(|b| {
                 if b.is_separator() {
-                    PopupItem { label: String::new(), detail: String::new(), cmd: None }
+                    PopupItem::separator()
                 } else {
-                    PopupItem { label: b.label(), detail: String::new(), cmd: Some(Cmd::RunButton { button: Box::new(b), dropped: Vec::new() }) }
+                    PopupItem::new(b.label(), "", Cmd::RunButton { button: Box::new(b), dropped: Vec::new() })
                 }
             })
             .collect();
@@ -285,24 +285,22 @@ impl App {
     fn bar_menu(&mut self, kind: BarKind, index: Option<usize>, at: Pos2) {
         let mut items = Vec::new();
         if let Some(i) = index {
-            items.push(PopupItem { label: "Change...".into(), detail: String::new(), cmd: Some(Cmd::EditBarButton(kind, i)) });
-            items.push(PopupItem { label: "Delete".into(), detail: String::new(), cmd: Some(Cmd::DeleteBarButton(kind, i)) });
-            items.push(PopupItem { label: String::new(), detail: String::new(), cmd: None });
+            items.push(PopupItem::new("Change...", "", Cmd::EditBarButton(kind, i)));
+            items.push(PopupItem::new("Delete", "", Cmd::DeleteBarButton(kind, i)));
+            items.push(PopupItem::separator());
         } else if kind == BarKind::Vertical {
-            items.extend((20..=80).step_by(10).map(|left| PopupItem {
-                label: format!("{left}/{}", 100 - left),
-                detail: String::new(),
-                cmd: Some(Cmd::SetPanelSplit(left)),
+            items.extend((20..=80).step_by(10).map(|left| {
+                PopupItem::new(format!("{left}/{}", 100 - left), "", Cmd::SetPanelSplit(left))
             }));
-            items.push(PopupItem { label: String::new(), detail: String::new(), cmd: None });
+            items.push(PopupItem::separator());
         }
         let (what, visible) = match kind {
             BarKind::Main => ("button bar", self.cfg.show_toolbar),
             BarKind::Vertical => ("vertical button bar", self.cfg.show_middle_bar),
         };
         let action = if visible { "Hide" } else { "Show" };
-        items.push(PopupItem { label: format!("Change {what}..."), detail: String::new(), cmd: Some(Cmd::ConfigureBar(kind)) });
-        items.push(PopupItem { label: format!("{action} {what}"), detail: String::new(), cmd: Some(Cmd::ToggleBar(kind)) });
+        items.push(PopupItem::new(format!("Change {what}..."), "", Cmd::ConfigureBar(kind)));
+        items.push(PopupItem::new(format!("{action} {what}"), "", Cmd::ToggleBar(kind)));
         self.open_popup_at(items, at);
     }
 }

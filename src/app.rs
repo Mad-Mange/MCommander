@@ -84,13 +84,22 @@ pub struct PopupItem {
     pub label: String,
     pub detail: String,
     pub cmd: Option<Cmd>,
+    pub checked: bool,
 }
 
 impl PopupItem {
+    pub fn new(label: impl Into<String>, detail: impl Into<String>, cmd: Cmd) -> Self {
+        Self { label: label.into(), detail: detail.into(), cmd: Some(cmd), checked: false }
+    }
+
+    pub fn separator() -> Self {
+        Self { label: String::new(), detail: String::new(), cmd: None, checked: false }
+    }
+
     fn drive(side: Side, letter: char, extra: Option<&DriveExtra>) -> Self {
         let label = extra.and_then(|e| e.label.as_deref()).unwrap_or_default();
         let detail = extra.and_then(|e| e.space).map(|(free, _)| format!("{} free", crate::format::kilo(free))).unwrap_or_default();
-        Self { label: format!("{}:  {label}", letter.to_ascii_lowercase()), detail, cmd: Some(Cmd::GotoDrive(side, letter)) }
+        Self::new(format!("{}:  {label}", letter.to_ascii_lowercase()), detail, Cmd::GotoDrive(side, letter))
     }
 }
 
@@ -2201,7 +2210,7 @@ impl App {
                     .drives
                     .iter()
                     .filter(|d| d.kind == win::DriveKind::Network)
-                    .map(|d| PopupItem { label: format!("{}:", d.letter), detail: String::new(), cmd: Some(GotoDrive(side, d.letter)) })
+                    .map(|d| PopupItem::new(format!("{}:", d.letter), "", GotoDrive(side, d.letter)))
                     .collect::<Vec<_>>();
                 if items.is_empty() {
                     self.toast("No mapped network drives");
@@ -3154,16 +3163,15 @@ impl App {
                 CloseOthers | CloseDuplicates => !panel.tabs_to_close(index, action == CloseDuplicates).is_empty(),
                 _ => true,
             };
-            PopupItem { label: label.into(), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(), cmd: enabled.then_some(cmd) }
+            PopupItem { label: label.into(), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(), cmd: enabled.then_some(cmd), checked: false }
         };
-        let separator = || PopupItem { label: String::new(), detail: String::new(), cmd: None };
         let items = vec![
             item("Duplicate this tab", Duplicate),
             item("Rename/Lock tab...", Rename),
             item(if tab.locked_name.is_some() { "Unlock this tab" } else { "Lock this tab" }, ToggleLock),
-            separator(),
+            PopupItem::separator(),
             item("Copy tab to other panel", CopyToOther),
-            separator(),
+            PopupItem::separator(),
             item("Close this tab", Close),
             item("Close other tabs", CloseOthers),
             item("Close duplicate tabs", CloseDuplicates),
@@ -3238,13 +3246,12 @@ impl App {
             CloseOthers | CloseDuplicates => panel.close_other_tabs(index, action == CloseDuplicates),
             List => {
                 let items = panel.tabs.iter().enumerate().map(|(i, t)| {
-                    let mark = if i == panel.active { "✔ " } else { "    " };
                     let path = t.loc.display();
                     let label = match t.locked_name.as_deref() {
-                        Some(name) if !name.is_empty() => format!("{mark}{name}  —  {path}"),
-                        _ => format!("{mark}{path}"),
+                        Some(name) if !name.is_empty() => format!("{name}  —  {path}"),
+                        _ => path,
                     };
-                    PopupItem { label, detail: String::new(), cmd: Some(Cmd::TabAt(side, t.id, Activate)) }
+                    PopupItem { checked: i == panel.active, ..PopupItem::new(label, "", Cmd::TabAt(side, t.id, Activate)) }
                 }).collect();
                 let pos = self.list_rects[side.index()].left_top();
                 self.open_popup_with_placement(items, PopupPlacement::Point(pos), index);
@@ -3262,13 +3269,11 @@ impl App {
             .into_iter()
             .enumerate()
             .map(|(i, (name, cmd))| {
-                let mark = if crate::ui::checked(self, &cmd) == Some(true) {
+                let checked = crate::ui::checked(self, &cmd) == Some(true);
+                if checked {
                     selected = i;
-                    "\u{2714}"
-                } else {
-                    "\u{2003}"
-                };
-                PopupItem { label: format!("{mark}  {name}"), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(), cmd: Some(cmd) }
+                }
+                PopupItem { checked, ..PopupItem::new(name, crate::commands::shortcut_of(&cmd).unwrap_or_default(), cmd) }
             })
             .collect();
         self.open_popup_with_placement(items, PopupPlacement::Point(pos), selected);
@@ -3292,11 +3297,11 @@ impl App {
         let items: Vec<PopupItem> = items
             .into_iter()
             .map(|it| match it.cmd {
-                None => PopupItem { label: String::new(), detail: String::new(), cmd: None },
-                Some(cmd) => {
-                    let mark = if crate::ui::checked(self, &cmd) == Some(true) { "\u{2714} " } else { "    " };
-                    PopupItem { label: format!("{mark}{}", it.label), detail: it.shortcut.to_string(), cmd: Some(cmd) }
-                }
+                None => PopupItem::separator(),
+                Some(cmd) => PopupItem {
+                    checked: crate::ui::checked(self, &cmd) == Some(true),
+                    ..PopupItem::new(it.label, it.shortcut, cmd)
+                },
             })
             .collect();
         let pos = self.menu_rects.get(index).map(|r| r.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
@@ -3314,19 +3319,19 @@ impl App {
             .iter()
             .map(|h| {
                 if h.path.is_empty() {
-                    PopupItem { label: String::new(), detail: String::new(), cmd: None }
+                    PopupItem::separator()
                 } else {
-                    PopupItem { label: h.name.clone(), detail: h.path.clone(), cmd: Some(Cmd::GotoPath(h.path.clone())) }
+                    PopupItem::new(&h.name, &h.path, Cmd::GotoPath(h.path.clone()))
                 }
             })
             .collect();
         if !items.is_empty() {
-            items.push(PopupItem { label: String::new(), detail: String::new(), cmd: None });
+            items.push(PopupItem::separator());
         }
         if self.atab().loc.fs_path().is_some() {
-            items.push(PopupItem { label: format!("Add current directory ({})", self.atab().loc.caption()), detail: String::new(), cmd: Some(Cmd::AddToHotlist) });
+            items.push(PopupItem::new(format!("Add current directory ({})", self.atab().loc.caption()), "", Cmd::AddToHotlist));
         }
-        items.push(PopupItem { label: "Configure...".into(), detail: String::new(), cmd: Some(Cmd::ConfigureHotlist) });
+        items.push(PopupItem::new("Configure...", "", Cmd::ConfigureHotlist));
         let _ = side;
         self.open_popup(items);
     }
@@ -3339,7 +3344,8 @@ impl App {
             .enumerate()
             .rev()
             .map(|(i, l)| PopupItem {
-                label: if i == tab.hist_pos { format!("> {}", l.display()) } else { l.display() },
+                label: l.display(),
+                checked: i == tab.hist_pos,
                 detail: String::new(),
                 cmd: match l {
                     Location::Results { .. } => None,
@@ -3360,7 +3366,7 @@ impl App {
             .iter()
             .map(|d| PopupItem::drive(side, d.letter, self.drive_extra.get(&d.letter)))
             .collect();
-        items.push(PopupItem { label: "\\  Network Neighborhood".into(), detail: String::new(), cmd: Some(Cmd::BrowseNetwork(side)) });
+        items.push(PopupItem::new("\\  Network Neighborhood", "", Cmd::BrowseNetwork(side)));
         for d in self.drives.clone() {
             self.request_drive_info(d.letter);
         }
@@ -3373,7 +3379,7 @@ impl App {
             .cfg
             .cmd_history
             .iter()
-            .map(|c| PopupItem { label: c.clone(), detail: String::new(), cmd: Some(Cmd::Run(c.clone())) })
+            .map(|c| PopupItem::new(c, "", Cmd::Run(c.clone())))
             .collect();
         if items.is_empty() {
             self.toast("Command line history is empty");
@@ -3739,8 +3745,8 @@ impl App {
         let tab = self.atab();
         if matches!(tab.loc, Location::Network(_)) {
             self.open_popup(vec![
-                PopupItem { label: "Open".into(), detail: "Enter".into(), cmd: Some(Open) },
-                PopupItem { label: "Refresh".into(), detail: "F2".into(), cmd: Some(Reread) },
+                PopupItem::new("Open", "Enter", Open),
+                PopupItem::new("Refresh", "F2", Reread),
             ]);
             return;
         }
@@ -3790,7 +3796,7 @@ impl App {
         let on_file = tab.cursor_entry().is_some_and(|e| !e.is_parent);
         let fs = matches!(tab.loc, Location::Fs(_));
         let mut items = Vec::new();
-        let mut add = |label: &str, detail: &str, cmd: Cmd| items.push(PopupItem { label: label.into(), detail: detail.into(), cmd: Some(cmd) });
+        let mut add = |label: &str, detail: &str, cmd: Cmd| items.push(PopupItem::new(label, detail, cmd));
         if on_file {
             add("Open", "Enter", Open);
             add("View", "F3", View);
