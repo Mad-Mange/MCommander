@@ -653,9 +653,15 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
 }
 
-/// The current path above a file list. Hovering a folder of it underlines
-/// it and a left click jumps there; a left click anywhere else makes the line
-/// editable. A right click opens the background menu for the folder under it.
+pub(crate) struct PathClick {
+    side: Side,
+    tab_id: u64,
+    location: Location,
+    deadline: f64,
+}
+
+/// A click on a folder jumps there. The space after the text also accepts a
+/// double click for the hotlist. Right clicks open the folder background menu.
 fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side, suffix: String) {
     let pal = app.pal.clone();
     let fnt = font(app);
@@ -667,7 +673,8 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     elide_path_parts(&mut parts, text_rect.width(), width);
     let painter = ui.painter().with_clip_rect(text_rect);
     let secondary_pos = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked());
-    let pointer = secondary_pos.or_else(|| resp.hover_pos());
+    let primary_pos = resp.interact_pointer_pos().filter(|_| resp.clicked_by(egui::PointerButton::Primary));
+    let pointer = secondary_pos.or(primary_pos).or_else(|| resp.hover_pos());
     let mut target = None;
     let mut x = text_rect.left();
     let suffix_index = parts.len() - 1;
@@ -694,20 +701,76 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
         app.quick = None;
         app.pending.push(Cmd::FolderContextMenu { side, dir, at, extended: secondary_shift(ui, false) });
     }
-    if resp.clicked() {
-        app.active = side;
-        match target {
-            Some(t) => app.pending.push(Cmd::GotoPath(t)),
-            None => {
-                app.quick = None;
-                let mut text = disp;
-                if edit_mask {
-                    text.push_str(app.tab(side).filter.mask());
-                }
-                app.path_edit = Some(PathEdit { side, text, edit_mask, init: true });
+    let blank = Rect::from_min_max(pos2(x.min(text_rect.right()), text_rect.top()), text_rect.max);
+    if path_blank_click(app, &resp, side, blank, primary_pos) || !resp.clicked() || !app.main_input_available() {
+        return;
+    }
+    app.active = side;
+    app.focus = MainFocus::Panel;
+    if let Some(target) = target {
+        app.pending.push(Cmd::GotoPath(target));
+    } else {
+        start_path_edit(app, side, edit_mask);
+    }
+}
+
+fn path_blank_click(app: &mut App, resp: &egui::Response, side: Side, blank: Rect, at: Option<Pos2>) -> bool {
+    let at = at.filter(|p| blank.is_positive() && blank.contains(*p));
+    let pending = app.path_click.take_if(|click| click.side == side);
+    if (pending.is_none() && at.is_none()) || !blank.is_positive() || !app.main_input_available() {
+        return false;
+    }
+    let tab = app.tab(side);
+    let (now, interrupted) = resp.ctx.input(|i| {
+        let interrupted = i.raw.events.iter().any(|event| match event {
+            egui::Event::PointerButton { pos, button, pressed: true, .. } => {
+                *button != egui::PointerButton::Primary || !blank.contains(*pos)
             }
+            egui::Event::WindowFocused(false) | egui::Event::Key { pressed: true, .. } | egui::Event::MouseWheel { .. } => true,
+            _ => false,
+        });
+        (i.time, interrupted)
+    });
+    let pending = pending.filter(|click| !interrupted && app.active == side && click.tab_id == tab.id && click.location == tab.loc);
+    if let Some(at) = at {
+        app.active = side;
+        app.focus = MainFocus::Panel;
+        // A frame can contain both clicks after the event loop was busy.
+        if (resp.double_clicked() || resp.triple_clicked()) && (pending.is_some() || resp.ctx.input(|i| {
+            i.raw.events.iter().filter(|event| matches!(event,
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
+                    if blank.contains(*pos))).take(2).count() == 2
+        })) {
+            app.pending.push(Cmd::HotlistAt { side, at });
+        } else {
+            // Only a click in the blank area waits before opening the editor.
+            let delay = resp.ctx.options(|options| options.input_options.max_double_click_delay);
+            let tab = app.tab(side);
+            app.path_click = Some(PathClick { side, tab_id: tab.id, location: tab.loc.clone(), deadline: now + delay });
+            resp.ctx.request_repaint_after_secs(delay as f32);
+        }
+        return true;
+    }
+    if !resp.clicked()
+        && let Some(click) = pending
+    {
+        if now < click.deadline {
+            resp.ctx.request_repaint_after_secs((click.deadline - now) as f32);
+            app.path_click = Some(click);
+        } else {
+            start_path_edit(app, side, false);
         }
     }
+    false
+}
+
+fn start_path_edit(app: &mut App, side: Side, edit_mask: bool) {
+    app.quick = None;
+    let mut text = app.tab(side).loc.display();
+    if edit_mask {
+        text.push_str(app.tab(side).filter.mask());
+    }
+    app.path_edit = Some(PathEdit { side, text, edit_mask, init: true });
 }
 
 /// The pieces of a displayed path with the folder each one jumps to
@@ -3684,7 +3747,7 @@ mod tests {
             (Dialog::Message { title: "Long message".into(), text: long_text.clone(), error: false }, "Long message", "OK", true),
             (Dialog::Confirm { title: "Confirm operation".into(), text: long_text, action: ConfirmAction::Delete(vec![], true) }, "Confirm operation", "No", true),
             (Dialog::Keyboard, "Keyboard", "OK", true),
-            (Dialog::Hotlist { entries, sel: 0 }, "Directory hotlist", "OK", true),
+            (Dialog::Hotlist { entries, sel: 0, reveal: false }, "Directory hotlist", "OK", true),
             (Dialog::Sites { sel: 0 }, "Connect to server", "Close", true),
             (Dialog::Sync(Box::new(crate::sync::SyncTool::new(dir.path(), dir.path()))), "Synchronize directories", "Close", false),
         ] {
@@ -3808,6 +3871,75 @@ mod tests {
     }
 
     #[test]
+    fn path_header_double_click_opens_the_hotlist_in_the_clicked_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("Projects").join("MCommander");
+        let favorite = dir.path().join("Favorite");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir(&favorite).unwrap();
+
+        for (side, same_frame) in [(Side::Left, false), (Side::Right, true)] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.go(side, Location::fs(&current), None);
+            app.active = side.other();
+            let path = favorite.to_string_lossy().into_owned();
+            app.cfg.hotlist.push(crate::config::HotlistEntry { name: "Favorite".into(), path: path.clone() });
+            let frame = timed_frame(&mut app, &ctx, 0.0, vec![]);
+            let rect = ctx.read_response(egui::Id::unique(("hdrpath", side.index()))).unwrap().rect;
+            let at = rect.right_center() - vec2(8.0, 0.0);
+            assert!(painted_text(&frame, rect).all(|(text, _)| text.pos.x + text.galley.size().x < at.x));
+            let click = || [true, false].into_iter().flat_map(|pressed| pointer_button(at, pressed, egui::Modifiers::NONE));
+            let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+            if same_frame {
+                timed_frame(&mut app, &ctx, 1.0, click().chain(click()).collect());
+            } else {
+                timed_frame(&mut app, &ctx, 1.0, click().collect());
+                assert!(app.popup.is_none() && app.path_edit.is_none());
+                assert_eq!(app.tab(side).loc, Location::fs(&current));
+                timed_frame(&mut app, &ctx, 1.0 + delay / 2.0, click().collect());
+            }
+            timed_frame(&mut app, &ctx, 1.0 + delay * 2.0, vec![]);
+            assert_eq!(app.active, side);
+            assert_eq!(app.tab(side).loc, Location::fs(&current));
+            assert!(app.path_edit.is_none());
+            let popup = app.popup.as_ref().unwrap();
+            assert!(matches!(popup.placement, PopupPlacement::Point(pos) if pos == at));
+            assert_eq!(popup.items.iter().filter_map(|item| item.cmd.as_ref()).cloned().collect::<Vec<_>>(),
+                [Cmd::GotoPath(path), Cmd::AddToHotlist, Cmd::ConfigureHotlist]);
+            timed_frame(&mut app, &ctx, 2.0 + delay * 2.0, dialog_key(Key::Enter));
+            assert_eq!(app.tab(side).loc, Location::fs(&favorite));
+            assert_eq!(app.tab(side.other()).loc, Location::fs(dir.path()));
+        }
+    }
+
+    #[test]
+    fn path_header_folder_click_navigates_without_waiting_for_a_double_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Projects");
+        let current = parent.join("MCommander");
+        std::fs::create_dir_all(&current).unwrap();
+        let (mut app, ctx) = test_app(&current, ViewMode::Brief);
+        let frame = timed_frame(&mut app, &ctx, 0.0, vec![]);
+        let at = dialog_label(&frame, r"Projects\");
+        let events = [true, false].into_iter().flat_map(|pressed| pointer_button(at, pressed, egui::Modifiers::NONE)).collect();
+        timed_frame(&mut app, &ctx, 1.0, events);
+        assert_eq!(app.tab(Side::Left).loc, Location::fs(&parent));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(&current));
+        assert!(app.popup.is_none() && app.path_click.is_none());
+
+        let frame = timed_frame(&mut app, &ctx, 2.0, vec![]);
+        let rect = ctx.read_response(egui::Id::unique(("hdrpath", Side::Left.index()))).unwrap().rect;
+        let at = rect.right_center() - vec2(8.0, 0.0);
+        assert!(painted_text(&frame, rect).all(|(text, _)| text.pos.x + text.galley.size().x < at.x));
+        let events = [true, false].into_iter().flat_map(|pressed| pointer_button(at, pressed, egui::Modifiers::NONE)).collect();
+        timed_frame(&mut app, &ctx, 2.1, events);
+        assert!(app.path_edit.is_none());
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        timed_frame(&mut app, &ctx, 2.2 + delay, vec![]);
+        assert!(app.path_edit.as_ref().is_some_and(|edit| edit.side == Side::Left && !edit.edit_mask));
+    }
+
+    #[test]
     fn path_header_selects_the_mask_and_filters_only_the_clicked_panel() {
         use egui::{Event, Modifiers};
 
@@ -3821,9 +3953,9 @@ mod tests {
         let click_mask = |app: &mut App, label: &str| {
             let frame = draw_frame(app, &ctx, vec![]);
             let pos = dialog_label(&frame, label);
-            for pressed in [true, false] {
-                draw_frame(app, &ctx, pointer_button(pos, pressed, Modifiers::NONE));
-            }
+            let events = [true, false].into_iter().flat_map(|pressed| pointer_button(pos, pressed, Modifiers::NONE)).collect();
+            draw_frame(app, &ctx, events);
+            assert!(app.path_edit.is_some() && app.popup.is_none() && app.path_click.is_none());
             draw_frame(app, &ctx, vec![]);
             draw_frame(app, &ctx, vec![]);
             let id = egui::Id::unique(("path-edit", app.active.index()));
@@ -3847,6 +3979,63 @@ mod tests {
         draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
         assert_eq!(app.atab().filter, FileFilter::All);
         assert!(app.atab().index_of("test.exe").is_some());
+    }
+
+    #[test]
+    fn hotlist_editor_edits_the_selected_entry_and_saves_only_on_ok() {
+        use crate::config::{Config, HotlistEntry};
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let original = [
+            HotlistEntry { name: "First shortcut".into(), path: r"D:\First".into() },
+            HotlistEntry { name: "Second shortcut".into(), path: r"\\server\Second".into() },
+        ];
+        app.cfg.hotlist = original.to_vec();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        let click_at = |app: &mut App, at| {
+            for pressed in [true, false] {
+                render(app, pointer_button(at, pressed, Modifiers::NONE));
+            }
+        };
+        let click = |app: &mut App, label| {
+            let frame = render(app, vec![]);
+            click_at(app, dialog_label(&frame, label));
+        };
+
+        app.exec(&ctx, Cmd::ConfigureHotlist);
+        render(&mut app, vec![]);
+        click(&mut app, "Second shortcut");
+        let frame = render(&mut app, vec![]);
+        let text = |label| painted_text(&frame, Rect::EVERYTHING).any(|(text, _)| text.galley.text() == label);
+        assert!(text(r"\\server\Second"));
+        assert!(!text(r"D:\First"));
+        click(&mut app, "Move up");
+        assert!(matches!(&app.dialog, Some(crate::dialogs::Dialog::Hotlist { entries, sel: 0, .. }) if entries[0] == original[1]));
+        click(&mut app, "Cancel");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cfg.hotlist, original);
+
+        app.exec(&ctx, Cmd::ConfigureHotlist);
+        render(&mut app, vec![]);
+        click(&mut app, "Add item");
+        render(&mut app, vec![Event::Text("Archive shortcut".into())]);
+        click(&mut app, "OK");
+        assert!(app.dialog.is_some());
+        assert_eq!(app.cfg.hotlist, original);
+        let at = ctx.read_response(egui::Id::unique("hotlist-path")).unwrap().rect.center();
+        click_at(&mut app, at);
+        render(&mut app, vec![Event::Text(r"D:\Archive".into())]);
+        click(&mut app, "Add separator");
+        click(&mut app, "Move up");
+        click(&mut app, "OK");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cfg.hotlist[..2], original);
+        assert_eq!(app.cfg.hotlist[2], HotlistEntry { name: "-".into(), path: String::new() });
+        assert_eq!(app.cfg.hotlist[3], HotlistEntry { name: "Archive shortcut".into(), path: r"D:\Archive".into() });
+        assert_eq!(Config::load(app.cfg.file.clone()).hotlist, app.cfg.hotlist);
     }
 
     #[test]

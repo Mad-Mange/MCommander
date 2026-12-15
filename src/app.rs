@@ -227,6 +227,7 @@ pub struct App {
     pub quick: Option<QuickSearch>,
     pub rename: Option<InlineRename>,
     pub(crate) mouse_rename: Option<crate::ui::MouseRename>,
+    pub(crate) path_click: Option<crate::ui::PathClick>,
     pub path_edit: Option<PathEdit>,
     pub drag: Option<DragState>,
     pub right_sel: Option<RightSelect>,
@@ -353,6 +354,7 @@ impl App {
             quick: None,
             rename: None,
             mouse_rename: None,
+            path_click: None,
             path_edit: None,
             drag: None,
             right_sel: None,
@@ -2561,7 +2563,12 @@ impl App {
             CompareContent => self.compare_content(),
             Checksum => self.checksum(),
             VerifyChecksums => self.verify_checksums(),
-            Hotlist => self.open_hotlist(),
+            Hotlist => self.open_hotlist(None),
+            HotlistAt { side, at } => {
+                self.active = side;
+                self.focus = MainFocus::Panel;
+                self.open_hotlist(Some(at));
+            }
             AddToHotlist => {
                 if let Some(dir) = self.atab().loc.fs_path() {
                     let name = self.atab().loc.caption();
@@ -2571,7 +2578,7 @@ impl App {
                     self.toast("Added to directory hotlist");
                 }
             }
-            ConfigureHotlist => self.dialog = Some(Dialog::Hotlist { entries: self.cfg.hotlist.clone(), sel: 0 }),
+            ConfigureHotlist => self.dialog = Some(Dialog::Hotlist { entries: self.cfg.hotlist.clone(), sel: 0, reveal: false }),
             ClipCopy | ClipCut => {
                 let paths: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect();
                 if !paths.is_empty() {
@@ -3387,8 +3394,7 @@ impl App {
         }
     }
 
-    fn open_hotlist(&mut self) {
-        let side = self.active;
+    fn open_hotlist(&mut self, at: Option<Pos2>) {
         let mut items: Vec<PopupItem> = self
             .cfg
             .hotlist
@@ -3408,8 +3414,11 @@ impl App {
             items.push(PopupItem::new(format!("Add current directory ({})", self.atab().loc.caption()), "", Cmd::AddToHotlist));
         }
         items.push(PopupItem::new("Configure...", "", Cmd::ConfigureHotlist));
-        let _ = side;
-        self.open_popup(items);
+        if let Some(at) = at {
+            self.open_popup_at(items, at);
+        } else {
+            self.open_popup(items);
+        }
     }
 
     fn open_places_menu(&mut self, side: Side) {

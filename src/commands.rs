@@ -133,6 +133,7 @@ pub enum Cmd {
     Checksum,
     VerifyChecksums,
     Hotlist,
+    HotlistAt { side: Side, at: egui::Pos2 },
     AddToHotlist,
     ConfigureHotlist,
     ClipCopy,

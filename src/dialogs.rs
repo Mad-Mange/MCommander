@@ -92,7 +92,7 @@ pub enum Dialog {
     Unpack { archives: Vec<PathBuf>, target: String, separate: bool, init: bool },
     Attributes(AttrState),
     Occupied { what: String, result: Option<(u64, u64, u64)> },
-    Hotlist { entries: Vec<HotlistEntry>, sel: usize },
+    Hotlist { entries: Vec<HotlistEntry>, sel: usize, reveal: bool },
     Options { config: Box<Config>, font_error: Option<String> },
     MultiRename(Box<crate::rename::RenameTool>),
     Sync(Box<crate::sync::SyncTool>),
@@ -734,53 +734,14 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 true
             }
         }
-        Dialog::Hotlist { entries, sel } => {
-            let current = app.atab().loc.fs_path().map(|p| (app.atab().loc.caption(), p.to_string_lossy().into_owned()));
-            let (r, esc) = modal(ctx, "dlg-hotlist", "Directory hotlist", &pal, 640.0, |ui| {
-                let height = list_height(ui, 280.0, 72.0);
-                scroll_panel(ui, &pal, "hotlist", height, |ui| {
-                    egui::Grid::new("hotgrid").num_columns(3).spacing([6.0, 3.0]).show(ui, |ui| {
-                        for (i, e) in entries.iter_mut().enumerate() {
-                            if ui.radio(*sel == i, "").clicked() {
-                                *sel = i;
-                            }
-                            if e.path.is_empty() && e.name == "-" {
-                                ui.label(RichText::new("----- separator -----").weak());
-                                ui.label("");
-                            } else {
-                                ui.add(crate::text_edit::field(&mut e.name, 160.0));
-                                ui.add(crate::text_edit::field(&mut e.path, 380.0));
-                            }
-                            ui.end_row();
-                        }
-                    });
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if let Some((name, path)) = &current {
-                        if ui.button("Add current dir").clicked() {
-                            entries.push(HotlistEntry { name: name.clone(), path: path.clone() });
-                            *sel = entries.len() - 1;
-                        }
-                    }
-                    if ui.button("Add separator").clicked() {
-                        entries.push(HotlistEntry { name: "-".into(), path: String::new() });
-                    }
-                    if ui.button("Move up").clicked() && *sel > 0 && *sel < entries.len() {
-                        entries.swap(*sel, *sel - 1);
-                        *sel -= 1;
-                    }
-                    if ui.button("Move down").clicked() && *sel + 1 < entries.len() {
-                        entries.swap(*sel, *sel + 1);
-                        *sel += 1;
-                    }
-                    if ui.button("Delete").clicked() && *sel < entries.len() {
-                        entries.remove(*sel);
-                        *sel = sel.saturating_sub(1);
-                    }
-                });
-                buttons(ui, &["OK", "Cancel"], Some(0))
+        Dialog::Hotlist { entries, sel, reveal } => {
+            let current = app.atab().loc.fs_path().map(|p| HotlistEntry {
+                name: app.atab().loc.caption(),
+                path: p.to_string_lossy().into_owned(),
             });
+            let width = (ctx.content_rect().width() - 48.0).clamp(0.0, 640.0);
+            let (r, esc) = modal_layout(ctx, "dlg-hotlist", "Directory hotlist", &pal, width,
+                |ui| hotlist_editor(ui, &pal, entries, sel, reveal, current, &app.cfg.hotlist));
             match (r, esc) {
                 (Some(0), _) => {
                     app.cfg.hotlist = std::mem::take(entries);
@@ -1132,6 +1093,123 @@ fn apply_attributes(st: &AttrState) -> Result<usize, String> {
         }
     }
     if errors.is_empty() { Ok(all.len()) } else { Err(errors.join("\n")) }
+}
+
+fn hotlist_editor(
+    ui: &mut Ui, pal: &Palette, entries: &mut Vec<HotlistEntry>, sel: &mut usize, reveal: &mut bool,
+    current: Option<HotlistEntry>, saved: &[HotlistEntry],
+) -> Option<usize> {
+    enum Action {
+        New,
+        Current,
+        Separator,
+        Move(usize),
+        Delete,
+    }
+
+    let is_separator = |entry: &HotlistEntry| entry.name == "-" && entry.path.is_empty();
+    let actions_width = 132.0;
+    let list_width = ui.available_width() - actions_width - ui.spacing().item_spacing.x;
+    let height = list_height(ui, 260.0, action_footer_height(ui) + 84.0);
+    let reveal_selection = std::mem::take(reveal);
+    let action = ui.horizontal_top(|ui| {
+        let frame = egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border))
+            .corner_radius(4).inner_margin(egui::Margin::same(4));
+        frame.show(ui, |ui| ui.vertical(|ui| {
+            ui.set_width((list_width - frame.total_margin().sum().x).max(0.0));
+            scroll_panel_with(ui, pal, "hotlist-entries", height, |area, ui| {
+                area.auto_shrink([false, false]).min_scrolled_height(height).show(ui, |ui| {
+                    for (index, entry) in entries.iter().enumerate() {
+                        let label = if is_separator(entry) {
+                            RichText::new("Separator").weak()
+                        } else {
+                            RichText::new(&entry.name)
+                        };
+                        let selected = *sel == index;
+                        let row = ui.add(egui::Button::selectable(selected, "").left_text(label).truncate()
+                            .min_size(egui::vec2(ui.available_width(), ACTION_HEIGHT)));
+                        if row.clicked() {
+                            *sel = index;
+                        }
+                        if selected && reveal_selection {
+                            row.scroll_to_me(None);
+                        }
+                    }
+                })
+            });
+        }));
+        ui.vertical(|ui| {
+            let selected = *sel < entries.len();
+            let mut action = None;
+            for (label, enabled, command) in [
+                ("Add item", true, Action::New),
+                ("Add current dir", current.is_some(), Action::Current),
+                ("Add separator", true, Action::Separator),
+                ("Move up", selected && *sel > 0, Action::Move(sel.saturating_sub(1))),
+                ("Move down", *sel + 1 < entries.len(), Action::Move(*sel + 1)),
+                ("Delete", selected, Action::Delete),
+            ] {
+                if ui.add_enabled(enabled, action_button(ui, label, actions_width, false)).clicked() {
+                    action = Some(command);
+                }
+            }
+            action
+        }).inner
+    }).inner;
+
+    let focus_title = matches!(action, Some(Action::New));
+    if let Some(action) = action {
+        match action {
+            Action::New => entries.push(HotlistEntry { name: "New item".into(), path: String::new() }),
+            Action::Current => entries.extend(current),
+            Action::Separator => entries.push(HotlistEntry { name: "-".into(), path: String::new() }),
+            Action::Move(index) => entries.swap(*sel, index),
+            Action::Delete => { entries.remove(*sel); }
+        }
+        *sel = match action {
+            Action::Move(index) => index,
+            Action::Delete => (*sel).min(entries.len().saturating_sub(1)),
+            _ => entries.len() - 1,
+        };
+        *reveal = true;
+        ui.ctx().request_repaint();
+    }
+
+    ui.add_space(8.0);
+    let mut empty = HotlistEntry { name: String::new(), path: String::new() };
+    let selected = entries.get_mut(*sel).filter(|entry| !is_separator(entry));
+    let editable = selected.is_some();
+    let entry = selected.unwrap_or(&mut empty);
+    let field_width = (ui.available_width() - 96.0).max(0.0);
+    ui.add_enabled_ui(editable, |ui| {
+        egui::Grid::new("hotlist-fields").num_columns(2).min_col_width(76.0).spacing([8.0, 4.0]).show(ui, |ui| {
+            let title_id = egui::Id::unique("hotlist-title");
+            focus_select_modal(ui, title_id, focus_title, 0, entry.name.chars().count());
+            let label = ui.label("Title");
+            ui.add(crate::text_edit::field(&mut entry.name, field_width).id(title_id)).labelled_by(label.id);
+            ui.end_row();
+            let label = ui.label("Folder path");
+            ui.add(crate::text_edit::field(&mut entry.path, field_width).id(egui::Id::unique("hotlist-path"))).labelled_by(label.id);
+            ui.end_row();
+        });
+    });
+
+    // Keep old entries readable, including separators written by older versions.
+    let incomplete = entries.iter().position(|entry| (entry.name.trim().is_empty() || entry.path.trim().is_empty())
+        && !is_separator(entry) && !saved.contains(entry));
+    if incomplete.is_some() {
+        ui.colored_label(pal.error, "Enter a title and folder path for each item.");
+    }
+    let result = buttons(ui, &["OK", "Cancel"], Some(0));
+    if result == Some(0)
+        && let Some(index) = incomplete
+    {
+        *sel = index;
+        *reveal = true;
+        ui.ctx().request_repaint();
+        return None;
+    }
+    result
 }
 
 fn options_ui(ui: &mut Ui, pal: &Palette, cfg: &mut Config, font_error: &mut Option<String>) -> Option<usize> {
