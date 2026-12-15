@@ -1,12 +1,12 @@
 //! Main window layout and the custom-drawn file panels.
 
-use crate::app::{App, DragState, PathEdit, Preview};
-use crate::commands::{self, Cmd};
+use crate::app::{App, DragState, MainFocus, PathEdit, PopupPlacement, Preview};
+use crate::commands::{self, Cmd, TabAction};
 use crate::config::ViewMode;
 use crate::format;
 use crate::paint_icons::{self, Icon};
 use crate::panel::{FileFilter, Side};
-use crate::vfs::{FileEntry, Location, SortColumn};
+use crate::vfs::{FileEntry, Location, SortColumn, normalize_dir};
 use egui::{Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 const DRIVEBAR_H: f32 = 25.0;
@@ -17,22 +17,44 @@ const COLHDR_H: f32 = 19.0;
 const STATUS_H: f32 = 19.0;
 const MIDBAR_W: f32 = 36.0;
 const SCROLL_W: f32 = 16.0;
+pub(crate) const COMPACT_SCROLL_W: f32 = 12.0;
+const BRIEF_MIN_COLUMN_W: f32 = 190.0;
+const FILE_MIN_ROW_H: f32 = 22.0;
+const FILE_ICON_W: f32 = 16.0;
+const FILE_ICON_INSET: f32 = 3.0;
+const FILE_NAME_PAD: f32 = 4.0;
+const FILE_NAME_INSET: f32 = FILE_ICON_INSET + FILE_ICON_W + FILE_NAME_PAD;
+const DRIVE_ICON_SIZE: f32 = 16.0;
+const DRIVE_MENU_ICON_COLUMN: f32 = DRIVE_ICON_SIZE + 6.0;
 /// Gap between a separate tree and what is beside it (drag to resize).
 const TREE_SPLIT: f32 = 5.0;
 
 pub fn row_height(app: &App) -> f32 {
-    row_h(app)
+    (app.cfg.font_size + 4.5).round()
 }
 
-fn row_h(app: &App) -> f32 {
-    (app.cfg.font_size + 4.5).round()
+pub fn file_row_height(app: &App) -> f32 {
+    row_height(app).max(FILE_MIN_ROW_H)
 }
 
 fn font(app: &App) -> FontId {
     FontId::proportional(app.cfg.font_size)
 }
 
+fn dropdown_chevron(ui: &Ui, center: Pos2, color: Color32) {
+    let rect = Rect::from_center_size(center, vec2(12.0, 12.0));
+    paint_icons::paint(ui.painter(), rect, Icon::ChevronDown, color);
+}
+
 pub fn draw(app: &mut App, ui: &mut Ui) {
+    if app.mouse_rename.is_some() && ui.input(|i| {
+        !i.focused || i.raw.events.iter().any(|e| matches!(e,
+            egui::Event::PointerButton { pressed: true, .. } | egui::Event::PointerGone | egui::Event::MouseWheel { .. }
+            | egui::Event::Key { pressed: true, .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+        ))
+    }) {
+        app.mouse_rename = None;
+    }
     let pal = app.pal.clone();
     app.bar_areas = [Rect::NOTHING; 2];
     app.tree_rects = [Rect::NOTHING; 2];
@@ -109,7 +131,7 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
         Cmd::ShowAll => tab.filter == FileFilter::All,
         Cmd::ShowPrograms => tab.filter == FileFilter::Programs,
         Cmd::ShowCustom => matches!(tab.filter, FileFilter::Custom(_)),
-        Cmd::ToggleHidden => app.cfg.show_hidden,
+        Cmd::ToggleHidden => app.cfg.show_hidden && app.cfg.show_system,
         Cmd::QuickView => app.quick_view,
         Cmd::BranchView => tab.branch,
         Cmd::QuickFilter => !tab.search_text.is_empty(),
@@ -121,52 +143,56 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
     })
 }
 
-fn menu_items(app: &mut App, ui: &mut Ui, items: Vec<commands::MenuItem>) {
-    ui.set_min_width(260.0);
-    for it in items {
-        let Some(cmd) = it.cmd else {
-            ui.separator();
-            continue;
-        };
-        let check = checked(app, &cmd);
-        let label = match check {
-            Some(true) => format!("\u{2714}  {}", it.label),
-            Some(false) => format!("     {}", it.label),
-            None => format!("     {}", it.label),
-        };
-        let btn = egui::Button::new(label).shortcut_text(it.shortcut).frame_when_inactive(false);
-        if ui.add(btn).clicked() {
-            app.pending.push(cmd);
-            ui.close();
+fn menu_bar(app: &mut App, ui: &mut Ui) {
+    let mut rects = Vec::new();
+    let (fnt, color) = (font(app), app.pal.text);
+    let open = app.popup.as_ref().and_then(|popup| popup.menu);
+    let focused = open.or(app.menu_focus);
+    let alt = ui.input(|i| i.focused && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift);
+    let show_cues = app.menu_focus.is_some() || (alt && (open.is_some() || app.main_input_available()));
+    let moving = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO && !i.pointer.any_down() && !i.pointer.any_released());
+    let mut target = None;
+    let mut heading = |ui: &mut Ui, title, index| {
+        let label = accel_title(title, index, &fnt, color, show_cues);
+        let selected = focused == Some(index);
+        let response = ui.add(egui::Button::new(label).selected(selected).frame_when_inactive(selected));
+        if response.clicked() {
+            target = Some((index, true));
+        } else if open.is_some_and(|open| open != index) && response.hovered() && moving {
+            target = Some((index, false));
+        }
+        rects.push(response.rect);
+    };
+    egui::MenuBar::new().ui(ui, |ui| {
+        ui.spacing_mut().button_padding = vec2(7.0, 2.0);
+        for (index, (title, _)) in commands::main_menu().into_iter().enumerate() {
+            heading(ui, title, index);
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            heading(ui, "Help", commands::MENU_COUNT - 1);
+        });
+    });
+    app.menu_rects = rects;
+    if let Some((index, clicked)) = target {
+        if clicked {
+            app.menu_focus = None;
+        }
+        if clicked && open == Some(index) {
+            app.popup = None;
+        } else {
+            app.open_main_menu(index);
         }
     }
 }
 
-fn menu_bar(app: &mut App, ui: &mut Ui) {
-    let mut rects = Vec::new();
-    let (fnt, color) = (font(app), app.pal.text);
-    egui::MenuBar::new().ui(ui, |ui| {
-        ui.spacing_mut().button_padding = vec2(7.0, 2.0);
-        for (i, (title, items)) in commands::main_menu().into_iter().enumerate() {
-            let label = accel_title(title, i, &fnt, color);
-            rects.push(ui.menu_button(label, |ui| menu_items(app, ui, items)).response.rect);
-        }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let label = accel_title("Help", commands::MENU_COUNT - 1, &fnt, color);
-            rects.push(ui.menu_button(label, |ui| menu_items(app, ui, commands::help_menu())).response.rect);
-        });
-    });
-    app.menu_rects = rects;
-}
-
 /// Menu title with its Alt accelerator underlined, like Windows menus ("Sho_w").
-fn accel_title(title: &str, menu_index: usize, font: &FontId, color: Color32) -> egui::text::LayoutJob {
+fn accel_title(title: &str, menu_index: usize, font: &FontId, color: Color32, show_cues: bool) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let accel = "fmcnwosh".chars().nth(menu_index).unwrap_or(' ');
     let plain = TextFormat { font_id: font.clone(), color, ..Default::default() };
     let underlined = TextFormat { underline: Stroke::new(1.0, color), ..plain.clone() };
     let mut job = LayoutJob::default();
-    match title.char_indices().find(|(_, c)| c.to_ascii_lowercase() == accel) {
+    match title.char_indices().find(|(_, c)| show_cues && c.to_ascii_lowercase() == accel) {
         Some((i, c)) => {
             job.append(&title[..i], 0.0, plain.clone());
             job.append(&title[i..i + c.len_utf8()], 0.0, underlined);
@@ -225,10 +251,32 @@ fn fkey_bar(app: &mut App, ui: &mut Ui) {
             ui.painter().vline(r.left(), r.y_range().shrink(4.0), Stroke::new(1.0, pal.border));
         }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font(app), pal.text);
-        if resp.clicked() {
+        if resp.secondary_clicked() && matches!(cmd, Cmd::Delete | Cmd::DeleteNow) {
+            app.pending.push(Cmd::RecycleBinMenu(r.left_top()));
+        } else if resp.clicked() {
             app.pending.push(cmd);
         }
     }
+}
+
+pub(crate) fn command_line_menu_open(ctx: &egui::Context) -> bool {
+    crate::text_edit::menu_open(ctx, egui::Id::unique("cmdline"))
+}
+
+pub(crate) fn request_command_line_menu(ctx: &egui::Context) {
+    crate::text_edit::request_menu(ctx, egui::Id::unique("cmdline"));
+}
+
+pub(crate) fn set_command_selection(ctx: &egui::Context, text: &str, select_all: bool) {
+    set_field_selection(ctx, egui::Id::unique("cmdline"), text, select_all);
+}
+
+fn set_field_selection(ctx: &egui::Context, id: egui::Id, text: &str, select_all: bool) {
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let end = egui::text::CCursor::new(text.chars().count());
+    let start = if select_all { egui::text::CCursor::new(0) } else { end };
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
+    state.store(ctx, id);
 }
 
 fn command_line(app: &mut App, ui: &mut Ui) {
@@ -249,26 +297,53 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         }
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
         ui.painter().galley(pos2(r.right() - galley.size().x - 2.0, r.center().y - galley.size().y / 2.0), galley, app.pal.text);
-        let id = egui::Id::unique("cmdline");
+        let keys_free = app.main_input_available() && app.menu_focus.is_none();
+        // Preview the highlighted entry without overwriting the draft or its undo history.
+        let history = app.popup.as_ref().filter(|p| matches!(p.placement, PopupPlacement::CommandHistory) && app.dialog.is_none());
+        let id = if history.is_some() { egui::Id::unique("cmdline-preview") } else { egui::Id::unique("cmdline") };
+        let editing = (keys_free || history.is_some()) && app.focus == MainFocus::CommandLine;
+        if !command_line_menu_open(ui.ctx()) {
+            ui.memory_mut(|m| {
+                if editing && !m.has_focus(id) {
+                    m.request_focus(id);
+                } else if !editing {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        let border = if editing { app.pal.accent } else { app.pal.border };
+        let frame = egui::Frame::new().fill(app.pal.input_bg).stroke(Stroke::new(1.0, border)).inner_margin(egui::Margin::symmetric(3, 1));
         let fnt = font(app);
-        let edit = egui::TextEdit::singleline(&mut app.cmdline)
-            .id(id)
+        let mut preview;
+        let edit = if let Some(popup) = history {
+            preview = popup.items[popup.sel].label.as_str();
+            set_field_selection(ui.ctx(), id, preview, true);
+            egui::TextEdit::singleline(&mut preview)
+        } else {
+            egui::TextEdit::singleline(&mut app.cmdline)
+        }
             .desired_width(ui.available_width() - 22.0)
             .font(fnt)
-            .margin(egui::Margin::symmetric(4, 2));
-        let resp = ui.add(edit);
-        if resp.clicked() {
-            app.cmd_active = true;
+            .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
+            .frame(frame);
+        // TextEdit needs focus to paint a selection. Leave navigation to the popup.
+        let events = history.map(|_| ui.input_mut(|i| std::mem::take(&mut i.events)));
+        let resp = ui.add(crate::text_edit::custom(edit).id(id).menu_enabled(keys_free));
+        if let Some(events) = events {
+            ui.input_mut(|i| i.events = events);
         }
-        let keys_free = app.panel_keys_active();
-        if keys_free && !resp.has_focus() {
-            resp.request_focus();
+        if resp.changed() {
+            app.cmd_recall = None;
         }
-        let (dr, dresp) = ui.allocate_exact_size(vec2(18.0, 20.0), Sense::click());
+        if keys_free && (resp.has_focus() || resp.secondary_clicked() || command_line_menu_open(ui.ctx())) {
+            app.focus = MainFocus::CommandLine;
+            app.quick = None;
+        }
+        let (dr, dresp) = ui.allocate_exact_size(vec2(18.0, resp.rect.height()), Sense::click());
         if dresp.hovered() {
             ui.painter().rect_filled(dr, 2.0, app.pal.hover);
         }
-        ui.painter().text(dr.center(), Align2::CENTER_CENTER, "\u{2304}", font(app), app.pal.text);
+        dropdown_chevron(ui, dr.center(), app.pal.text);
         if dresp.clicked() {
             app.pending.push(Cmd::CmdHistory);
         }
@@ -314,7 +389,7 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
     info_line(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), INFO_H)), side);
     y += INFO_H;
-    if app.panels[side.index()].tabs.len() > 1 {
+    if app.panels[side.index()].tabs.len() > 1 || app.tab(side).locked_name.is_some() {
         tab_bar(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), TABS_H)), side);
         y += TABS_H;
     }
@@ -336,14 +411,7 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if app.quick_view && side != app.active {
         quick_view(app, ui, body);
     } else {
-        let view = app.tab(side).view;
-        let list_top = if view == ViewMode::Full {
-            column_header(app, ui, Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H)), side);
-            body.top() + COLHDR_H
-        } else {
-            body.top()
-        };
-        file_list(app, ui, Rect::from_min_max(pos2(body.left(), list_top), body.max), side);
+        file_list(app, ui, body, side);
     }
     if app.cfg.show_status {
         status_line(app, ui, Rect::from_min_max(pos2(rect.left() + 2.0, rect.bottom() - STATUS_H), pos2(rect.right() - 2.0, rect.bottom() - 1.0)), side);
@@ -369,6 +437,14 @@ fn tree_splitter(app: &mut App, ui: &mut Ui, rect: Rect, id: usize) {
     }
 }
 
+fn paint_drive_icon(icons: &mut crate::icons::IconCache, painter: &egui::Painter, letter: char, rect: Rect, color: Color32) {
+    if let Some(tex) = icons.for_drive(letter) {
+        painter.image(tex, rect, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    } else {
+        paint_icons::paint(painter, rect, Icon::File, color);
+    }
+}
+
 fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let pal = app.pal.clone();
     ui.painter().rect_filled(rect, 0.0, pal.bar);
@@ -386,30 +462,26 @@ fn drive_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         } else if resp.hovered() {
             ui.painter().rect_filled(r, 2.0, pal.hover);
         }
-        let icon_r = Rect::from_min_size(pos2(r.left() + 3.0, r.center().y - 8.0), vec2(16.0, 16.0));
-        match app.icons.for_drive(d.letter) {
-            Some(tex) => {
-                ui.painter().image(tex, icon_r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-            }
-            None => paint_icons::paint(ui.painter(), icon_r, Icon::File, pal.text),
-        }
+        let icon_r = Rect::from_min_size(pos2(r.left() + 3.0, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
+        paint_drive_icon(&mut app.icons, ui.painter(), d.letter, icon_r, pal.text);
         ui.painter().text(pos2(icon_r.right() + 5.0, r.center().y), Align2::LEFT_CENTER, label, font(app), pal.text);
         if resp.clicked() {
             app.pending.push(Cmd::GotoDrive(side, d.letter));
         }
         x += w + 1.0;
     }
-    // Network drives button.
+    // Windows Network.
     let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(34.0, rect.height() - 4.0));
     let resp = ui.interact(r, egui::Id::unique(("netdrive", side.index())), Sense::click());
-    if resp.hovered() {
+    if app.tab(side).loc.is_windows_network() {
+        ui.painter().rect_filled(r, 2.0, pal.pressed);
+    } else if resp.hovered() {
         ui.painter().rect_filled(r, 2.0, pal.hover);
     }
     paint_icons::paint(ui.painter(), Rect::from_min_size(pos2(r.left() + 2.0, r.center().y - 8.0), vec2(16.0, 16.0)), Icon::Network, pal.text);
     ui.painter().text(pos2(r.left() + 21.0, r.center().y), Align2::LEFT_CENTER, "\\", font(app), pal.text);
-    if resp.on_hover_text("Network drives").clicked() {
-        app.active = side;
-        app.pending.push(Cmd::NetworkDrives);
+    if resp.on_hover_text("Network Neighborhood").clicked() {
+        app.pending.push(Cmd::BrowseNetwork(side));
     }
 }
 
@@ -429,17 +501,32 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, l.to_ascii_lowercase(), font(app), pal.text);
         app.request_drive_info(l);
     }
-    ui.painter().text(pos2(combo.right() - 9.0, combo.center().y), Align2::CENTER_CENTER, "\u{2304}", font(app), pal.text_dim);
+    dropdown_chevron(ui, pos2(combo.right() - 9.0, combo.center().y), pal.text_dim);
     if resp.clicked() {
         app.pending.push(Cmd::DriveMenu(side));
     }
     // Volume label and free space.
-    if loc.remote().is_some() {
+    let network = loc.is_windows_network();
+    if matches!(loc, Location::Shell { .. }) {
+        let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
+        paint_icons::paint(ui.painter(), icon_r, Icon::Folder, pal.text);
+    }
+    if loc.remote().is_some() || network {
         let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
         paint_icons::paint(ui.painter(), icon_r, Icon::Network, pal.text);
+        if network {
+            ui.painter().text(pos2(icon_r.right() + 4.0, combo.center().y), Align2::LEFT_CENTER, "\\", font(app), pal.text);
+        }
     }
     let text = match (&loc, letter) {
-        (Location::Results { title, .. }, _) => title.clone(),
+        (Location::Shell { title, .. }, _) if app.tab(side).loading.is_none() && app.tab(side).entries.iter().all(|e| e.is_parent) => {
+            format!("{title} — No items to display")
+        }
+        (Location::Results { title, .. } | Location::Shell { title, .. }, _) => title.clone(),
+        (Location::Network(None), _) if app.tab(side).loading.is_none() && app.tab(side).entries.iter().all(|e| e.is_parent) => {
+            "No network computers found".into()
+        }
+        (Location::Network(_), _) => loc.caption(),
         (Location::Remote { conn, .. }, _) => {
             let who = if conn.params.user.is_empty() { "anonymous".to_string() } else { conn.params.user.clone() };
             let name = if conn.name == conn.params.host { String::new() } else { format!("  -  {}", conn.name) };
@@ -486,43 +573,34 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
 fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let pal = app.pal.clone();
     let panel_active = app.panels[side.index()].active;
-    let captions: Vec<(String, bool)> = app.panels[side.index()].tabs.iter().map(|t| (t.caption(), t.locked)).collect();
+    let count = app.panels[side.index()].tabs.len();
+    // Keep the active tab visible even when selected from the full list.
+    let available = (rect.width() - 3.0).max(1.0);
+    let visible = count.min((available / 41.0).floor() as usize).max(1);
+    let start = (panel_active + 1).saturating_sub(visible);
+    let max_width = (available / visible as f32 - 1.0).clamp(1.0, 180.0);
     let mut x = rect.left() + 2.0;
-    for (i, (cap, locked)) in captions.into_iter().enumerate() {
-        let text = if locked { format!("\u{1F512}{cap}") } else { cap };
+    for i in start..start + visible {
+        let tab = &app.panels[side.index()].tabs[i];
+        let cap = tab.caption();
+        let text = if tab.locked_name.is_some() { format!("\u{1F512}{cap}") } else { cap };
         let galley = ui.painter().layout_no_wrap(text, font(app), pal.text);
-        let w = (galley.size().x + 16.0).clamp(40.0, 180.0);
+        let w = (galley.size().x + 16.0).max(40.0).min(max_width);
         let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 2.0));
         let resp = ui.interact(r, egui::Id::unique(("tab", side.index(), i)), Sense::click());
         let fill = if i == panel_active { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.tab_inactive };
         ui.painter().rect(r, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
         ui.painter().with_clip_rect(r.shrink(2.0)).galley(pos2(r.left() + 8.0, r.center().y - galley.size().y / 2.0), galley, pal.text);
-        if resp.clicked() {
-            app.panels[side.index()].active = i;
-            app.active = side;
-        }
         if resp.middle_clicked() || resp.double_clicked() {
-            app.panels[side.index()].active = i;
-            app.active = side;
-            app.pending.push(Cmd::CloseTab);
+            app.pending.push(Cmd::TabAt(side, tab.id, TabAction::Close));
+        } else if resp.clicked() {
+            app.pending.push(Cmd::TabAt(side, tab.id, TabAction::Activate));
+        } else if resp.secondary_clicked() {
+            app.open_tab_menu(side, i, resp.interact_pointer_pos().unwrap_or(r.left_bottom()));
+        } else if resp.hovered() && app.popup.is_none() {
+            resp.on_hover_text(tab.loc.display());
         }
-        resp.context_menu(|ui| {
-            if ui.button(if locked { "Unlock tab" } else { "Lock tab" }).clicked() {
-                let t = &mut app.panels[side.index()].tabs[i];
-                t.locked = !t.locked;
-                ui.close();
-            }
-            if ui.button("Close tab").clicked() {
-                app.panels[side.index()].active = i;
-                app.active = side;
-                app.pending.push(Cmd::CloseTab);
-                ui.close();
-            }
-        });
         x += w + 1.0;
-        if x > rect.right() - 20.0 {
-            break;
-        }
     }
 }
 
@@ -531,25 +609,28 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let active = app.active == side;
     ui.painter().rect_filled(rect, 0.0, if active { pal.header_active } else { pal.header_inactive });
     let tab = app.tab(side);
-    let filter = match &tab.filter {
-        FileFilter::All => "*.*".to_string(),
+    let mut suffix = match &tab.filter {
         FileFilter::Programs => "*.exe *.com *.bat *.cmd ...".to_string(),
-        FileFilter::Custom(m) => m.clone(),
+        filter => filter.mask().to_owned(),
     };
-    let mut suffix = filter;
     if tab.branch {
         suffix.push_str("  [branch view]");
     }
     if !tab.search_text.is_empty() {
         suffix.push_str(&format!("  [search: {}]", tab.search_text));
     }
-    // Left: tiny triangle like TC (opens history).
+    // Left: Explorer locations for this panel.
     let tri = Rect::from_min_size(rect.min, vec2(14.0, rect.height()));
-    let tri_resp = ui.interact(tri, egui::Id::unique(("hdrhist", side.index())), Sense::click());
+    let tri_resp = ui.interact(tri, egui::Id::unique(("hdrplaces", side.index())), Sense::click());
+    let places_open = matches!(app.popup.as_ref().map(|p| p.placement), Some(PopupPlacement::Places(s)) if s == side);
+    if places_open || tri_resp.hovered() {
+        ui.painter().rect_filled(tri, 0.0, pal.hover.gamma_multiply(0.6));
+    }
     ui.painter().text(tri.center(), Align2::CENTER_CENTER, "\u{25BC}", FontId::proportional(app.cfg.font_size - 3.5), pal.header_text);
-    if tri_resp.clicked() {
-        app.active = side;
-        app.pending.push(Cmd::HistoryMenu);
+    if places_open && tri_resp.clicked() {
+        app.popup = None;
+    } else if !places_open && tri_resp.on_hover_text("Explorer locations").clicked() {
+        app.pending.push(Cmd::PlacesMenu(side));
     }
     let text_rect = Rect::from_min_max(pos2(tri.right(), rect.top()), pos2(rect.right() - 40.0, rect.bottom()));
     if app.path_edit.as_ref().is_some_and(|e| e.side == side) {
@@ -572,8 +653,15 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
 }
 
-/// The current path above a file list. Hovering a folder of it underlines
-/// it and a click jumps there; a click anywhere else makes the line editable.
+pub(crate) struct PathClick {
+    side: Side,
+    tab_id: u64,
+    location: Location,
+    deadline: f64,
+}
+
+/// A click on a folder jumps there. The space after the text also accepts a
+/// double click for the hotlist. Right clicks open the folder background menu.
 fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side, suffix: String) {
     let pal = app.pal.clone();
     let fnt = font(app);
@@ -584,14 +672,20 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), fnt.clone(), pal.header_text).size().x;
     elide_path_parts(&mut parts, text_rect.width(), width);
     let painter = ui.painter().with_clip_rect(text_rect);
-    let hover = resp.hover_pos();
+    let secondary_pos = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked());
+    let primary_pos = resp.interact_pointer_pos().filter(|_| resp.clicked_by(egui::PointerButton::Primary));
+    let pointer = secondary_pos.or(primary_pos).or_else(|| resp.hover_pos());
     let mut target = None;
     let mut x = text_rect.left();
-    for (shown, jump) in parts {
+    let suffix_index = parts.len() - 1;
+    let mut edit_mask = false;
+    for (index, (shown, jump)) in parts.into_iter().enumerate() {
         let galley = painter.layout_no_wrap(shown, fnt.clone(), pal.header_text);
         let w = galley.size().x;
-        if let (Some(t), Some(p)) = (jump.filter(|t| *t != disp), hover) {
-            if p.x >= x && p.x < x + w {
+        if pointer.is_some_and(|p| p.x >= x && p.x < x + w) {
+            if index == suffix_index {
+                edit_mask = true;
+            } else if let Some(t) = jump.filter(|t| *t != disp) {
                 painter.hline(x..=(x + w - 4.0), rect.bottom() - 2.0, Stroke::new(1.0, pal.header_text));
                 target = Some(t);
             }
@@ -599,25 +693,84 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
         painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, pal.header_text);
         x += w;
     }
-    if resp.secondary_clicked() && matches!(app.tab(side).loc, Location::Fs(_)) {
-        // The folder's own menu (New, Properties...), also when the list
-        // has no empty area to click.
+    if let Some(at) = secondary_pos
+        && let Some(current_dir) = app.tab(side).loc.fs_path()
+    {
+        let dir = target.as_deref().map_or_else(|| current_dir.to_path_buf(), |path| normalize_dir(std::path::Path::new(path)));
         app.active = side;
         app.quick = None;
-        app.context_at = resp.interact_pointer_pos();
-        app.context_background = true;
-        app.pending.push(Cmd::ContextMenu);
+        app.pending.push(Cmd::FolderContextMenu { side, dir, at, extended: secondary_shift(ui, false) });
     }
-    if resp.clicked() {
-        app.active = side;
-        match target {
-            Some(t) => app.pending.push(Cmd::GotoPath(t)),
-            None => {
-                app.quick = None;
-                app.path_edit = Some(PathEdit { side, text: disp, init: true });
+    let blank = Rect::from_min_max(pos2(x.min(text_rect.right()), text_rect.top()), text_rect.max);
+    if path_blank_click(app, &resp, side, blank, primary_pos) || !resp.clicked() || !app.main_input_available() {
+        return;
+    }
+    app.active = side;
+    app.focus = MainFocus::Panel;
+    if let Some(target) = target {
+        app.pending.push(Cmd::GotoPath(target));
+    } else {
+        start_path_edit(app, side, edit_mask);
+    }
+}
+
+fn path_blank_click(app: &mut App, resp: &egui::Response, side: Side, blank: Rect, at: Option<Pos2>) -> bool {
+    let at = at.filter(|p| blank.is_positive() && blank.contains(*p));
+    let pending = app.path_click.take_if(|click| click.side == side);
+    if (pending.is_none() && at.is_none()) || !blank.is_positive() || !app.main_input_available() {
+        return false;
+    }
+    let tab = app.tab(side);
+    let (now, interrupted) = resp.ctx.input(|i| {
+        let interrupted = i.raw.events.iter().any(|event| match event {
+            egui::Event::PointerButton { pos, button, pressed: true, .. } => {
+                *button != egui::PointerButton::Primary || !blank.contains(*pos)
             }
+            egui::Event::WindowFocused(false) | egui::Event::Key { pressed: true, .. } | egui::Event::MouseWheel { .. } => true,
+            _ => false,
+        });
+        (i.time, interrupted)
+    });
+    let pending = pending.filter(|click| !interrupted && app.active == side && click.tab_id == tab.id && click.location == tab.loc);
+    if let Some(at) = at {
+        app.active = side;
+        app.focus = MainFocus::Panel;
+        // A frame can contain both clicks after the event loop was busy.
+        if (resp.double_clicked() || resp.triple_clicked()) && (pending.is_some() || resp.ctx.input(|i| {
+            i.raw.events.iter().filter(|event| matches!(event,
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
+                    if blank.contains(*pos))).take(2).count() == 2
+        })) {
+            app.pending.push(Cmd::HotlistAt { side, at });
+        } else {
+            // Only a click in the blank area waits before opening the editor.
+            let delay = resp.ctx.options(|options| options.input_options.max_double_click_delay);
+            let tab = app.tab(side);
+            app.path_click = Some(PathClick { side, tab_id: tab.id, location: tab.loc.clone(), deadline: now + delay });
+            resp.ctx.request_repaint_after_secs(delay as f32);
+        }
+        return true;
+    }
+    if !resp.clicked()
+        && let Some(click) = pending
+    {
+        if now < click.deadline {
+            resp.ctx.request_repaint_after_secs((click.deadline - now) as f32);
+            app.path_click = Some(click);
+        } else {
+            start_path_edit(app, side, false);
         }
     }
+    false
+}
+
+fn start_path_edit(app: &mut App, side: Side, edit_mask: bool) {
+    app.quick = None;
+    let mut text = app.tab(side).loc.display();
+    if edit_mask {
+        text.push_str(app.tab(side).filter.mask());
+    }
+    app.path_edit = Some(PathEdit { side, text, edit_mask, init: true });
 }
 
 /// The pieces of a displayed path with the folder each one jumps to
@@ -663,20 +816,32 @@ fn path_edit_field(app: &mut App, ui: &mut Ui, text_rect: Rect, side: Side) {
     let Some(pe) = app.path_edit.as_mut() else { return };
     if !blocked {
         // Requested on two frames: egui refuses focus on the frame a dialog closes.
-        crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut pe.init), 0, pe.text.chars().count());
+        let from = if pe.edit_mask {
+            pe.text.rfind(['\\', '/']).map_or(0, |i| pe.text[..=i].chars().count())
+        } else {
+            0
+        };
+        crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut pe.init), from, pe.text.chars().count());
     }
-    let resp = ui.put(edit_rect, egui::TextEdit::singleline(&mut pe.text).id(id).font(fnt.clone()).margin(egui::Margin::symmetric(3, 0)));
+    let edit = egui::TextEdit::singleline(&mut pe.text).font(fnt.clone()).margin(egui::Margin::symmetric(3, 0));
+    let resp = ui.put(edit_rect, crate::text_edit::custom(edit).id(id).menu_enabled(!blocked));
     let ok = ui.interact(ok_rect, id.with("ok"), Sense::click()).on_hover_text("Go to this path (Enter)");
     if ok.hovered() {
         ui.painter().rect_filled(ok_rect, 0.0, pal.hover.gamma_multiply(0.6));
     }
     ui.painter().text(ok_rect.center(), Align2::CENTER_CENTER, "\u{2714}", fnt, pal.header_text);
-    let lost = resp.lost_focus();
+    let lost = resp.lost_focus() && !crate::text_edit::menu_open(ui.ctx(), id);
     // Consumed, so the same Enter doesn't also close the error dialog a bad path opens.
     let enter = lost && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
     if enter || ok.clicked() {
         let text = pe.text.clone();
-        if app.goto_typed_path(side, &text) {
+        let suffix = if pe.edit_mask { text.strip_prefix(&app.tab(side).loc.display()) } else { None };
+        let input = match suffix {
+            Some("") => "*.*",
+            Some(s) if s == "~" || s.starts_with("~\\") || s.starts_with("~/") => s,
+            _ => &text,
+        };
+        if app.goto_typed_path(side, input) {
             app.path_edit = None;
         } else if let Some(pe) = app.path_edit.as_mut() {
             pe.init = true;
@@ -707,38 +872,66 @@ fn columns(app: &App, width: f32, side: Side) -> [f32; 5] {
     [name, ext, size, date, attr]
 }
 
-fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
+fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side, list_width: f32) {
     let pal = app.pal.clone();
-    let list_w = rect.width() - SCROLL_W;
-    let cols = columns(app, list_w, side);
-    let labels = ["Name", "Ext", "Size", "Date", "Attr"];
-    let sorts = [SortColumn::Name, SortColumn::Ext, SortColumn::Size, SortColumn::Date, SortColumn::Attr];
+    let full = app.tab(side).view == ViewMode::Full;
+    let headers = [
+        (SortColumn::Name, "Name"),
+        (SortColumn::Ext, "Ext"),
+        (SortColumn::Size, "Size"),
+        (SortColumn::Date, "Date"),
+        (SortColumn::Attr, "Attr"),
+    ];
+    let (widths, count) = if full {
+        (columns(app, list_width, side), headers.len())
+    } else {
+        let width = rect.width() / 4.0;
+        ([width, width, width, width, 0.0], 4)
+    };
     let sort = app.tab(side).sort;
+    let fnt = font(app);
+    let arrow_size = fnt.size.min(rect.height() - 4.0);
     // Columns that don't fit a narrow panel are cut off at its edge.
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, pal.col_header_bg);
     let mut x = rect.left();
-    for i in 0..5 {
-        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(cols[i], rect.height()));
-        let resp = ui.interact(r.shrink2(vec2(3.0, 0.0)).intersect(rect), egui::Id::unique(("colhdr", side.index(), i)), Sense::click());
-        let sorted = sort.column == sorts[i];
+    for (i, ((column, title), width)) in headers.into_iter().zip(widths).take(count).enumerate() {
+        let r = Rect::from_min_size(pos2(x, rect.top()), vec2(width, rect.height()));
+        let hit_rect = if full { r.shrink2(vec2(3.0, 0.0)) } else { r };
+        let resp = ui.interact(hit_rect.intersect(rect), egui::Id::unique(("colhdr", side.index(), i)), Sense::click());
+        let sorted = sort.column == column;
         if sorted {
             painter.rect_filled(r, 0.0, pal.col_header_sorted);
         } else if resp.hovered() {
             painter.rect_filled(r, 0.0, pal.hover);
         }
-        let descending = matches!(sorts[i], SortColumn::Size | SortColumn::Date) != sort.reverse;
-        let label = if sorted { format!("{}{}", if descending { "\u{2193}" } else { "\u{2191}" }, labels[i]) } else { labels[i].to_string() };
-        let align = if i == 2 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-        let tx = if i == 2 { r.right() - 4.0 } else { r.left() + 4.0 };
-        painter.with_clip_rect(r.intersect(rect)).text(pos2(tx, r.center().y), align, label, font(app), pal.text);
-        painter.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, pal.col_sep));
-        if resp.clicked() {
-            app.active = side;
-            app.pending.push(Cmd::SortBy(sorts[i]));
+        let content = painter.with_clip_rect(r.intersect(rect));
+        let label = content.layout_no_wrap(title.to_owned(), fnt.clone(), pal.text);
+        let arrow_space = if sorted { arrow_size + 2.0 } else { 0.0 };
+        let left = r.left() + 4.0 + arrow_space;
+        let right = r.right() - 4.0 - label.size().x;
+        let tx = match (full && column == SortColumn::Size, sorted) {
+            (true, true) => right.max(left),
+            (true, false) => right,
+            _ => left,
+        };
+        if sorted {
+            let descending = matches!(column, SortColumn::Size | SortColumn::Date) != sort.reverse;
+            let center = pos2(tx - arrow_space + arrow_size * 0.5, r.center().y);
+            let arrow_rect = Rect::from_center_size(center, vec2(arrow_size, arrow_size));
+            paint_icons::paint(&content, arrow_rect, Icon::SortArrow { descending }, pal.text);
         }
-        // Resize handle on the left edge of Ext..Attr (resizing the column to its left).
-        if i > 0 {
+        let label_pos = Align2::LEFT_CENTER.anchor_size(pos2(tx, r.center().y), label.size()).min;
+        content.galley(label_pos, label, pal.text);
+        painter.vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, pal.col_sep));
+        if resp.secondary_clicked() {
+            app.open_view_mode_menu(side, resp.interact_pointer_pos().unwrap_or(r.center()));
+        } else if resp.clicked() {
+            app.active = side;
+            app.pending.push(Cmd::SortBy(column));
+        }
+        // Full view can resize the metadata columns.
+        if full && i > 0 {
             let handle = Rect::from_center_size(pos2(r.left(), r.center().y), vec2(6.0, r.height()));
             let h = ui.interact(handle, egui::Id::unique(("colsize", side.index(), i)), Sense::drag());
             if h.hovered() || h.dragged() {
@@ -756,19 +949,79 @@ fn column_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                 }
             }
         }
-        x += cols[i];
+        x += width;
     }
     ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
 }
 
-fn entry_name(app: &App, e: &FileEntry) -> String {
+fn entry_name(e: &FileEntry, dir_brackets: bool) -> String {
     let name = e.name_shown();
-    if e.is_dir && app.cfg.dir_brackets { format!("[{name}]") } else { name.to_string() }
+    if e.is_dir && dir_brackets { format!("[{name}]") } else { name.to_string() }
 }
 
-fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>) {
+fn entry_size_text(entry: &FileEntry) -> String {
+    if entry.is_dir && entry.dir_size.is_none() { "<DIR>".into() } else { format::thousands(entry.effective_size()) }
+}
+
+#[derive(Clone, Copy)]
+struct BriefColumnWidth {
+    key: egui::Id,
+    limit: f32,
+    width: f32,
+}
+
+fn brief_name_job(name: String, font: &FontId, width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::simple_singleline(name, font.clone(), Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+    job
+}
+
+fn measure_brief_width(ui: &Ui, entries: &[FileEntry], font: &FontId, dir_brackets: bool, limit: f32) -> f32 {
+    ui.fonts_mut(|fonts| {
+        let mut width = BRIEF_MIN_COLUMN_W;
+        for entry in entries {
+            let job = brief_name_job(entry_name(entry, dir_brackets), font, f32::INFINITY);
+            let text_width = fonts.layout_job(job).size().x;
+            width = width.max((text_width + FILE_NAME_INSET + FILE_NAME_PAD).ceil());
+            if width >= limit {
+                break;
+            }
+        }
+        width
+    })
+}
+
+fn brief_column_width(app: &App, ui: &Ui, side: Side, font: &FontId, available: f32) -> f32 {
+    if available <= BRIEF_MIN_COLUMN_W {
+        return available.max(1.0);
+    }
+    let tab = app.tab(side);
+    let dir_brackets = app.cfg.dir_brackets;
+    let id = ui.scope_id().with(("brief-column-width", side.index()));
+    let key = id.with((tab.id, tab.loaded_at, &app.cfg.font_family, font.size.to_bits(), ui.pixels_per_point().to_bits(), dir_brackets));
+    if let Some(cached) = ui.data_mut(|d| d.get_temp::<BriefColumnWidth>(id))
+        && cached.key == key
+        && (cached.width < cached.limit || cached.width >= available)
+    {
+        return cached.width.min(available);
+    }
+    // Stop measuring once one column will use the whole panel.
+    let width = measure_brief_width(ui, &tab.entries, font, dir_brackets, available);
+    ui.data_mut(|d| d.insert_temp(id, BriefColumnWidth { key, limit: available, width }));
+    width.min(available)
+}
+
+fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::path::PathBuf>, network_root: bool) {
     if e.is_parent {
         paint_icons::paint(ui.painter(), r, Icon::ParentDir, app.pal.text);
+        return;
+    }
+    if network_root {
+        paint_icons::paint(ui.painter(), r, Icon::Network, app.pal.text);
+        return;
+    }
+    if let Some(letter) = e.navigation().and_then(Location::drive_letter) {
+        paint_drive_icon(&mut app.icons, ui.painter(), letter, r, app.pal.text);
         return;
     }
     match app.icons.for_entry(e, full.as_deref()) {
@@ -780,30 +1033,116 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
     }
 }
 
-fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
+#[derive(Clone, Copy)]
+pub(crate) struct MouseRename {
+    side: Side,
+    tab_id: u64,
+    loaded_at: std::time::Instant,
+    index: usize,
+    deadline: Option<f64>,
+}
+
+fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name: Option<Rect>, press: Option<Pos2>) {
+    let press_on_name = press.is_some_and(|p| name.is_some_and(|r| r.contains(p)));
+    if !press_on_name && !app.mouse_rename.is_some_and(|click| click.side == side) {
+        return;
+    }
+    let tab = app.tab(side);
+    let target = (tab.id, tab.loaded_at, tab.cursor);
+    let valid_target = name.is_some()
+        && app.active == side
+        && app.main_input_available()
+        && app.pending.is_empty()
+        && app.drag.is_none()
+        && app.right_sel.is_none()
+        && tab.loading.is_none()
+        && tab.cursor_entry().is_some_and(|e| !e.is_parent && e.full_path.is_none());
+    if !valid_target {
+        app.mouse_rename = None;
+        return;
+    }
+    if press_on_name {
+        app.mouse_rename = Some(MouseRename { side, tab_id: target.0, loaded_at: target.1, index: target.2, deadline: None });
+    }
+    let Some(mut click) = app.mouse_rename.take().filter(|click| (click.tab_id, click.loaded_at, click.index) == target) else { return };
+    let now = ui.input(|i| i.time);
+    if let Some(deadline) = click.deadline {
+        if !ui.input(|i| i.pointer.hover_pos().is_some_and(|p| name.is_some_and(|r| r.contains(p)))) {
+            return;
+        }
+        if now >= deadline {
+            app.start_mouse_rename();
+            return;
+        }
+    } else if ui.input(|i| !i.pointer.primary_down()) {
+        if !resp.clicked_by(egui::PointerButton::Primary) || resp.double_clicked()
+            || !resp.interact_pointer_pos().is_some_and(|p| name.is_some_and(|r| r.contains(p)))
+        {
+            return;
+        }
+        // Give a second click time to open the entry before showing the editor.
+        let delay = ui.ctx().options(|options| options.input_options.max_double_click_delay);
+        click.deadline = Some(now + delay);
+    }
+    if let Some(deadline) = click.deadline {
+        ui.ctx().request_repaint_after_secs((deadline - now) as f32);
+    }
+    app.mouse_rename = Some(click);
+}
+
+fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
+    let header = Rect::from_min_size(body.min, vec2(body.width(), COLHDR_H));
+    let rect = Rect::from_min_max(header.left_bottom(), body.max);
     app.list_rects[side.index()] = rect;
     let pal = app.pal.clone();
-    let rh = row_h(app);
+    let rh = file_row_height(app);
     let view = app.tab(side).view;
-    let list_rect = Rect::from_min_max(rect.min, pos2(rect.right() - if view != ViewMode::Brief { SCROLL_W } else { 0.0 }, rect.bottom()));
-    let rows = ((list_rect.height() - if view == ViewMode::Brief { SCROLL_W } else { 0.0 }) / rh).floor().max(1.0) as usize;
     let n = app.tab(side).entries.len();
+    let fnt = font(app);
+    let cells_in = |span: f32, cell: f32| (span / cell).floor().max(1.0) as usize;
     // Brief view lays entries out in columns of `rows` entries.
-    let col_w = 190.0f32.min(list_rect.width());
-    let ncols_vis = ((list_rect.width() / col_w).floor() as usize).max(1);
-    // Thumbnails view: a grid of square cells with the name underneath.
+    let (col_w, ncols_vis) = if view == ViewMode::Brief {
+        let width = brief_column_width(app, ui, side, &fnt, rect.width());
+        (width, cells_in(rect.width(), width))
+    } else {
+        (0.0, 1)
+    };
+    // Test the full area first so a scrollbar cannot create its own overflow.
+    let mut rows = cells_in(rect.height(), rh);
     let cell = vec2(THUMB_CELL, THUMB_CELL + rh);
-    let tcols = ((list_rect.width() / cell.x).floor() as usize).max(1);
-    let trows = ((list_rect.height() / cell.y).floor() as usize).max(1);
+    let trows = cells_in(rect.height(), cell.y);
+    let mut tcols = cells_in(rect.width(), cell.x);
+    let hscroll = view == ViewMode::Brief && n.div_ceil(rows) > ncols_vis;
+    let vscroll = match view {
+        ViewMode::Full => n > rows,
+        ViewMode::Thumbs => n.div_ceil(tcols) > trows,
+        ViewMode::Brief => false,
+    };
+    let mut list_rect = rect;
+    if hscroll {
+        list_rect.max.y = (rect.bottom() - SCROLL_W).max(rect.top());
+        rows = cells_in(list_rect.height(), rh);
+    }
+    if vscroll {
+        list_rect.max.x = (rect.right() - SCROLL_W).max(rect.left());
+        tcols = cells_in(list_rect.width(), cell.x);
+    }
+    column_header(app, ui, header, side, list_rect.width());
     let max_top = match view {
         ViewMode::Full => n.saturating_sub(rows),
-        ViewMode::Brief => (n.saturating_sub(1) / rows).saturating_sub(ncols_vis - 1) * rows,
+        ViewMode::Brief => n.div_ceil(rows).saturating_sub(ncols_vis) * rows,
         ViewMode::Thumbs => n.div_ceil(tcols).saturating_sub(trows) * tcols,
     };
     {
         let tab = app.tab_mut(side);
+        if view == ViewMode::Brief {
+            if tab.page_rows != rows || tab.grid_cols != ncols_vis {
+                tab.follow_cursor |= (tab.top..tab.top + tab.page_rows * tab.grid_cols).contains(&tab.cursor);
+            }
+            tab.top = tab.top / rows * rows;
+        }
         tab.page_rows = if view == ViewMode::Thumbs { trows } else { rows };
-        tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { 1 };
+        tab.grid_cols = if view == ViewMode::Thumbs { tcols } else { ncols_vis };
         if tab.follow_cursor {
             match view {
                 ViewMode::Full => {
@@ -862,10 +1201,10 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         let i = match view {
             ViewMode::Full => top + row,
             ViewMode::Brief => {
-                if row >= rows {
+                let col = ((p.x - list_rect.left()) / col_w).floor() as usize;
+                if row >= rows || col >= ncols_vis {
                     return None;
                 }
-                let col = ((p.x - list_rect.left()) / col_w).floor() as usize;
                 top + col * rows + row
             }
             ViewMode::Thumbs => {
@@ -883,54 +1222,70 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if app.cfg.right_button_select {
         right_button_select(app, ui, side, list_rect, &index_at, max_top);
     }
-    let top = app.tab(side).top;
-    // Clicks.
-    if resp.clicked() || resp.secondary_clicked() || resp.double_clicked() || resp.drag_started() {
+    let primary = egui::PointerButton::Primary;
+    // egui reports a click instead of a held button if both events arrived in one frame.
+    let primary_press = if resp.is_pointer_button_down_on() || resp.clicked_by(primary) {
+        ui.input(|input| {
+            input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerButton { pos, button, pressed: true, modifiers }
+                    if *button == primary && resp.interact_rect.contains(*pos) => Some((*pos, *modifiers)),
+                _ => None,
+            })
+        })
+    } else {
+        None
+    };
+    let press_on_current = primary_press.and_then(|(pos, mods)| {
+        let tab = app.tab(side);
+        (mods.is_none() && side == app.active && app.focus == MainFocus::Panel && app.main_input_available()
+            && index_at(pos, tab.top) == Some(tab.cursor) && ui.input(|i| i.focused)).then_some(pos)
+    });
+    let double_click = resp.double_clicked();
+    let secondary_click = resp.secondary_clicked();
+    if primary_press.is_some() || secondary_click || double_click || resp.drag_started() {
+        app.close_quick();
         app.active = side;
-        app.quick = None;
-        app.tree_focus = false;
+        app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
             app.finish_rename(true);
         }
     }
+    let top = app.tab(side).top;
+    let n = app.tab(side).entries.len();
+    let hit_at = |p| index_at(p, top).filter(|&i| i < n);
+    if let Some((pos, mods)) = primary_press
+        && let Some(i) = hit_at(pos)
+    {
+        let tab = app.tab_mut(side);
+        if mods.ctrl {
+            tab.toggle(i);
+            tab.anchor = Some(i);
+        } else if mods.shift {
+            let a = tab.anchor.unwrap_or(tab.cursor);
+            tab.select_range(a, i, true);
+        } else {
+            tab.anchor = Some(i);
+        }
+        tab.cursor = i;
+    }
     if let Some(p) = resp.interact_pointer_pos() {
-        let hit = index_at(p, top);
-        let mods = ui.input(|i| i.modifiers);
-        if resp.clicked() {
-            if let Some(i) = hit {
-                let tab = app.tab_mut(side);
-                if mods.ctrl {
-                    tab.toggle(i);
-                    tab.anchor = Some(i);
-                } else if mods.shift {
-                    let a = tab.anchor.unwrap_or(tab.cursor);
-                    tab.select_range(a, i, true);
-                } else {
-                    tab.anchor = Some(i);
-                }
-                tab.cursor = i;
-            }
+        let hit = hit_at(p);
+        if double_click && hit == Some(app.tab(side).cursor) {
+            app.pending.push(Cmd::Open);
         }
-        if resp.double_clicked() {
-            if let Some(i) = hit {
-                app.tab_mut(side).cursor = i;
-                app.pending.push(Cmd::Open);
-            }
-        }
-        if resp.secondary_clicked() && !app.cfg.right_button_select {
+        if secondary_click && !app.cfg.right_button_select {
             if let Some(i) = hit {
                 app.tab_mut(side).cursor = i;
             }
-            app.context_background = hit.is_none_or(|i| app.tab(side).entries[i].is_parent);
-            app.context_at = Some(p);
-            app.pending.push(Cmd::ContextMenu);
+            let background = hit.is_none_or(|i| app.tab(side).entries[i].is_parent);
+            app.pending.push(Cmd::PointerContextMenu { at: p, background, extended: secondary_shift(ui, false) });
         }
         // In the right button mode only the left button drags files.
-        if resp.drag_started_by(egui::PointerButton::Primary) || (resp.drag_started() && !app.cfg.right_button_select) {
+        if resp.drag_started_by(primary) || (resp.drag_started() && !app.cfg.right_button_select) {
             // The entry where the button went down, not where the pointer
             // is once it has moved far enough to count as a drag.
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
-            if let Some(i) = index_at(origin, top) {
+            if let Some(i) = hit_at(origin) {
                 let tab = app.tab(side);
                 let e = &tab.entries[i];
                 if !e.is_parent {
@@ -948,23 +1303,38 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     // Rows.
     let painter = ui.painter().with_clip_rect(list_rect);
     // While its separate tree has the keyboard, the list shows no cursor.
-    let active_panel = app.active == side && app.focused_tree().is_none();
+    let active_panel = app.active == side && app.focus == MainFocus::Panel;
     let renaming = app.rename.as_ref().filter(|r| r.side == side).map(|r| r.index);
     let cols = columns(app, list_rect.width(), side);
-    let fnt = font(app);
     let loc = app.tab(side).loc.clone();
-    let visible: Vec<usize> = match view {
-        ViewMode::Full => (top..(top + rows + 1).min(n)).collect(),
-        ViewMode::Brief => (top..(top + rows * (ncols_vis + 1)).min(n)).collect(),
-        ViewMode::Thumbs => (top..(top + tcols * (trows + 1)).min(n)).collect(),
+    let visible_count = match view {
+        ViewMode::Full => rows + 1,
+        ViewMode::Brief => rows * ncols_vis,
+        ViewMode::Thumbs => tcols * (trows + 1),
+    };
+    let brief_cell_rect = |rel: usize| {
+        let origin = list_rect.min + vec2((rel / rows) as f32 * col_w, (rel % rows) as f32 * rh);
+        Rect::from_min_size(origin, vec2(col_w, rh))
+    };
+    let thumb_cell_rect = |rel: usize| {
+        let origin = list_rect.min + vec2((rel % tcols) as f32 * cell.x, (rel / tcols) as f32 * cell.y);
+        Rect::from_min_size(origin, cell)
     };
     let cursor = app.tab(side).cursor;
-    for i in visible {
+    app.cursor_rects[side.index()] = None;
+    let mut active_name = None;
+    for i in top..(top + visible_count).min(n) {
         let e = app.tab(side).entries[i].clone();
+        let is_current = i == cursor && active_panel;
         if view == ViewMode::Thumbs {
-            let rel = i - top;
-            let r = Rect::from_min_size(list_rect.min + vec2((rel % tcols) as f32 * cell.x, (rel / tcols) as f32 * cell.y), cell);
-            draw_thumb_cell(app, ui, &painter, r, &e, &loc, i == cursor && active_panel, renaming == Some(i));
+            let r = thumb_cell_rect(i - top);
+            if i == cursor {
+                app.cursor_rects[side.index()] = Some(r.intersect(list_rect));
+            }
+            let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i));
+            if is_current {
+                active_name = name;
+            }
             continue;
         }
         let (row_rect, name_w) = match view {
@@ -972,41 +1342,49 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                 let y = list_rect.top() + (i - top) as f32 * rh;
                 (Rect::from_min_size(pos2(list_rect.left(), y), vec2(list_rect.width(), rh)), cols[0] + cols[1])
             }
-            ViewMode::Brief => {
-                let rel = i - top;
-                let (col, row) = (rel / rows, rel % rows);
-                let r = Rect::from_min_size(pos2(list_rect.left() + col as f32 * col_w, list_rect.top() + row as f32 * rh), vec2(col_w, rh));
-                (r, col_w)
-            }
+            ViewMode::Brief => (brief_cell_rect(i - top), col_w),
             ViewMode::Thumbs => unreachable!("drawn above"),
         };
-        if i == cursor && active_panel {
+        if i == cursor {
+            app.cursor_rects[side.index()] = Some(row_rect.intersect(list_rect));
+        }
+        if is_current {
             painter.rect_filled(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, pal.cursor_fill);
             painter.rect_stroke(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, Stroke::new(1.0, pal.cursor_border), StrokeKind::Inside);
         } else if app.drag.as_ref().is_some_and(|d| d.active) && e.is_dir && !e.is_parent && ui.rect_contains_pointer(row_rect) {
             painter.rect_stroke(row_rect.shrink(1.0), 0.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
         }
         let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
-        let icon_r = Rect::from_min_size(pos2(row_rect.left() + 3.0, row_rect.center().y - 8.0), vec2(16.0, 16.0));
-        draw_icon(app, ui, icon_r, &e, loc.child_path(&e));
-        let name_x = icon_r.right() + 4.0;
+        let icon_r = Rect::from_min_size(pos2(row_rect.left() + FILE_ICON_INSET, row_rect.center().y - FILE_ICON_W / 2.0), vec2(FILE_ICON_W, FILE_ICON_W));
+        draw_icon(app, ui, icon_r, &e, loc.child_path(&e), matches!(loc, Location::Network(None)));
+        let name_x = row_rect.left() + FILE_NAME_INSET;
         if renaming == Some(i) {
             continue;
         }
-        let name = entry_name(app, &e);
-        let name_clip = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(row_rect.left() + name_w - 4.0, row_rect.bottom()));
-        painter.with_clip_rect(name_clip.intersect(list_rect)).text(pos2(name_x, row_rect.center().y), Align2::LEFT_CENTER, name, fnt.clone(), color);
+        let name = entry_name(&e, app.cfg.dir_brackets);
+        let name_rect = Rect::from_min_max(pos2(name_x, row_rect.top()), pos2(row_rect.left() + name_w - FILE_NAME_PAD, row_rect.bottom())).intersect(list_rect);
+        let name_painter = painter.with_clip_rect(name_rect);
+        let galley = if view == ViewMode::Brief && name_rect.is_positive() {
+            name_painter.layout_job(brief_name_job(name, &fnt, name_rect.width()))
+        } else {
+            name_painter.layout_no_wrap(name, fnt.clone(), color)
+        };
+        if let Some(original) = e.shell.as_ref().and_then(|s| s.original_path.as_ref()) {
+            ui.interact(name_rect, resp.id.with(("original-path", i)), Sense::hover()).on_hover_ui(|ui| {
+                ui.add(egui::Label::new(original.display().to_string()).wrap());
+            });
+        } else if galley.elided {
+            ui.interact(name_rect, resp.id.with(("brief-name", i)), Sense::hover()).on_hover_ui(|ui| {
+                ui.add(egui::Label::new(galley.text()).wrap());
+            });
+        }
+        if is_current {
+            active_name = Some(Rect::from_min_size(name_rect.min, vec2(galley.size().x, name_rect.height())).intersect(name_rect));
+        }
+        name_painter.galley(pos2(name_x, row_rect.center().y - galley.size().y / 2.0), galley, color);
         if view == ViewMode::Full {
             let mut x = list_rect.left() + cols[0] + cols[1];
-            let size_text = if e.is_dir {
-                match e.dir_size {
-                    Some(s) => format::thousands(s),
-                    None => "<DIR>".into(),
-                }
-            } else {
-                format::thousands(e.size)
-            };
-            painter.text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER, size_text, fnt.clone(), color);
+            painter.text(pos2(x + cols[2] - 4.0, row_rect.center().y), Align2::RIGHT_CENTER, entry_size_text(&e), fnt.clone(), color);
             x += cols[2];
             if let Some(t) = e.modified {
                 painter.with_clip_rect(Rect::from_min_size(pos2(x, row_rect.top()), vec2(cols[3], rh))).text(pos2(x + 4.0, row_rect.center().y), Align2::LEFT_CENTER, format::datetime(t), fnt.clone(), color);
@@ -1028,20 +1406,27 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         painter.galley(r.min + vec2(14.0, 8.0), galley, pal.text);
     }
 
+    mouse_rename(app, ui, &resp, side, active_name, press_on_current);
+
     // Inline rename editor.
     if let Some(r) = app.rename.as_mut().filter(|r| r.side == side) {
-        let visible_rows = if view == ViewMode::Thumbs { trows * tcols } else { rows };
-        if r.index >= top && (view == ViewMode::Brief || r.index < top + visible_rows) {
+        let page_size = match view {
+            ViewMode::Full => rows,
+            ViewMode::Brief => rows * ncols_vis,
+            ViewMode::Thumbs => trows * tcols,
+        };
+        if (top..top + page_size).contains(&r.index) {
             let row_rect = match view {
                 ViewMode::Full => Rect::from_min_size(pos2(list_rect.left() + 21.0, list_rect.top() + (r.index - top) as f32 * rh - 1.0), vec2(cols[0] + cols[1] - 22.0, rh + 2.0)),
                 ViewMode::Brief => {
-                    let rel = r.index - top;
-                    Rect::from_min_size(pos2(list_rect.left() + (rel / rows) as f32 * col_w + 21.0, list_rect.top() + (rel % rows) as f32 * rh - 1.0), vec2(col_w - 22.0, rh + 2.0))
+                    let cell = brief_cell_rect(r.index - top);
+                    let left = cell.left() + FILE_NAME_INSET - 2.0;
+                    Rect::from_min_max(pos2(left, cell.top() - 1.0), pos2(cell.right() - 1.0, cell.bottom() + 1.0))
                 }
                 ViewMode::Thumbs => {
-                    let rel = r.index - top;
-                    let c = list_rect.min + vec2((rel % tcols) as f32 * cell.x, (rel / tcols) as f32 * cell.y);
-                    Rect::from_min_size(c + vec2(2.0, THUMB_CELL - 1.0), vec2(cell.x - 4.0, rh + 2.0))
+                    let cell = thumb_cell_rect(r.index - top);
+                    let center = pos2(cell.center().x, thumb_name_rect(cell).center().y);
+                    Rect::from_center_size(center, vec2(cell.width() - 4.0, rh + 2.0))
                 }
             };
             let id = egui::Id::unique("inline-rename");
@@ -1050,8 +1435,12 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
                 let stem = crate::format::split_ext(&r.text, false).0.chars().count();
                 crate::dialogs::focus_select(ui, id, 0, stem);
             }
-            let resp = ui.put(row_rect, egui::TextEdit::singleline(&mut r.text).id(id).font(fnt.clone()).margin(egui::Margin::symmetric(2, 0)));
-            if resp.lost_focus() {
+            let edit = egui::TextEdit::singleline(&mut r.text)
+                .font(fnt.clone())
+                .margin(egui::Margin::symmetric(2, 0))
+                .align(Align2::LEFT_CENTER);
+            let resp = ui.put(row_rect, crate::text_edit::custom(edit).id(id));
+            if resp.lost_focus() && !crate::text_edit::menu_open(ui.ctx(), id) {
                 let esc = ui.input(|i| i.key_pressed(Key::Escape));
                 app.finish_rename(!esc);
             }
@@ -1061,7 +1450,8 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     // Quick search box, with TC's filter button (Ctrl+S) at its right end.
     if active_panel && let Some(q) = &app.quick {
         let label = format!("Search: {}", q.text);
-        let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(240.0, rh + 4.0));
+        let width = (list_rect.width() - 12.0).clamp(rh + 4.0, 240.0);
+        let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(width, rh + 4.0));
         ui.painter().rect(r, 2.0, pal.input_bg, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
         let button = Rect::from_min_max(pos2(r.right() - r.height(), r.top()), r.max).shrink(2.0);
         ui.painter().with_clip_rect(r.shrink(1.0).with_max_x(button.left() - 2.0)).text(
@@ -1072,7 +1462,9 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
             pal.text,
         );
         let on = app.cfg.filter_while_searching;
-        let resp = ui.interact(button, egui::Id::unique(("quickfilter", side.index())), Sense::click()).on_hover_text("Hide non-matching names (Ctrl+S)");
+        // Capture the press too, or the file list underneath closes the box before release.
+        let resp = ui.interact(button, egui::Id::unique(("quickfilter", side.index())), Sense::click_and_drag())
+            .on_hover_text("Hide non-matching names (Ctrl+S)");
         let fill = if on { pal.pressed } else if resp.hovered() { pal.hover } else { pal.input_bg };
         ui.painter().rect(button, 2.0, fill, Stroke::new(1.0, if on { pal.accent } else { pal.button_border }), StrokeKind::Inside);
         paint_funnel(ui.painter(), button.shrink(3.0), if on { pal.marked } else { pal.text_dim });
@@ -1085,13 +1477,13 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     // `unit` = entries per scroll step (a row, a column or a grid row).
     let vtrack = Rect::from_min_max(pos2(list_rect.right(), rect.top()), rect.max);
     match view {
-        ViewMode::Full => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
-        ViewMode::Thumbs => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
-        ViewMode::Brief => {
-            let track = Rect::from_min_max(pos2(rect.left(), rect.bottom() - SCROLL_W), rect.max);
-            let total_cols = n.div_ceil(rows.max(1));
-            scrollbar(app, ui, track, side, total_cols, ncols_vis, false, rows);
+        ViewMode::Full if vscroll => scrollbar(app, ui, vtrack, side, n, rows, true, 1),
+        ViewMode::Thumbs if vscroll => scrollbar(app, ui, vtrack, side, n.div_ceil(tcols), trows, true, tcols),
+        ViewMode::Brief if hscroll => {
+            let track = Rect::from_min_max(pos2(rect.left(), list_rect.bottom()), rect.max);
+            scrollbar(app, ui, track, side, n.div_ceil(rows), ncols_vis, false, rows);
         }
+        _ => {}
     }
 }
 
@@ -1100,52 +1492,61 @@ fn file_list(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
 /// holding it still for `popup_delay_ms` opens the context menu (for the
 /// selection, which then includes the pressed entry). A press on ".." or
 /// below the last entry opens the folder's context menu on release.
+/// Shift reserves the click for the extended menu without changing selection.
 fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, index_at: &impl Fn(Pos2, usize) -> Option<usize>, max_top: usize) {
     use egui::PointerButton::Secondary;
-    let (pressed, down, released, pos, shift) = ui.input(|i| {
-        (i.pointer.button_pressed(Secondary), i.pointer.button_down(Secondary), i.pointer.button_released(Secondary), i.pointer.latest_pos(), i.modifiers.shift)
+    let (pressed, down, released, pos) = ui.input(|i| {
+        (i.pointer.button_pressed(Secondary), i.pointer.button_down(Secondary), i.pointer.button_released(Secondary), i.pointer.latest_pos())
     });
     let Some(p) = pos else { return };
     if pressed && ui.rect_contains_pointer(list_rect) {
+        if app.rename.as_ref().is_some_and(|r| r.side == side)
+            && ui.ctx().read_response(egui::Id::unique("inline-rename")).is_some_and(|edit| edit.rect.contains(p))
+        {
+            return;
+        }
+        app.close_quick();
         app.active = side;
-        app.quick = None;
-        app.tree_focus = false;
+        app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
             app.finish_rename(true);
         }
         let tab = app.tab_mut(side);
         let hit = index_at(p, tab.top);
         let start = hit.filter(|&i| !tab.entries[i].is_parent);
-        let mut rs = crate::app::RightSelect { side, start, last: start, state: true, was_selected: false, at: std::time::Instant::now(), pos: p, moved: false };
+        let extended = secondary_shift(ui, true);
+        let mut rs = crate::app::RightSelect { side, start, last: start, state: true, was_selected: false, at: std::time::Instant::now(), pos: p, moved: false, extended };
         if let Some(i) = hit {
             tab.cursor = i;
         }
-        if let Some(i) = start {
-            if shift {
-                // Shift+right click: select from the last clicked entry.
-                let a = tab.anchor.unwrap_or(tab.cursor);
-                tab.select_range(a, i, true);
-                rs.moved = true;
-            } else {
-                rs.was_selected = tab.entries[i].selected;
-                rs.state = !rs.was_selected;
-                tab.toggle(i);
-            }
+        if !extended && let Some(i) = start {
+            rs.was_selected = tab.entries[i].selected;
+            rs.state = !rs.was_selected;
+            tab.toggle(i);
             tab.anchor = Some(i);
         }
         app.right_sel = Some(rs);
-        return;
+        if !released {
+            return;
+        }
     }
     if app.right_sel.as_ref().is_none_or(|r| r.side != side) {
         return;
     }
     if released || !down {
         let rs = app.right_sel.take().unwrap();
-        if released && rs.start.is_none() && !rs.moved {
-            app.context_at = Some(p);
-            app.context_background = true;
-            app.pending.push(Cmd::ContextMenu);
+        if released && !rs.moved {
+            let background = rs.start.is_none();
+            let tab = app.tab(side);
+            let same_target = list_rect.contains(p)
+                && index_at(p, tab.top).filter(|&i| tab.entries.get(i).is_some_and(|entry| !entry.is_parent)) == rs.start;
+            if (rs.extended && same_target) || (!rs.extended && background) {
+                app.pending.push(Cmd::PointerContextMenu { at: p, background, extended: rs.extended || secondary_shift(ui, false) });
+            }
         }
+        return;
+    }
+    if app.right_sel.as_ref().is_some_and(|r| r.extended) {
         return;
     }
     let delay = std::time::Duration::from_millis(app.cfg.popup_delay_ms as u64);
@@ -1193,8 +1594,8 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
                 e.selected = true;
             }
         }
-        app.context_at = Some(rs.pos);
-        app.pending.push(Cmd::ContextMenu);
+        let extended = ui.input(|i| i.modifiers.shift);
+        app.pending.push(Cmd::PointerContextMenu { at: rs.pos, background: false, extended });
         // The shell menu's modal loop eats the button release.
         app.release_pointer = Some(Secondary);
         return;
@@ -1212,11 +1613,25 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
     }
 }
 
+/// Read Shift from the mouse event, even if a later event in the same frame released it.
+pub(crate) fn secondary_shift(ui: &Ui, pressed: bool) -> bool {
+    ui.input(|input| input.events.iter().rev().find_map(|event| match event {
+        egui::Event::PointerButton { button: egui::PointerButton::Secondary, pressed: down, modifiers, .. }
+            if *down == pressed => Some(modifiers.shift),
+        _ => None,
+    }).unwrap_or(input.modifiers.shift))
+}
+
 /// Edge of a thumbnails-view cell (the name line comes on top of this).
 const THUMB_CELL: f32 = 128.0;
 
+fn thumb_name_rect(cell: Rect) -> Rect {
+    let inner = cell.shrink(3.0);
+    Rect::from_min_max(pos2(inner.left() + 2.0, inner.top() + THUMB_CELL - 10.0), pos2(inner.right() - 2.0, inner.bottom()))
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool) {
+fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: &FileEntry, loc: &Location, is_cursor: bool, renaming: bool) -> Option<Rect> {
     let pal = app.pal.clone();
     let inner = r.shrink(3.0);
     if is_cursor {
@@ -1224,7 +1639,8 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
     } else if e.selected {
         painter.rect_stroke(inner, 3.0, Stroke::new(1.5, pal.marked), StrokeKind::Inside);
     }
-    let image_box = Rect::from_min_size(inner.min + vec2(6.0, 6.0), vec2(inner.width() - 12.0, THUMB_CELL - 18.0));
+    let name_rect = thumb_name_rect(r);
+    let image_box = Rect::from_min_max(inner.min + vec2(6.0, 6.0), pos2(inner.right() - 6.0, name_rect.top() - 2.0));
     let full = loc.child_path(e);
     let thumb = match (&full, e.is_parent) {
         (Some(p), false) => app.thumbs.get(p, e.modified),
@@ -1241,17 +1657,18 @@ fn draw_thumb_cell(app: &mut App, ui: &Ui, painter: &egui::Painter, r: Rect, e: 
         None => {
             // Still loading (or no preview): the small icon, centred.
             let icon = Rect::from_center_size(image_box.center(), vec2(32.0, 32.0));
-            draw_icon(app, ui, icon, e, full.clone());
+            draw_icon(app, ui, icon, e, full.clone(), matches!(loc, Location::Network(None)));
         }
     }
     if renaming {
-        return;
+        return None;
     }
     let color = if e.selected { pal.marked } else if e.is_hidden() { pal.text_dim } else { pal.text };
-    let name_rect = Rect::from_min_max(pos2(inner.left() + 2.0, image_box.bottom() + 2.0), pos2(inner.right() - 2.0, inner.bottom()));
-    let galley = painter.layout_no_wrap(entry_name(app, e), font(app), color);
-    let x = if galley.size().x <= name_rect.width() { name_rect.center().x - galley.size().x / 2.0 } else { name_rect.left() };
+    let galley = painter.layout_no_wrap(entry_name(e, app.cfg.dir_brackets), font(app), color);
+    let width = galley.size().x;
+    let x = if width <= name_rect.width() { name_rect.center().x - width / 2.0 } else { name_rect.left() };
     painter.with_clip_rect(name_rect).galley(pos2(x, name_rect.center().y - galley.size().y / 2.0), galley, color);
+    is_cursor.then(|| Rect::from_min_size(pos2(x, name_rect.top()), vec2(width, name_rect.height())).intersect(name_rect).intersect(painter.clip_rect()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1265,51 +1682,175 @@ fn scrollbar(app: &mut App, ui: &mut Ui, track: Rect, side: Side, total: usize, 
 }
 
 /// A scroll bar in `track` for `total` steps of which `visible` fit, at
-/// `pos`; returns the new position while it is clicked or dragged.
+/// `pos`; returns the new position on a click, drag, or arrow repeat.
 #[allow(clippy::too_many_arguments)]
 pub fn scroll_track(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, track: Rect, total: usize, visible: usize, vertical: bool, pos: usize) -> Option<usize> {
+    scroll_track_with_step(ui, pal, id, track, total, visible, vertical, pos, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scroll_track_with_step(ui: &mut Ui, pal: &crate::theme::Palette, id: egui::Id, track: Rect, total: usize, visible: usize, vertical: bool, pos: usize, step: usize) -> Option<usize> {
     ui.painter().rect_filled(track, 0.0, pal.scrollbar_track);
-    if total <= visible || total == 0 {
+    if total <= visible || !track.is_positive() {
         return None;
     }
     let len = if vertical { track.height() } else { track.width() };
-    let thumb_len = (len * visible as f32 / total as f32).max(20.0);
+    let breadth = if vertical { track.width() } else { track.height() };
+    // Keep the thumb's travel fixed when the arrows appear on hover.
+    let arrow_len = if len > 20.0 + 2.0 * breadth { breadth } else { 0.0 };
+    let axis = if vertical { vec2(0.0, 1.0) } else { vec2(1.0, 0.0) };
+    let rail = Rect::from_min_max(track.min + axis * arrow_len, track.max - axis * arrow_len);
+    let rail_len = len - 2.0 * arrow_len;
+    let arrows = (arrow_len > 0.0).then(|| [
+        ui.interact(Rect::from_min_max(track.min, rail.max - axis * rail_len), id.with("back"), Sense::click()),
+        ui.interact(Rect::from_min_max(rail.min + axis * rail_len, track.max), id.with("forward"), Sense::click()),
+    ]);
+    let thumb_len = (rail_len * visible as f32 / total as f32).max(20.0).min(rail_len);
+    let travel = rail_len - thumb_len;
     let max_pos = total - visible;
-    let offset = (len - thumb_len) * pos.min(max_pos) as f32 / max_pos as f32;
-    let thumb = if vertical {
-        Rect::from_min_size(pos2(track.left() + 3.0, track.top() + offset), vec2(track.width() - 6.0, thumb_len))
-    } else {
-        Rect::from_min_size(pos2(track.left() + offset, track.top() + 3.0), vec2(thumb_len, track.height() - 6.0))
-    };
-    let resp = ui.interact(track, id, Sense::click_and_drag());
-    let hot = resp.hovered() || resp.dragged();
-    ui.painter().rect_filled(thumb, 3.0, if hot { pal.scrollbar_thumb.gamma_multiply(1.3) } else { pal.scrollbar_thumb });
-    let p = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked())?;
-    let along = if vertical { p.y - track.top() } else { p.x - track.left() };
-    let frac = ((along - thumb_len / 2.0) / (len - thumb_len)).clamp(0.0, 1.0);
-    Some((frac * max_pos as f32).round() as usize)
+    let thumb_offset = |pos: usize| travel * pos.min(max_pos) as f32 / max_pos as f32;
+    let along = |p: Pos2| (p - rail.min).dot(axis);
+    let resp = ui.interact(rail, id, Sense::click_and_drag());
+    let primary = egui::PointerButton::Primary;
+    let mut new_pos = resp.interact_pointer_pos().filter(|_| travel > 0.0).and_then(|pointer| {
+        let grab = if resp.dragged_by(primary) || resp.drag_stopped_by(primary) {
+            let grab_id = id.with("thumb-grab");
+            if resp.drag_started_by(primary) {
+                let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pointer);
+                let offset = along(origin) - thumb_offset(pos);
+                let grab = if (0.0..=thumb_len).contains(&offset) { offset } else { thumb_len / 2.0 };
+                ui.data_mut(|data| data.insert_temp(grab_id, grab));
+            }
+            ui.data(|data| data.get_temp(grab_id)).unwrap_or(thumb_len / 2.0)
+        } else if resp.clicked_by(primary) && !(0.0..=thumb_len).contains(&(along(pointer) - thumb_offset(pos))) {
+            thumb_len / 2.0
+        } else {
+            return None;
+        };
+        let fraction = ((along(pointer) - grab) / travel).clamp(0.0, 1.0);
+        Some((fraction * max_pos as f32).round() as usize)
+    });
+    let is_active = |response: &egui::Response| response.hovered() || response.is_pointer_button_down_on();
+    let expanded = is_active(&resp) || arrows.as_ref().is_some_and(|arrows| arrows.iter().any(is_active));
+    if let Some([back, forward]) = arrows {
+        for (response, direction, next) in [
+            (back, -axis, pos.min(max_pos).saturating_sub(step)),
+            (forward, axis, pos.saturating_add(step).min(max_pos)),
+        ] {
+            if scroll_arrow_step(ui, &response, next != pos) {
+                new_pos = Some(next);
+            }
+            if expanded {
+                let center = response.rect.center();
+                let across = vec2(-direction.y, direction.x) * (breadth * 0.23);
+                let base = center - direction * (breadth * 0.13);
+                let tip = center + direction * (breadth * 0.18);
+                ui.painter().add(egui::Shape::convex_polygon(vec![tip, base + across, base - across], pal.text_dim, Stroke::NONE));
+            }
+        }
+    }
+    let offset = thumb_offset(new_pos.unwrap_or(pos));
+    let width = if expanded { breadth * 0.65 } else { breadth * 0.28 };
+    let center = rail.min + axis * (offset + thumb_len / 2.0)
+        + vec2(axis.y, axis.x) * (breadth / 2.0);
+    let size = if vertical { vec2(width, thumb_len) } else { vec2(thumb_len, width) };
+    let thumb = Rect::from_center_size(center, size);
+    ui.painter().rect_filled(thumb, 3.0, if expanded { pal.text_dim } else { pal.scrollbar_thumb });
+    if new_pos.is_some_and(|next| next != pos) {
+        ui.ctx().request_repaint();
+    }
+    new_pos
 }
 
-fn status_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
-    let pal = app.pal.clone();
-    let s = app.tab(side).stats();
-    let mut text = format!(
-        "{} / {} in {} / {} file(s), {} / {} dir(s)",
-        format::kilo(s.sel_bytes),
-        format::kilo(s.total_bytes),
-        s.sel_files,
-        s.total_files,
-        s.sel_dirs,
-        s.total_dirs
-    );
-    let bg_jobs = app.jobs.iter().filter(|j| j.background).count();
-    if bg_jobs > 0 && side == Side::Right {
-        text.push_str(&format!("   [{bg_jobs} background job(s)]"));
+fn scroll_arrow_step(ui: &Ui, response: &egui::Response, can_step: bool) -> bool {
+    const REPEAT_DELAY: f64 = 0.4;
+    const REPEAT_INTERVAL: f64 = 0.06;
+
+    let primary = egui::PointerButton::Primary;
+    let (now, pressed, down) = ui.input(|i| (i.time, i.pointer.button_pressed(primary), i.pointer.button_down(primary)));
+    let held = down && response.is_pointer_button_down_on();
+    let first = pressed && (held || response.clicked_by(primary));
+    let repeat_id = response.id.with("repeat");
+    let mut next = ui.data_mut(|data| {
+        if first && held {
+            data.insert_temp(repeat_id, now + REPEAT_DELAY);
+        }
+        if !held {
+            data.remove::<f64>(repeat_id);
+        }
+        data.get_temp::<f64>(repeat_id)
+    });
+    let mut step = first;
+    if let Some(deadline) = next.as_mut().filter(|_| can_step && response.contains_pointer()) {
+        if now >= *deadline {
+            *deadline = now + REPEAT_INTERVAL;
+            ui.data_mut(|data| data.insert_temp(repeat_id, *deadline));
+            step = true;
+        }
+        ui.ctx().request_repaint_after_secs((*deadline - now) as f32);
     }
-    ui.painter().rect(rect, 0.0, pal.face, Stroke::new(1.0, pal.border), StrokeKind::Inside);
-    ui.painter().with_clip_rect(rect.shrink(1.0)).text(pos2(rect.left() + 4.0, rect.center().y), Align2::LEFT_CENTER, text, font(app), pal.text);
+    step && can_step
+}
+
+fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
+    let pal = &app.pal;
+    let tab = app.tab(side);
+    let s = tab.stats();
+    let entry = tab.cursor_entry().filter(|entry| {
+        tab.view == ViewMode::Brief && (!app.quick_view || side == app.active)
+            && s.sel_files == 0 && s.sel_dirs == 0 && !entry.is_parent
+    });
+    let (name, mut text) = if let Some(entry) = entry {
+        let (stem, ext) = format::split_ext(&entry.name, entry.is_dir);
+        let name = if entry.is_dir { entry_name(entry, app.cfg.dir_brackets) } else { stem.to_owned() };
+        let size = entry_size_text(entry);
+        let date = entry.modified.map(format::datetime).unwrap_or_default();
+        let attrs = entry.attr_text();
+        let mut details = String::new();
+        for field in [ext, &size, &date, &attrs].into_iter().filter(|field| !field.is_empty()) {
+            if !details.is_empty() {
+                details.push_str("   ");
+            }
+            details.push_str(field);
+        }
+        (Some(name), details)
+    } else {
+        (None, format!(
+            "{} / {} in {} / {} file(s), {} / {} dir(s)",
+            format::kilo(s.sel_bytes),
+            format::kilo(s.total_bytes),
+            s.sel_files,
+            s.total_files,
+            s.sel_dirs,
+            s.total_dirs
+        ))
+    };
+    if side == Side::Right {
+        let bg_jobs = app.jobs.iter().filter(|j| j.background).count();
+        if bg_jobs > 0 {
+            text.push_str(&format!("   [{bg_jobs} background job(s)]"));
+        }
+    }
+    ui.painter().rect_filled(rect, 0.0, pal.face);
+    let search = &tab.search_text;
+    let text_rect = if search.is_empty() { rect } else { rect.with_max_x(rect.right() - 22.0) };
+    let painter = ui.painter().with_clip_rect(text_rect.shrink(1.0));
+    let font = font(app);
+    let left = rect.left() + 4.0;
+    let y = rect.center().y;
+    if let Some(name) = name {
+        let details = painter.layout_no_wrap(text, font.clone(), pal.text);
+        let details_x = (text_rect.right() - 4.0 - details.size().x).max(left);
+        let name_width = details_x - left - 8.0;
+        if name_width > 0.0 {
+            let galley = painter.layout_job(brief_name_job(name, &font, name_width));
+            painter.galley(pos2(left, y - galley.size().y / 2.0), galley, pal.text);
+        }
+        painter.galley(pos2(details_x, y - details.size().y / 2.0), details, pal.text);
+    } else {
+        painter.text(pos2(left, y), Align2::LEFT_CENTER, text, font, pal.text);
+    }
     // A quick search filter is active (Esc removes it), as TC shows it.
-    let search = &app.tab(side).search_text;
     if !search.is_empty() {
         let icon = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(12.0, 12.0));
         paint_funnel(ui.painter(), icon, pal.marked);
@@ -1471,7 +2012,7 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
     // Drop target: a directory row under the pointer, else the panel's directory.
     let target_side = [Side::Left, Side::Right].into_iter().find(|s| app.list_rects[s.index()].contains(p));
     let Some(ts) = target_side else { return };
-    let rh = row_h(app);
+    let rh = file_row_height(app);
     let tab = app.tab(ts);
     let row = tab.top + ((p.y - app.list_rects[ts.index()].top()) / rh).floor() as usize;
     let over_dir = tab
@@ -1481,7 +2022,7 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
         .cloned();
     let dest_loc = match over_dir {
         Some(e) if e.is_parent => tab.loc.parent().map(|(l, _)| l),
-        Some(e) => Some(tab.loc.child_dir(&e.name)),
+        Some(e) => tab.loc.entry_dir(&e),
         // A folder from a tree may also go into its own panel's directory.
         None if ts != drag.side || !drag.paths.is_empty() => Some(tab.loc.clone()),
         None => None,
@@ -1547,14 +2088,15 @@ fn handle_external_drop(app: &mut App, ui: &mut Ui) {
 
 pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let Some(popup) = &mut app.popup else { return };
-    let pal = app.pal.clone();
-    let fnt = FontId::proportional(app.cfg.font_size);
+    let mut layout = crate::menu::Layout::new(ctx);
     let n = popup.items.len();
+    let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
+    let previous_selection = popup.sel;
     // Keyboard navigation.
     let (up, down, enter, esc, left, right) = ctx.input_mut(|i| {
         (
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) || was_history && i.consume_key(egui::Modifiers::CTRL, Key::ArrowUp),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) || was_history && i.consume_key(egui::Modifiers::CTRL, Key::ArrowDown),
             i.consume_key(egui::Modifiers::NONE, Key::Enter),
             i.consume_key(egui::Modifiers::NONE, Key::Escape) || i.consume_key(egui::Modifiers::NONE, Key::F10),
             i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
@@ -1578,76 +2120,164 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
-    if !selectable(popup.sel, &popup.items) {
-        if let Some(i) = (0..n).find(|&i| selectable(i, &popup.items)) {
-            popup.sel = i;
-        }
+    // A disabled row under the mouse is an anchor for arrows, never a command.
+    if popup.reveal_selection && !selectable(popup.sel, &popup.items)
+        && let Some(i) = (0..n).find(|&i| selectable(i, &popup.items))
+    {
+        popup.sel = i;
     }
     let mut chosen: Option<Cmd> = None;
     let mut close = esc;
-    if enter {
-        chosen = popup.items.get(popup.sel).and_then(|i| i.cmd.clone());
-        close = true;
-    }
     let screen = ctx.content_rect();
-    let pos = popup.pos;
-    let area = egui::Area::new(egui::Id::unique("mc-popup"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pos)
-        .constrain_to(screen)
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(3.0).show(ui, |ui| {
-                // Width from the content: longest label plus longest detail.
-                let measure = |s: &str| ui.painter().layout_no_wrap(s.to_string(), fnt.clone(), pal.text).size().x;
-                let label_w = popup.items.iter().map(|i| measure(&i.label)).fold(0.0, f32::max);
-                let detail_w = popup.items.iter().map(|i| measure(&i.detail)).fold(0.0, f32::max);
-                let width = (label_w + detail_w + 48.0).clamp(200.0, (screen.width() - 20.0).max(200.0));
-                ui.set_width(width);
-                let max_h = (screen.height() - 40.0).max(100.0);
-                egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                    for (i, item) in popup.items.iter().enumerate() {
-                        if item.cmd.is_none() && item.label.is_empty() {
-                            ui.separator();
-                            continue;
-                        }
-                        let h = app_row_height(&fnt);
-                        let (r, resp) = ui.allocate_exact_size(vec2(width, h), Sense::click());
-                        if resp.hovered() && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
-                            popup.sel = i;
-                        }
-                        if i == popup.sel {
-                            ui.painter().rect_filled(r, 2.0, pal.cursor_fill);
-                        }
-                        let color = if item.cmd.is_some() { pal.text } else { pal.text_dim };
-                        ui.painter().text(pos2(r.left() + 8.0, r.center().y), Align2::LEFT_CENTER, &item.label, fnt.clone(), color);
-                        if !item.detail.is_empty() {
-                            ui.painter().text(pos2(r.right() - 8.0, r.center().y), Align2::RIGHT_CENTER, &item.detail, fnt.clone(), pal.text_dim);
-                        }
-                        if resp.clicked() && item.cmd.is_some() {
-                            chosen = item.cmd.clone();
-                            close = true;
-                        }
+    let style = ctx.global_style();
+    let frame = layout.frame(ctx);
+    let margin = frame.total_margin().sum();
+    let row_h = layout.height();
+    let main_menu = popup.menu.is_some();
+    let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
+    let places_menu = matches!(popup.placement, PopupPlacement::Places(_));
+    if drive_menu {
+        layout.column = DRIVE_MENU_ICON_COLUMN;
+    } else if was_history || places_menu {
+        layout.column = 0.0;
+    }
+    let anchor = match popup.placement {
+        PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
+        PopupPlacement::Places(side) => ctx.read_response(egui::Id::unique(("hdrplaces", side.index()))),
+        PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline-preview")),
+        _ => None,
+    };
+    let width = if let Some(field) = anchor.as_ref().filter(|_| was_history) {
+        (field.rect.width() - margin.x).max(1.0)
+    } else {
+        layout.width(ctx, popup.items.iter().map(|i| (i.label.as_str(), i.detail.as_str())))
+            .clamp(if places_menu { 112.0 } else { 200.0 }, (screen.width() - 20.0).max(200.0))
+    }.min((screen.width() - margin.x).max(1.0));
+
+    let mut render_items = |ui: &mut Ui, max_h: f32| {
+        let previous_height = ui.available_height();
+        // An Area uses its last measured size as the starting layout bound.
+        // Give the scroll area the current space so a shorter popup cannot cap it.
+        ui.set_max_height(max_h);
+        ui.set_width(width);
+        let scroll_id = "popup-items";
+        if popup.reveal_selection {
+            let state_id = ui.make_persistent_id(egui::IdSalt::new(scroll_id));
+            egui::scroll_area::State::default().store(ctx, state_id);
+        }
+        egui::ScrollArea::vertical().id_salt(scroll_id).min_scrolled_height(0.0).animated(false).show(ui, |ui| {
+            let row_width = ui.available_width();
+            let tracking = !popup.reveal_selection && !up && !down && ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+            // Reserve one background behind all rows. A later hover can supersede an earlier row.
+            let background = ui.painter().add(egui::Shape::Noop);
+            let mut highlight = None;
+            for (i, item) in popup.items.iter().enumerate() {
+                if item.cmd.is_none() && item.label.is_empty() {
+                    if ui.separator().hovered() && tracking {
+                        popup.sel = i;
                     }
-                });
-            });
+                    continue;
+                }
+                let sense = if item.cmd.is_some() { Sense::click() } else { Sense::hover() };
+                let (r, resp) = ui.allocate_exact_size(vec2(row_width, row_h), sense);
+                if tracking && resp.hovered() {
+                    popup.sel = i;
+                }
+                if i == popup.sel && item.cmd.is_some() {
+                    highlight = Some((i, r));
+                    if popup.reveal_selection || up || down {
+                        ui.scroll_to_rect(r, None);
+                    }
+                }
+                let row = crate::menu::Row {
+                    label: &item.label, detail: &item.detail, enabled: item.cmd.is_some(), checked: item.checked,
+                };
+                layout.paint(ui, r, &row);
+                if drive_menu {
+                    let color = layout.palette.text;
+                    let left = r.left() + crate::menu::INSET;
+                    let icon_r = Rect::from_min_size(pos2(left, r.center().y - DRIVE_ICON_SIZE * 0.5), vec2(DRIVE_ICON_SIZE, DRIVE_ICON_SIZE));
+                    match item.cmd {
+                        Some(Cmd::GotoDrive(_, letter)) => paint_drive_icon(&mut app.icons, ui.painter(), letter, icon_r, color),
+                        Some(Cmd::BrowseNetwork(_)) => paint_icons::paint(ui.painter(), icon_r, Icon::Network, color),
+                        _ => {}
+                    }
+                }
+                if resp.clicked() && item.cmd.is_some() {
+                    chosen = item.cmd.clone();
+                    close = true;
+                }
+            }
+            if let Some((i, rect)) = highlight && i == popup.sel {
+                ui.painter().set(background, layout.highlight(rect));
+            }
         });
+        if !ui.is_sizing_pass() {
+            popup.reveal_selection = false;
+            if (previous_height - ui.min_size().y).abs() > 1.0 {
+                ui.ctx().request_repaint();
+            }
+        }
+    };
+    let area = if let Some(anchor) = &anchor {
+        const GAP: f32 = 2.0;
+        let above = anchor.rect.top() - screen.top() - GAP;
+        let below = screen.bottom() - anchor.rect.bottom() - GAP;
+        let wanted = n as f32 * row_h + (n - 1) as f32 * style.spacing.item_spacing.y + margin.y;
+        let open_above = if was_history { above >= wanted || above >= below } else { below < wanted && above > below };
+        let (align, height) = if open_above { (egui::RectAlign::TOP_START, above) } else { (egui::RectAlign::BOTTOM_START, below) };
+        egui::Popup::from_response(anchor)
+            .align(align)
+            .align_alternatives(&[])
+            .gap(GAP)
+            .width(width + margin.x)
+            .frame(frame)
+            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+            .show(|ui| render_items(ui, (height - margin.y).max(1.0)))
+    } else {
+        let pos = popup.menu.and_then(|index| app.menu_rects.get(index)).map(|r| r.left_bottom()).unwrap_or_else(|| match popup.placement {
+            PopupPlacement::Point(pos) => pos,
+            PopupPlacement::Drive(side) | PopupPlacement::Places(side) => app.panel_rects[side.index()].left_top() + vec2(4.0, 40.0),
+            PopupPlacement::CommandHistory => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
+        });
+        let bounds = if main_menu { screen.with_min_y(pos.y.clamp(screen.top(), screen.bottom())) } else { screen };
+        Some(egui::Area::new(egui::Id::unique("mc-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .constrain_to(bounds)
+            .show(ctx, |ui| frame.show(ui, |ui| render_items(ui, (bounds.height() - margin.y).max(1.0))).inner))
+    };
+    if !close && (enter || was_history && (left || right)) {
+        chosen = popup.items[popup.sel].cmd.clone();
+        close = chosen.is_some();
+    }
     // Click outside closes (ignore the click that opened the popup).
     let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
         && popup.opened.elapsed() > std::time::Duration::from_millis(150)
-        && ctx.pointer_interact_pos().is_some_and(|p| !area.response.rect.contains(p));
+        && ctx.pointer_interact_pos().is_some_and(|p| {
+            area.as_ref().is_some_and(|a| !a.response.rect.contains(p))
+                && !(places_menu && anchor.as_ref().is_some_and(|button| button.rect.contains(p)))
+                && !(main_menu && app.menu_rects.iter().any(|rect| rect.contains(p)))
+        });
     if clicked_outside {
         close = true;
     }
-    let was_history = app.cmd_history_popup;
     if close {
         app.popup = None;
-        app.cmd_history_popup = false;
+        if main_menu {
+            app.menu_focus = None;
+        }
+        if was_history && chosen.is_none() {
+            app.focus_command_line(ctx);
+        }
+    } else if was_history && popup.sel != previous_selection {
+        // The command field was drawn before the popup changed its selection.
+        ctx.request_repaint();
     }
     if let Some(c) = chosen {
         // Command history entries go back to the command line for editing.
-        if let (true, Cmd::Run(line)) = (was_history, &c) {
-            app.cmdline = line.clone();
-            app.cmd_active = true;
+        if was_history && let Cmd::Run(line) = c {
+            app.accept_history_entry(ctx, line);
             return;
         }
         app.pending.push(c);
@@ -1673,13 +2303,3204 @@ pub fn wheel_lines(ui: &Ui, row_h: f32, page: usize) -> isize {
     if dy == 0.0 { 0 } else { (dy.abs().ceil() as isize).max(1) * dy.signum() as isize }
 }
 
-fn app_row_height(f: &FontId) -> f32 {
-    (f.size + 8.0).round()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app(dir: &std::path::Path, left_view: ViewMode) -> (App, egui::Context) {
+        let dir_name = dir.to_string_lossy().into_owned();
+        let mut cfg = crate::config::Config {
+            file: dir.join("mcommander.ini"),
+            active_right: true,
+            show_toolbar: false,
+            show_drive_buttons: false,
+            ..Default::default()
+        };
+        cfg.left.tabs = vec![dir_name.clone()];
+        cfg.right.tabs = vec![dir_name];
+        cfg.left.view = left_view;
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        (app, ctx)
+    }
+
+    fn draw_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+        render_frame(app, ctx, egui::RawInput { events, ..Default::default() })
+    }
+
+    #[test]
+    fn delete_button_routes_right_click_to_the_recycle_bin_menu() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let render = |app: &mut App, modifiers, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 24.0))),
+                events: std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect(),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| fkey_bar(app, ui));
+            output.textures_delta.clear();
+            output
+        };
+
+        for (modifiers, label, delete) in [
+            (Modifiers::NONE, "F8 Delete", Cmd::Delete),
+            (Modifiers::SHIFT, "Shift+F8 Delete!", Cmd::DeleteNow),
+        ] {
+            let frame = render(&mut app, modifiers, vec![]);
+            let pos = dialog_label(&frame, label);
+            let click = |app: &mut App, button| {
+                for pressed in [true, false] {
+                    render(app, modifiers, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers }]);
+                }
+                std::mem::take(&mut app.pending)
+            };
+            assert!(matches!(click(&mut app, PointerButton::Secondary).as_slice(), [Cmd::RecycleBinMenu(at)] if at.x < pos.x && at.y < pos.y));
+            assert_eq!(click(&mut app, PointerButton::Primary), [delete]);
+        }
+    }
+
+    fn timed_frame(app: &mut App, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) -> egui::FullOutput {
+        render_frame(app, ctx, egui::RawInput { time: Some(time), events, ..Default::default() })
+    }
+
+    fn render_frame(app: &mut App, ctx: &egui::Context, mut input: egui::RawInput) -> egui::FullOutput {
+        let mut frame = eframe::Frame::_new_kittest();
+        input.screen_rect.get_or_insert(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0)));
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn painted_text(frame: &egui::FullOutput, region: Rect) -> impl Iterator<Item = (&egui::epaint::TextShape, Rect)> {
+        frame.shapes.iter().filter_map(move |clipped| match &clipped.shape {
+            egui::Shape::Text(text) if region.contains(text.pos) => Some((text, clipped.clip_rect)),
+            _ => None,
+        })
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers },
+        ]
+    }
+
+    #[test]
+    fn menu_underlines_only_the_accelerator_when_cues_are_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for (modifiers, visible) in [(egui::Modifiers::NONE, false), (egui::Modifiers::ALT, true), (egui::Modifiers::NONE, false)] {
+            let frame = draw_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(modifiers)]);
+            let (show, _) = painted_text(&frame, app.menu_rects[4]).find(|(text, _)| text.galley.text() == "Show").unwrap();
+            let underlined: Vec<_> = show.galley.job.sections.iter().filter(|section| !section.format.underline.is_empty())
+                .map(|section| &show.galley.text()[section.byte_range.start.0..section.byte_range.end.0]).collect();
+            assert_eq!(underlined, if visible { &["w"][..] } else { &[] });
+        }
+    }
+
+    #[test]
+    fn popup_height_grows_after_switching_from_short_to_long_menus() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let draw = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 720.0))),
+            events,
+            ..Default::default()
+        });
+        draw(&mut app, vec![]);
+        app.open_main_menu(6);
+        for _ in 0..3 {
+            draw(&mut app, vec![]);
+        }
+        for (index, first, last) in [(7, "Keyboard", "About MCommander..."), (0, "Change Attributes...", "Quit")] {
+            draw(&mut app, dialog_key(Key::ArrowRight));
+            draw(&mut app, vec![]);
+            let frame = draw(&mut app, vec![]);
+            assert_eq!(app.popup.as_ref().unwrap().menu, Some(index));
+            assert!(popup_label_visible(&frame, first), "Missing first menu item {first}");
+            assert!(popup_label_visible(&frame, last), "Clipped last menu item {last}");
+        }
+
+        draw(&mut app, dialog_key(Key::Escape));
+        crate::bar_ui::vertical_bar_menu(&mut app, pos2(450.0, 660.0));
+        draw(&mut app, vec![]);
+        let frame = draw(&mut app, vec![]);
+        assert!(popup_label_visible(&frame, "20/80"));
+        assert!(popup_label_visible(&frame, "Hide vertical button bar"));
+    }
+
+    fn popup_label_visible(frame: &egui::FullOutput, label: &str) -> bool {
+        painted_text(frame, Rect::EVERYTHING).any(|(text, clip)| {
+            text.galley.text().trim() == label && clip.expand(1.0).contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+        })
+    }
+
+    #[test]
+    fn main_tab_and_edit_menus_align_labels_and_shortcuts_around_a_check_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let settle = |app: &mut App| {
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![])
+        };
+        let offsets = |frame: &egui::FullOutput, id, label: &str, shortcut: &str| {
+            let bounds = ctx.read_response(id).unwrap().rect;
+            let rect = |name: &str| {
+                let (t, _) = painted_text(frame, bounds).find(|(t, _)| t.galley.text() == name).unwrap();
+                t.galley.rect.translate(t.pos.to_vec2())
+            };
+            (rect(label).left() - bounds.left(), bounds.right() - rect(shortcut).right())
+        };
+        settle(&mut app);
+        app.active = Side::Left;
+        app.open_main_menu(4);
+        let frame = settle(&mut app);
+        let menu = egui::Id::unique("mc-popup");
+        let expected = offsets(&frame, menu, "Brief", "Ctrl+F1");
+        assert!(expected.0 >= 24.0 && expected.1 >= 8.0);
+        assert!(dialog_label(&frame, "✔").x < dialog_label(&frame, "Brief").x);
+        let aligned = |(left, right): (f32, f32)| {
+            assert!((left - expected.0).abs() <= 1.0 && (right - expected.1).abs() <= 1.0,
+                "Expected {expected:?}, got ({left}, {right})");
+        };
+        aligned(offsets(&frame, menu, "Full", "Ctrl+F2"));
+        app.open_tab_menu(Side::Left, 0, pos2(100.0, 100.0));
+        aligned(offsets(&settle(&mut app), menu, "Duplicate this tab", "Ctrl+Shift+T"));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("test".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Menu));
+        let frame = settle(&mut app);
+        let edit = egui::Id::unique("cmdline").with("context-menu");
+        aligned(offsets(&frame, edit, "Undo", "Ctrl+Z"));
+        aligned(offsets(&frame, edit, "Select All", "Ctrl+A"));
+    }
+
+    #[test]
+    fn popup_scrolls_in_a_short_window_and_recalculates_height_after_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let mut time = 0.0;
+        let mut draw = |app: &mut App, height, events| {
+            time += 1.0;
+            render_frame(app, &ctx, egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, height))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            })
+        };
+        draw(&mut app, 210.0, vec![]);
+        app.open_main_menu(4);
+        draw(&mut app, 210.0, vec![]);
+        let frame = draw(&mut app, 210.0, vec![]);
+        assert!(popup_label_visible(&frame, "Thumbnails"));
+        assert!(!popup_label_visible(&frame, "Reread Source"));
+        draw(&mut app, 210.0, dialog_key(Key::ArrowUp));
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, popup.items.len() - 1);
+        let frame = draw(&mut app, 210.0, vec![]);
+        assert!(popup_label_visible(&frame, "Reread Source"));
+
+        app.open_main_menu(4);
+        let frame = draw(&mut app, 210.0, vec![]);
+        assert!(popup_label_visible(&frame, "Thumbnails"));
+        assert!(!popup_label_visible(&frame, "Reread Source"));
+        let frame = draw(&mut app, 720.0, vec![]);
+        assert!(popup_label_visible(&frame, "Thumbnails"));
+        assert!(popup_label_visible(&frame, "Reread Source"));
+    }
+
+    #[test]
+    fn scrollbar_expands_and_arrows_step_and_repeat_on_both_axes() {
+        for vertical in [true, false] {
+            let ctx = egui::Context::default();
+            let pal = crate::theme::Palette::light();
+            let size = if vertical { vec2(16.0, 160.0) } else { vec2(160.0, 16.0) };
+            let track = Rect::from_min_size(pos2(40.0, 40.0), size);
+            let back = track.min + vec2(8.0, 8.0);
+            let forward = track.max - vec2(8.0, 8.0);
+            let mut top = 0;
+            let mut frame = |time, events| {
+                let input = egui::RawInput { time: Some(time), events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    if let Some(next) = scroll_track(ui, &pal, egui::Id::unique("test-scrollbar"), track, 13, 10, vertical, top) {
+                        top = next;
+                    }
+                });
+                output.textures_delta.clear();
+                let thumb_width = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.fill == pal.scrollbar_thumb || shape.fill == pal.text_dim => {
+                        Some(if vertical { shape.rect.width() } else { shape.rect.height() })
+                    }
+                    _ => None,
+                }).unwrap();
+                let arrows = output.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Path(shape) if shape.fill == pal.text_dim)).count();
+                (top, thumb_width, arrows)
+            };
+            let button = |pos, pressed| pointer_button(pos, pressed, egui::Modifiers::NONE);
+
+            let (_, idle_width, idle_arrows) = frame(0.0, vec![]);
+            let (_, hover_width, hover_arrows) = frame(0.05, vec![egui::Event::PointerMoved(forward)]);
+            assert!(hover_width > idle_width);
+            assert_eq!((idle_arrows, hover_arrows), (0, 2));
+            assert_eq!(frame(0.1, button(forward, true)).0, 1);
+            assert_eq!(frame(0.2, button(forward, false)).0, 1);
+
+            assert_eq!(frame(0.3, button(forward, true)).0, 2);
+            assert_eq!(frame(0.69, vec![]).0, 2);
+            assert_eq!(frame(0.71, vec![]).0, 3);
+            assert_eq!(frame(0.8, vec![]).0, 3);
+            assert_eq!(frame(0.9, button(forward, false)).0, 3);
+
+            assert_eq!(frame(1.0, button(back, true)).0, 2);
+            assert_eq!(frame(1.41, vec![]).0, 1);
+            assert_eq!(frame(1.49, vec![]).0, 0);
+            assert_eq!(frame(1.56, vec![]).0, 0);
+            assert_eq!(frame(1.6, button(back, false)).0, 0);
+
+            let quick_click = [button(forward, true), button(forward, false)].concat();
+            assert_eq!(frame(1.7, quick_click).0, 1);
+            assert_eq!(frame(2.2, vec![egui::Event::PointerMoved(pos2(10.0, 10.0))]), (1, idle_width, 0));
+        }
+    }
+
+    #[test]
+    fn file_panels_show_scrollbars_only_when_entries_do_not_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 1..12 {
+            std::fs::write(dir.path().join(format!("{i:02}.txt")), b"a").unwrap();
+        }
+
+        for (view, width, rows, cols) in [
+            (ViewMode::Full, 640.0, 12, 1),
+            (ViewMode::Brief, 2.0 * BRIEF_MIN_COLUMN_W + 8.0, 6, 2),
+            (ViewMode::Thumbs, 3.0 * THUMB_CELL + 8.0, 4, 3),
+        ] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            let right = app.tab_mut(Side::Right);
+            right.view = view;
+            right.entries.truncate(1);
+            let rh = file_row_height(&app);
+            let row_step = if view == ViewMode::Thumbs { THUMB_CELL + rh } else { rh };
+            let fit = COLHDR_H + rows as f32 * row_step;
+            let short = fit - 1.0;
+            let render = |app: &mut App, height, events| {
+                let left = Rect::from_min_size(pos2(8.0, 8.0), vec2(width, height));
+                let right = left.translate(vec2(width + 8.0, 0.0));
+                let screen = Rect::from_min_max(Pos2::ZERO, right.max + vec2(8.0, 8.0));
+                let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                    file_list(app, ui, left, Side::Left);
+                    file_list(app, ui, right, Side::Right);
+                });
+                frame.textures_delta.clear();
+                frame
+            };
+            let track_color = app.pal.scrollbar_track;
+            let tracks = |frame: &egui::FullOutput| {
+                frame.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(shape) if shape.fill == track_color => Some(shape.rect),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            let frame = render(&mut app, short, vec![]);
+            let track = match tracks(&frame).as_slice() {
+                [track] => *track,
+                other => panic!("Expected a scrollbar only in the left {view:?} panel, got {other:?}"),
+            };
+            let list = app.list_rects[Side::Left.index()];
+            assert_eq!(track.right_bottom(), list.right_bottom());
+            if view == ViewMode::Brief {
+                assert_eq!(track.height(), SCROLL_W);
+            } else {
+                assert_eq!(track.width(), SCROLL_W);
+            }
+            let forward = track.right_bottom() - vec2(SCROLL_W / 2.0, SCROLL_W / 2.0);
+            for pressed in [true, false] {
+                render(&mut app, short, pointer_button(forward, pressed, egui::Modifiers::NONE));
+            }
+            assert!(app.tab(Side::Left).top > 0, "{view:?}");
+
+            let frame = render(&mut app, fit, vec![]);
+            assert!(tracks(&frame).is_empty(), "{view:?}");
+            let left = app.tab(Side::Left);
+            assert_eq!((left.entries.len(), left.page_rows, left.grid_cols, left.top), (rows * cols, rows, cols, 0), "{view:?}");
+            if view == ViewMode::Full {
+                let header = Rect::from_min_size(list.left_top() - vec2(0.0, COLHDR_H), vec2(width, COLHDR_H));
+                let (_, clip) = painted_text(&frame, header).find(|(text, _)| text.galley.text() == "Attr").unwrap();
+                assert_eq!(clip.right(), list.right());
+            }
+        }
+    }
+
+    fn filename_pos(app: &App, frame: &egui::FullOutput, side: Side, name: &str) -> Pos2 {
+        let list = app.list_rects[side.index()];
+        let (text, _) = painted_text(frame, list).find(|(text, _)| text.galley.text() == name).unwrap();
+        text.pos + text.galley.size() * 0.5
+    }
+
+    fn dialog_key(key: Key) -> Vec<egui::Event> {
+        modified_key(key, egui::Modifiers::NONE)
+    }
+
+    fn modified_key(key: Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        [true, false].into_iter().map(|pressed| egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        }).collect()
+    }
+
+    fn dialog_label(frame: &egui::FullOutput, label: &str) -> Pos2 {
+        let (text, _) = painted_text(frame, Rect::EVERYTHING).find(|(text, _)| text.galley.text() == label).unwrap();
+        text.pos + text.galley.size() * 0.5
+    }
+
+    fn wait_for_job(job: &crate::ops::Job, ready: impl Fn(&crate::ops::Progress) -> bool) {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !ready(&job.progress()) {
+            if Instant::now() >= deadline {
+                job.cancel();
+                panic!("File operation did not reach the expected state");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn delete_dialog_defaults_to_yes_and_tab_no_keeps_the_file() {
+        use crate::config::ThemeMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, b"Keep me").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.cfg.confirm_delete = true;
+        app.cfg.use_recycle_bin = false;
+        app.atab_mut().set_cursor(1);
+
+        for theme in [ThemeMode::Light, ThemeMode::Dark] {
+            app.cfg.theme = theme;
+            app.reapply_theme();
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+            assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Confirm { .. })));
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let no = dialog_label(&frame, "No");
+            let yes = dialog_label(&frame, "Yes");
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.stroke.color == app.pal.accent && r.rect.contains(yes) && !r.rect.contains(no))));
+
+            draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+            let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+            assert!(focused.rect.contains(no));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.dialog.is_none());
+            assert!(app.jobs.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), b"Keep me");
+
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+            assert!(app.dialog.is_none());
+            assert!(app.jobs.is_empty());
+            assert!(path.exists());
+        }
+
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        assert!(!app.jobs.is_empty());
+        wait_for_job(&app.jobs[0], |progress| progress.finished);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn delete_dialog_arrows_move_from_the_default_without_tab() {
+        use crate::config::ThemeMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, b"Keep me").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.cfg.confirm_delete = true;
+        app.cfg.use_recycle_bin = true;
+        app.atab_mut().set_cursor(1);
+
+        for (theme, first_arrow) in [(ThemeMode::Light, Key::ArrowLeft), (ThemeMode::Dark, Key::ArrowRight)] {
+            app.cfg.theme = theme;
+            app.reapply_theme();
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            assert!(ctx.memory(|m| m.focused().is_none()));
+            let focused = || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+
+            let yes = dialog_label(&frame, "Yes");
+            let no = dialog_label(&frame, "No");
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.stroke.color == app.pal.accent && r.rect.contains(yes) && !r.rect.contains(no))));
+            draw_frame(&mut app, &ctx, dialog_key(first_arrow));
+            assert!(focused().rect.contains(no));
+            let focused_frame = draw_frame(&mut app, &ctx, vec![]);
+            assert!(focused_frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.fill == app.pal.pressed && r.rect.contains(no) && !r.rect.contains(yes))));
+            draw_frame(&mut app, &ctx, dialog_key(Key::ArrowLeft));
+            assert!(focused().rect.contains(yes));
+            draw_frame(&mut app, &ctx, dialog_key(Key::ArrowRight));
+            assert!(focused().rect.contains(no));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.dialog.is_none());
+            assert!(app.jobs.is_empty());
+            assert!(path.exists());
+        }
+    }
+
+    #[test]
+    fn shift_bypasses_the_recycle_bin_when_opening_or_confirming_delete() {
+        use crate::dialogs::{ConfirmAction, Dialog};
+        use egui::{Event, Modifiers};
+
+        for (shift_delete, keyboard_confirmation) in [(false, false), (false, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("dispose");
+            std::fs::create_dir(&path).unwrap();
+            for name in ["one.txt", "two.txt"] {
+                std::fs::write(path.join(name), b"Temporary fixture").unwrap();
+            }
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            app.cfg.confirm_delete = true;
+            app.cfg.use_recycle_bin = true;
+            let index = app.atab().index_of("dispose").unwrap();
+            app.atab_mut().set_cursor(index);
+            let keys = |key, modifiers| [true, false].into_iter().map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers,
+            }).collect();
+            let start_modifiers = if shift_delete { Modifiers::SHIFT } else { Modifiers::NONE };
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, keys(Key::Delete, start_modifiers));
+            assert!(matches!(&app.dialog, Some(Dialog::Confirm { action: ConfirmAction::Delete(_, recycle), .. }) if *recycle != shift_delete));
+            assert!(app.jobs.is_empty());
+
+            draw_frame(&mut app, &ctx, vec![]);
+            let expected = if shift_delete { "Permanently delete" } else { "Move to the recycle bin" };
+            let normal = draw_frame(&mut app, &ctx, vec![]);
+            dialog_label(&normal, expected);
+
+            if keyboard_confirmation {
+                for _ in 0..2 {
+                    draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+                }
+                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+                assert!(focus.rect.contains(dialog_label(&normal, "Yes")));
+            }
+            let modifiers = if shift_delete { Modifiers::NONE } else { Modifiers::SHIFT };
+            let preview = draw_frame(&mut app, &ctx, vec![Event::ModifiersChanged(modifiers)]);
+            dialog_label(&preview, "Permanently delete");
+            let mut confirmation = if keyboard_confirmation {
+                keys(Key::Enter, modifiers)
+            } else {
+                let yes = dialog_label(&preview, "Yes");
+                draw_frame(&mut app, &ctx, pointer_button(yes, true, modifiers));
+                pointer_button(yes, false, modifiers)
+            };
+            // The confirmation carries Shift even when the frame already sees it released.
+            confirmation.push(Event::ModifiersChanged(Modifiers::NONE));
+            draw_frame(&mut app, &ctx, confirmation);
+
+            assert!(app.dialog.is_none());
+            let job = &app.jobs[0];
+            wait_for_job(job, |progress| progress.finished);
+            let progress = job.progress();
+            assert_eq!(progress.files_total, 2, "Direct deletion counts files inside the folder");
+            assert!(progress.errors.is_empty(), "{:?}", progress.errors);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn form_enter_uses_focused_cancel_or_submits_from_the_text_field() {
+        use crate::dialogs::{Dialog, InputKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.txt");
+        let destination = dir.path().join("copy.txt");
+        std::fs::write(&source, b"Original").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        app.atab_mut().set_cursor(1);
+        app.exec(&ctx, Cmd::Copy);
+        let Some(Dialog::Transfer { target, .. }) = &mut app.dialog else { panic!("Expected copy dialog") };
+        *target = destination.to_string_lossy().into_owned();
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let cancel = dialog_label(&frame, "Cancel");
+        let ok = dialog_label(&frame, "OK");
+        assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+            if r.stroke.color == app.pal.accent && r.rect.contains(ok) && !r.rect.contains(cancel))));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Tab));
+        let focused = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+        assert!(focused.rect.contains(cancel));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        assert!(app.jobs.is_empty());
+        assert!(!destination.exists());
+        assert!(source.exists());
+
+        app.dialog = Some(Dialog::input(InputKind::MkDir, "Create folder:", "via-enter".to_owned(), vec![]));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(egui::Id::unique("dlg-input-text")));
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowLeft));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("x-".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.dialog.is_none());
+        if let Some(job) = app.jobs.first() {
+            wait_for_job(job, |p| p.finished);
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        assert!(dir.path().join("x-via-enter").is_dir());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "x-via-enter");
+    }
+
+    #[test]
+    fn pack_dialog_resolves_the_archive_name_from_the_source_panel() {
+        use crate::dialogs::Dialog;
+        use std::io::Read;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("other panel");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(dir.path().join("sample.txt"), b"Pack contents").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.go(Side::Right, Location::fs(&target_dir), None);
+        app.active = Side::Left;
+        let suffix = dir.path().file_name().unwrap().to_string_lossy();
+        let name = format!("Новый архив {}", suffix.trim_start_matches('.'));
+        let absolute = target_dir.join("explicit archive.zip");
+        let cases = [
+            (name.clone(), dir.path().join(format!("{name}.zip"))),
+            (absolute.to_string_lossy().into_owned(), absolute),
+        ];
+
+        for (input, expected) in cases {
+            let sample = app.atab().index_of("sample.txt").unwrap();
+            app.atab_mut().set_cursor(sample);
+            app.exec(&ctx, Cmd::Pack);
+            let Some(Dialog::Pack { target, .. }) = &mut app.dialog else { panic!("Expected pack dialog") };
+            assert_eq!(Path::new(target.as_str()), target_dir.join("sample.zip"));
+            *target = input;
+
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            let job = app.jobs.last().unwrap();
+            wait_for_job(job, |progress| progress.finished);
+            assert!(job.progress().errors.is_empty(), "{:?}", job.progress().errors);
+            let mut archive = crate::archive::open_archive(&expected).unwrap_or_else(|e| panic!("{}: {e}", expected.display()));
+            let mut data = String::new();
+            archive.by_name("sample.txt").unwrap().read_to_string(&mut data).unwrap();
+            assert_eq!(data, "Pack contents");
+        }
+        assert!(!target_dir.join(format!("{name}.zip")).exists());
+    }
+
+    #[test]
+    fn overwrite_dialog_defaults_to_skip_and_right_selects_skip_all_without_tab() {
+        for use_arrow in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.txt");
+            let destination = dir.path().join("destination.txt");
+            std::fs::write(&source, b"Source content").unwrap();
+            std::fs::write(&destination, b"Keep destination content").unwrap();
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            app.start_transfer(false, vec![crate::ops::Source::Fs(source)], destination.to_str().unwrap(), None);
+            wait_for_job(&app.jobs[0], |progress| progress.conflict.is_some());
+
+            draw_frame(&mut app, &ctx, vec![]);
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let skip = dialog_label(&frame, "Skip");
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+                if r.stroke.color == app.pal.accent && r.rect.contains(skip))));
+            if use_arrow {
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowRight));
+                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+                assert!(focus.rect.contains(dialog_label(&frame, "Skip all")));
+            }
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            wait_for_job(&app.jobs[0], |progress| progress.finished);
+            assert!(!app.jobs[0].progress().cancelled);
+            assert_eq!(std::fs::read(&destination).unwrap(), b"Keep destination content");
+        }
+    }
+
+    #[test]
+    fn options_show_hidden_and_system_entries_independently_on_both_panels() {
+        use crate::format::{ATTR_HIDDEN, ATTR_SYSTEM};
+        use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, attrs) in [
+            ("hidden-only", ATTR_HIDDEN),
+            ("system-only.txt", ATTR_SYSTEM),
+            ("hidden-system", ATTR_HIDDEN | ATTR_SYSTEM),
+        ] {
+            let path = dir.path().join(name);
+            if name.ends_with(".txt") {
+                std::fs::write(&path, "test").unwrap();
+            } else {
+                std::fs::create_dir(&path).unwrap();
+            }
+            let wide = crate::win::wide_path(&path);
+            unsafe { SetFileAttributesW(windows::core::PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attrs)).unwrap() };
+        }
+        std::fs::write(dir.path().join("plain.txt"), "test").unwrap();
+
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0));
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        for (checkbox, hidden, system) in [
+            ("Show hidden files", true, false),
+            ("Show system files", true, true),
+            ("Show hidden files", false, true),
+            ("Show system files", false, false),
+        ] {
+            app.exec(&ctx, Cmd::Options);
+            render(&mut app, vec![]);
+            for label in [checkbox, "OK"] {
+                let frame = render(&mut app, vec![]);
+                let pos = dialog_label(&frame, label);
+                for pressed in [true, false] {
+                    render(&mut app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+                }
+            }
+            assert!(app.dialog.is_none());
+            for side in [Side::Left, Side::Right] {
+                let tab = app.tab(side);
+                assert!(tab.index_of("plain.txt").is_some());
+                assert_eq!(tab.index_of("hidden-only").is_some(), hidden);
+                assert_eq!(tab.index_of("system-only.txt").is_some(), system);
+                assert_eq!(tab.index_of("hidden-system").is_some(), system);
+            }
+        }
+    }
+
+    #[test]
+    fn lister_reports_open_failure_and_offers_explicit_administrator_retry() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let path = dir.path().join("protected.txt");
+        app.open_viewer(path.clone());
+        assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
+        assert!(app.viewers.is_empty());
+
+        std::fs::write(&path, "text").unwrap();
+        app.viewer_open_error(path.clone(), std::io::Error::from_raw_os_error(5), None);
+        if !crate::win::admin_listing::can_retry(&path) {
+            assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
+            return;
+        }
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        dialog_label(&frame, "As Administrator");
+        assert!(matches!(app.dialog, Some(Dialog::AdminView { result: None, .. })));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none() && app.viewers.is_empty());
+
+        for reply in [
+            Ok(None),
+            Err(std::io::Error::from_raw_os_error(5)),
+            Ok(Some(crate::viewer::ViewerFile::open(&path).unwrap())),
+        ] {
+            let success = matches!(reply, Ok(Some(_)));
+            let failed = reply.is_err();
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(reply).ok().unwrap();
+            app.dialog = Some(Dialog::AdminView { path: path.clone(), target: None, result: Some(rx) });
+            draw_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.viewers.len(), usize::from(success));
+            assert_eq!(app.dialog.is_some(), failed);
+            if failed {
+                assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
+            }
+        }
+    }
+
+    #[test]
+    fn lister_title_bar_uses_the_effective_theme_on_open_and_after_changes() {
+        use crate::config::ThemeMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("preview.txt"), b"Preview").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.set_embed_viewports(false);
+        app.cfg.theme = ThemeMode::Light;
+        app.atab_mut().set_cursor(1);
+
+        let frame = |app: &mut App, system_theme, events| {
+            render_frame(app, &ctx, egui::RawInput { system_theme: Some(system_theme), events, ..Default::default() })
+        };
+        let f3 = [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key { key: Key::F3, physical_key: Some(Key::F3), pressed, repeat: false, modifiers: egui::Modifiers::NONE })
+            .collect();
+        frame(&mut app, egui::Theme::Dark, f3);
+        assert_eq!(app.viewers.len(), 1);
+        let viewer_id = app.viewers[0].viewport_id();
+        let title_themes = |output: egui::FullOutput| -> Vec<_> {
+            output.viewport_output[&viewer_id].commands.iter().filter_map(|command| match command {
+                egui::ViewportCommand::SetTheme(theme) => Some(*theme),
+                _ => None,
+            }).collect()
+        };
+
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Dark, vec![])), [egui::SystemTheme::Light]);
+        assert!(title_themes(frame(&mut app, egui::Theme::Dark, vec![])).is_empty());
+
+        app.cfg.theme = ThemeMode::Dark;
+        app.reapply_theme();
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Light, vec![])), [egui::SystemTheme::Dark]);
+
+        app.cfg.theme = ThemeMode::System;
+        app.reapply_theme();
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Light, vec![])), [egui::SystemTheme::Light]);
+        assert_eq!(title_themes(frame(&mut app, egui::Theme::Dark, vec![])), [egui::SystemTheme::Dark]);
+    }
+
+    #[test]
+    fn numpad_selection_commands_include_folders_and_keep_parent_unmarked() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["docs", "src"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        for name in ["README.md", "src.txt"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.select_history = vec!["*src*".to_owned()];
+        let selected = |app: &App| {
+            let mut names: Vec<_> = app.atab().entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect();
+            names.sort_unstable();
+            names
+        };
+        let press = |key, modifiers| {
+            [true, false].into_iter().map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }).collect()
+        };
+        let confirm = |app: &mut App| {
+            draw_frame(app, &ctx, Vec::new());
+            draw_frame(app, &ctx, press(Key::Enter, egui::Modifiers::NONE));
+            assert!(app.dialog.is_none());
+        };
+
+        app.exec(&ctx, Cmd::SelectGroup);
+        assert!(matches!(&app.dialog, Some(Dialog::Input { prompt, .. }) if prompt == "Select files and folders matching:"));
+        confirm(&mut app);
+        assert_eq!(selected(&app), ["src", "src.txt"]);
+
+        app.exec(&ctx, Cmd::InvertSelection);
+        assert_eq!(selected(&app), ["README.md", "docs"]);
+        app.exec(&ctx, Cmd::InvertSelection);
+        assert_eq!(selected(&app), ["src", "src.txt"]);
+
+        app.cfg.num_plus_selects_dirs = false;
+        app.exec(&ctx, Cmd::UnselectGroup);
+        confirm(&mut app);
+        assert!(selected(&app).is_empty());
+
+        app.exec(&ctx, Cmd::SelectGroup);
+        assert!(matches!(&app.dialog, Some(Dialog::Input { prompt, .. }) if prompt == "Select files matching:"));
+        confirm(&mut app);
+        assert_eq!(selected(&app), ["src.txt"]);
+
+        draw_frame(&mut app, &ctx, press(Key::A, egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }));
+        assert_eq!(selected(&app), ["README.md", "docs", "src", "src.txt"]);
+    }
+
+    #[test]
+    fn imported_toolbar_commands_keep_the_executable_path_and_raw_arguments() {
+        use crate::buttonbar::{BarKind, ButtonBar};
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Total Commander");
+        let mut start = source.join("Program files");
+        while start.as_os_str().len() < 280 {
+            start.push("nested folder with spaces");
+        }
+        std::fs::create_dir_all(&start).unwrap();
+        let exe = start.join("Test application.exe");
+        std::fs::write(&exe, []).unwrap();
+        let exe = exe.to_str().unwrap();
+        let commands = [(format!(r#"""{exe}"" --mode "screen path""#), r#"--mode "screen path" "#), (format!(r#""{exe}""#), ""), (exe.to_owned(), "")];
+        let mut source_bar = crate::ini::Ini::parse("[Buttonbar]\nButtoncount=3\n");
+        for (i, (command, _)) in commands.iter().enumerate() {
+            let i = i + 1;
+            source_bar.set("Buttonbar", &format!("cmd{i}"), command);
+            source_bar.set("Buttonbar", &format!("param{i}"), r#"? --input "folder file.txt""#);
+            source_bar.set("Buttonbar", &format!("path{i}"), format!(r#""{}""#, start.display()));
+        }
+        source_bar.save(&source.join("default.bar")).unwrap();
+
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        assert_eq!(app.import_tc_bars(&source.join("wincmd.ini"), &crate::ini::Ini::default()), ["button bar"]);
+        let loaded = ButtonBar::load(&app.bar_file(BarKind::Main)).unwrap();
+        for (button, (original, fixed_args)) in loaded.buttons.into_iter().zip(commands) {
+            assert_eq!(button.cmd, original);
+            app.run_button(&ctx, button, Vec::new());
+            let Some(Dialog::RunParams(run)) = app.dialog.take() else { panic!("Expected a program with editable parameters") };
+            assert_eq!(run.program, exe);
+            assert_eq!(run.args, format!(r#"{fixed_args}--input "folder file.txt""#));
+            assert_eq!(run.dir.as_deref(), Some(start.as_path()));
+        }
+    }
+
+    #[test]
+    fn drive_shortcuts_switch_open_lists_and_select_each_panels_current_drive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.drives = ['C', 'D', 'E'].into_iter().map(|letter| crate::win::DriveInfo { letter, kind: crate::win::DriveKind::Fixed }).collect();
+        app.tab_mut(Side::Left).loc = Location::Fs(r"D:\left".into());
+        app.tab_mut(Side::Right).loc = Location::Fs(r"E:\right".into());
+        let press = |key, modifiers| {
+            [true, false].into_iter().map(|pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }).collect()
+        };
+
+        draw_frame(&mut app, &ctx, Vec::new());
+        for (shortcut, panel, letter) in [(Key::F2, Side::Right, 'E'), (Key::F1, Side::Left, 'D'), (Key::F2, Side::Right, 'E')] {
+            draw_frame(&mut app, &ctx, press(shortcut, egui::Modifiers::ALT));
+            let popup = app.popup.as_ref().unwrap();
+            assert!(matches!(popup.placement, PopupPlacement::Drive(side) if side == panel), "Alt+{shortcut:?} should open the {panel:?} drive list");
+            assert_eq!(app.active, panel);
+            assert!(matches!(popup.items[popup.sel].cmd, Some(Cmd::GotoDrive(side, drive)) if side == panel && drive == letter));
+            assert_eq!(popup.items.last().unwrap().cmd, Some(Cmd::BrowseNetwork(panel)));
+            for _ in 0..3 {
+                draw_frame(&mut app, &ctx, Vec::new());
+            }
+            draw_frame(&mut app, &ctx, press(Key::ArrowDown, egui::Modifiers::NONE));
+            let popup = app.popup.as_ref().unwrap();
+            assert!(!matches!(popup.items[popup.sel].cmd, Some(Cmd::GotoDrive(_, drive)) if drive == letter));
+        }
+
+        draw_frame(&mut app, &ctx, press(Key::Escape, egui::Modifiers::NONE));
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn access_denied_when_navigating_offers_one_explicit_folder_retry() {
+        use crate::app::{BgMsg, ListingTarget};
+        use crate::dialogs::Dialog;
+        use crate::panel::ListingError;
+        use std::io;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let before = app.atab().loc.clone();
+        let path = dir.path().join("Закрытая папка");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("файл.txt"), b"text").unwrap();
+        let fail = |app: &mut App, path: &std::path::Path, code, target| {
+            let loc = Location::fs(path);
+            let opts = app.list_opts();
+            let tab = app.atab_mut();
+            tab.loading = Some(loc.clone());
+            let msg = BgMsg::Listed {
+                tab_id: tab.id, generation: tab.listing_generation, loc,
+                listing: Err(ListingError::filesystem(path, io::Error::from_raw_os_error(code))),
+                focus: Some("файл.txt".into()), target, opts,
+            };
+            app.bg_tx.send(msg).unwrap();
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![])
+        };
+        for (dir, code) in [(path.as_path(), 3), (std::path::Path::new(r"\\server\share\dir"), 5)] {
+            fail(&mut app, dir, code, ListingTarget::Navigate(None));
+            assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
+            app.dialog = None;
+        }
+        let frame = fail(&mut app, &path, 5, ListingTarget::Navigate(None));
+        if !crate::win::admin_listing::can_retry(&path) {
+            assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
+            return;
+        }
+        dialog_label(&frame, "As Administrator");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert!(app.dialog.is_none());
+        assert_eq!(app.atab().loc, before);
+
+        for target in [ListingTarget::Navigate(None), ListingTarget::NewTab { activate: true, filter: None }] {
+            fail(&mut app, &path, 5, target);
+            let Some(Dialog::AdminFolder { retry, result: None }) = app.dialog.take() else { panic!("Expected folder retry") };
+            app.finish_folder_retry(&retry, Ok(None));
+            assert!(app.dialog.is_none());
+            assert_eq!(app.atab().loc, before);
+            app.finish_folder_retry(&retry, Err(io::Error::from_raw_os_error(5)));
+            assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
+            assert_eq!(app.atab().loc, before);
+        }
+        fail(&mut app, &path, 5, ListingTarget::NewTab { activate: true, filter: Some(FileFilter::from_mask("*.txt")) });
+        let Some(Dialog::AdminFolder { retry, .. }) = app.dialog.take() else { panic!("Expected folder retry") };
+        let entries = crate::vfs::list_fs(&path, app.list_opts()).unwrap();
+        app.finish_folder_retry(&retry, Ok(Some(entries)));
+        assert_eq!(app.atab().loc, Location::fs(&path));
+        assert_eq!(app.atab().filter.mask(), "*.txt");
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "файл.txt");
+        assert_eq!(app.panels[app.active.index()].tabs[0].loc, before);
+    }
+
+    #[test]
+    fn network_discovery_shows_mapped_computers_before_it_completes() {
+        use crate::app::BgMsg;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let loc = Location::Network(None);
+        let tab = app.atab_mut();
+        tab.loc = loc.clone();
+        tab.loading = Some(loc.clone());
+        tab.listing_generation = 2;
+        tab.entries = crate::panel::network_entries(None, []);
+        let tab_id = tab.id;
+
+        for (generation, path) in [(1, r"\\Old\Data"), (2, r"\\Office\Data")] {
+            let entries = crate::panel::network_entries(None, [path]);
+            app.bg_tx.send(BgMsg::NetworkSeed { tab_id, generation, entries }).unwrap();
+            draw_frame(&mut app, &ctx, vec![]);
+        }
+        assert!(app.atab().index_of("Old").is_none());
+        let office = app.atab().index_of("Office").unwrap();
+        assert_eq!(app.atab().loading.as_ref(), Some(&loc));
+        app.atab_mut().set_cursor(office);
+
+        let entries = crate::panel::network_entries(None, [r"\\Backup", r"\\Office\Data"]);
+        app.bg_tx.send(BgMsg::Listed { tab_id, generation: 2, loc, listing: Ok((entries, None)), focus: None, target: crate::app::ListingTarget::Refresh, opts: app.list_opts() }).unwrap();
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(app.atab().loading.is_none());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "Office");
+        assert!(app.atab().index_of("Backup").is_some());
+    }
+
+    #[test]
+    fn drive_list_scrolls_the_current_drive_into_view_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.drives = ['C', 'D', 'E', 'F', 'G', 'H'].into_iter().map(|letter| crate::win::DriveInfo { letter, kind: crate::win::DriveKind::Fixed }).collect();
+        app.tab_mut(Side::Right).loc = Location::Fs(r"H:\folder".into());
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 170.0));
+        let render = |app: &mut App| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+        app.pending.push(Cmd::DriveMenu(Side::Right));
+        for _ in 0..4 {
+            render(&mut app);
+        }
+
+        let frame = render(&mut app);
+        let field = ctx.read_response(egui::Id::unique(("drivecombo", Side::Right.index()))).unwrap();
+        let bounds = ctx.read_response(egui::Popup::default_response_id(&field)).unwrap().rect;
+        let (text, clip) = painted_text(&frame, bounds).find(|(t, _)| t.galley.text().starts_with("h:")).unwrap();
+        assert!(clip.intersect(bounds).contains(text.pos + text.galley.size() * 0.5));
+    }
+
+    #[test]
+    fn dropdown_chevrons_stay_centered_and_open_their_menus_at_each_dpi() {
+        let dir = tempfile::tempdir().unwrap();
+        let painted_chevrons = |frame: &egui::FullOutput| -> Vec<Rect> {
+            frame.shapes.iter().filter_map(|s| {
+                let egui::Shape::Path(path) = &s.shape else { return None };
+                let [left, tip, right] = path.points.as_slice() else { return None };
+                (!path.closed && left.x < tip.x && tip.x < right.x && left.y == right.y && tip.y > left.y)
+                    .then(|| Rect::from_min_max(*left, pos2(right.x, tip.y)))
+            }).collect()
+        };
+        for (scale, font_size) in [(1.0, 12.0), (1.25, 14.5), (1.5, 12.0), (2.0, 18.0)] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.cfg.font_size = font_size;
+            app.cfg.cmd_history.push("echo history".into());
+            let render = |app: &mut App, events| {
+                let mut input = egui::RawInput { events, ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                render_frame(app, &ctx, input)
+            };
+
+            let frame = render(&mut app, Vec::new());
+            assert_eq!(frame.pixels_per_point, scale);
+            let mut arrows = painted_chevrons(&frame);
+            arrows.sort_by(|a, b| a.top().total_cmp(&b.top()).then_with(|| a.left().total_cmp(&b.left())));
+            let [left, right, history] = arrows.as_slice() else { panic!("Expected two drive arrows and a history arrow at {scale}") };
+            for arrow in &arrows {
+                assert!(((arrow.width() - 6.0) * scale).abs() < 0.01);
+                assert!(((arrow.height() - 3.0) * scale).abs() < 0.01);
+            }
+            for (side, arrow) in [(Side::Left, left), (Side::Right, right)] {
+                let combo = ctx.read_response(egui::Id::unique(("drivecombo", side.index()))).unwrap().rect;
+                let expected = pos2(combo.right() - 9.0, combo.center().y);
+                assert!(arrow.center().distance(expected) < 0.01, "Drive arrow at {scale}");
+            }
+
+            let history_at = history.center();
+            let cmdline = ctx.read_response(egui::Id::unique("cmdline")).unwrap().rect;
+            assert!((history_at.y - cmdline.center().y).abs() < 0.01, "Command history arrow at {scale}");
+            let frame = render(&mut app, vec![egui::Event::PointerMoved(history_at)]);
+            let button = frame.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == app.pal.hover && r.rect.contains(history_at) => Some(r.rect),
+                _ => None,
+            }).unwrap();
+            let history_arrow = painted_chevrons(&frame).into_iter().find(|r| button.contains(r.center())).unwrap();
+            assert!(history_arrow.center().distance(button.center()) < 0.01, "Command history button at {scale}");
+
+            let click = |app: &mut App, at| {
+                render(app, pointer_button(at, true, egui::Modifiers::NONE));
+                render(app, pointer_button(at, false, egui::Modifiers::NONE));
+            };
+            click(&mut app, left.center());
+            assert_eq!(app.active, Side::Left);
+            assert!(app.popup.is_some(), "Drive list at {scale}");
+            for _ in 0..3 {
+                render(&mut app, Vec::new());
+            }
+            let drive = ctx.read_response(egui::Id::unique(("drivecombo", Side::Left.index()))).unwrap();
+            let drive_popup = ctx.read_response(egui::Popup::default_response_id(&drive)).unwrap().rect;
+            assert!((drive_popup.left() - drive.rect.left()).abs() * scale <= 1.0, "Drive list X at {scale}");
+            assert!((drive_popup.top() - drive.rect.bottom() - 2.0).abs() * scale <= 1.0, "Drive list Y at {scale}");
+            app.popup = None;
+            click(&mut app, history_arrow.center());
+            assert!(matches!(app.popup.as_ref().map(|p| p.placement), Some(PopupPlacement::CommandHistory)), "Command history at {scale}");
+            assert_eq!(app.popup.as_ref().unwrap().items[0].label, "echo history");
+            for _ in 0..3 {
+                render(&mut app, Vec::new());
+            }
+            let input = ctx.read_response(egui::Id::unique("cmdline-preview")).unwrap();
+            let history_popup = ctx.read_response(egui::Popup::default_response_id(&input)).unwrap().rect;
+            assert!((history_popup.left() - input.rect.left()).abs() * scale <= 1.0, "Command history X at {scale}");
+            assert!((input.rect.top() - history_popup.bottom() - 2.0).abs() * scale <= 1.0, "Command history Y at {scale}");
+        }
+    }
+
+    #[test]
+    fn long_command_history_stays_above_the_field_when_the_viewport_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.cmd_history = (1..=30).map(|i| format!("echo {i} {}", "history ".repeat(80))).collect();
+        app.pending.push(Cmd::CmdHistory);
+
+        for (physical_width, physical_height, scale) in [(900.0, 620.0, 1.0), (850.0, 620.0, 1.5), (700.0, 500.0, 2.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(physical_width, physical_height) / scale);
+            for _ in 0..4 {
+                let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                render_frame(&mut app, &ctx, input);
+            }
+
+            let field = ctx.read_response(egui::Id::unique("cmdline-preview")).unwrap();
+            let popup = ctx.read_response(egui::Popup::default_response_id(&field)).unwrap().rect;
+            let tolerance = 1.0 / scale;
+            assert!((popup.left() - field.rect.left()).abs() <= tolerance, "{popup:?} vs {:?} at {scale}", field.rect);
+            assert!((popup.right() - field.rect.right()).abs() <= tolerance, "{popup:?} vs {:?} at {scale}", field.rect);
+            assert!((field.rect.top() - popup.bottom() - 2.0).abs() <= tolerance, "{popup:?} vs {:?} at {scale}", field.rect);
+            assert!(screen.expand(tolerance).contains_rect(popup), "{popup:?} vs {screen:?} at {scale}");
+        }
+
+        let key = |key| egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        draw_frame(&mut app, &ctx, vec![key(Key::ArrowUp)]);
+        draw_frame(&mut app, &ctx, vec![key(Key::Enter)]);
+        assert!(app.popup.is_none());
+        assert_eq!(app.cmdline, app.cfg.cmd_history[29]);
+    }
+
+    #[test]
+    fn file_lists_dim_hidden_and_system_entries_in_light_mode() {
+        use crate::config::ThemeMode;
+        use crate::format::{ATTR_HIDDEN, ATTR_SYSTEM};
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["normal.txt", "hidden.txt", "system.txt", "marked.txt"] {
+            std::fs::write(dir.path().join(name), b"a").unwrap();
+        }
+
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            let tab = app.tab_mut(Side::Left);
+            for (name, attrs, selected) in [("hidden.txt", ATTR_HIDDEN, false), ("system.txt", ATTR_SYSTEM, false), ("marked.txt", ATTR_HIDDEN, true)] {
+                let i = tab.index_of(name).unwrap();
+                tab.entries[i].attrs |= attrs;
+                tab.entries[i].selected = selected;
+            }
+            app.cfg.theme = ThemeMode::Light;
+            assert_eq!(app.cfg.font_family, "Segoe UI");
+            let frame = draw_frame(&mut app, &ctx, Vec::new());
+            let list = app.list_rects[Side::Left.index()];
+            let dim = Color32::from_gray(0x6D);
+            for (name, color) in [("normal.txt", Color32::BLACK), ("hidden.txt", dim), ("system.txt", dim), ("marked.txt", app.pal.marked)] {
+                let (text, _) = painted_text(&frame, list).find(|(t, _)| t.galley.text() == name).unwrap();
+                assert_eq!(text.fallback_color, color, "{name} in {view:?}");
+                assert_eq!(text.galley.job.sections[0].format.font_id.size, 12.0, "{name} in {view:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_row_spacing_and_click_targets_scale_with_monitor_dpi() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["alpha.txt", "bravo.txt"] {
+            std::fs::write(dir.path().join(name), b"a").unwrap();
+        }
+
+        for view in [ViewMode::Full, ViewMode::Brief] {
+            for (scale, row_pixels) in [(1.0, 22.0), (1.5, 33.0)] {
+                let (mut app, ctx) = test_app(dir.path(), view);
+                app.active = Side::Left;
+                let render = |app: &mut App, events| {
+                    let mut input = egui::RawInput { events, ..Default::default() };
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    render_frame(app, &ctx, input)
+                };
+                let frame = render(&mut app, Vec::new());
+                assert_eq!(frame.pixels_per_point, scale);
+                let a = filename_pos(&app, &frame, Side::Left, "alpha.txt");
+                let b = filename_pos(&app, &frame, Side::Left, "bravo.txt");
+                assert_eq!((b.y - a.y) * frame.pixels_per_point, row_pixels, "{view:?} at {scale}");
+
+                let list = app.list_rects[Side::Left.index()];
+                let bottom_of_first_file = list.top() + (2.0 * row_pixels - 1.0) / scale;
+                let click = pos2(a.x, bottom_of_first_file);
+                render(&mut app, pointer_button(click, true, egui::Modifiers::NONE));
+                assert_eq!(app.atab().cursor_entry().unwrap().name, "alpha.txt", "{view:?} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn options_apply_and_save_the_interface_font() {
+        use crate::dialogs::Dialog;
+        use crate::fonts::{DEFAULT_UI_FONT, installed_families};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0));
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        let click = |app: &mut App, label| {
+            let frame = render(app, Vec::new());
+            let (text, _) = painted_text(&frame, screen).find(|(text, _)| text.galley.text() == label).unwrap();
+            let pos = text.pos + text.galley.size() * 0.5;
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        };
+
+        let family = "Arial";
+        assert!(installed_families().iter().any(|name| name == family));
+        app.exec(&ctx, Cmd::Options);
+        render(&mut app, Vec::new());
+        let frame = render(&mut app, Vec::new());
+        assert!(painted_text(&frame, screen).any(|(text, _)| text.galley.text() == "Font family"));
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else { panic!("Options should be open") };
+        config.font_family = family.into();
+        click(&mut app, "OK");
+        render(&mut app, Vec::new());
+
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        assert_eq!(saved.font_family, family);
+        let font_key = format!("windows:{family}");
+        ctx.fonts(|fonts| {
+            let definitions = fonts.definitions();
+            assert_eq!(definitions.families[&egui::FontFamily::Proportional][0], font_key);
+            assert_ne!(definitions.families[&egui::FontFamily::Monospace][0], font_key);
+        });
+
+        app.exec(&ctx, Cmd::Options);
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else { panic!("Options should be open") };
+        config.font_family = "MCommander Missing Test Font".into();
+        render(&mut app, Vec::new());
+        click(&mut app, "OK");
+        assert!(matches!(&app.dialog, Some(Dialog::Options { font_error: Some(_), .. })));
+        assert_eq!(app.cfg.font_family, family);
+
+        let Some(Dialog::Options { config, .. }) = &mut app.dialog else { panic!("Options should stay open") };
+        config.font_family = DEFAULT_UI_FONT.into();
+        click(&mut app, "Cancel");
+        assert_eq!(app.cfg.font_family, family);
+
+        let saved = crate::config::Config::load(app.cfg.file.clone());
+        let opts = crate::app::Options { config: saved.file.clone(), left: None, right: None, steps: Default::default() };
+        let restarted_ctx = egui::Context::default();
+        let mut restarted = App::new(&eframe::CreationContext::_new_kittest(restarted_ctx.clone()), saved, opts);
+        draw_frame(&mut restarted, &restarted_ctx, Vec::new());
+        assert_eq!(restarted.cfg.font_family, family);
+        restarted_ctx.fonts(|fonts| assert_eq!(fonts.definitions().families[&egui::FontFamily::Proportional][0], font_key));
+    }
+
+    #[test]
+    fn mouse_back_and_forward_walk_the_active_tabs_folder_history() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = first.join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for side in [Side::Left, Side::Right] {
+            app.go(side, Location::fs(&first), None);
+            app.go(side, Location::fs(&second), None);
+        }
+        for (side, other) in [(Side::Left, Side::Right), (Side::Right, Side::Left)] {
+            app.active = side;
+            draw_frame(&mut app, &ctx, vec![]);
+            let pos = app.list_rects[other.index()].center();
+            let button_event = |button, pressed| Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE };
+            let click = |app: &mut App, button| {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), button_event(button, true), button_event(button, false)]);
+            };
+
+            draw_frame(&mut app, &ctx, vec![Event::PointerMoved(pos), button_event(PointerButton::Extra1, true)]);
+            assert_eq!(app.atab().loc, Location::fs(&second));
+            draw_frame(&mut app, &ctx, vec![button_event(PointerButton::Extra1, false)]);
+            assert_eq!(app.atab().loc, Location::fs(&first));
+            assert_eq!(app.atab().cursor_entry().unwrap().name, "second");
+            assert_eq!(app.tab(other).loc, Location::fs(&second));
+            click(&mut app, PointerButton::Extra1);
+            click(&mut app, PointerButton::Extra1);
+            assert_eq!(app.atab().loc, Location::fs(dir.path()));
+            click(&mut app, PointerButton::Extra2);
+            assert_eq!(app.atab().loc, Location::fs(&first));
+            draw_frame(&mut app, &ctx, dialog_key(Key::BrowserForward));
+            assert_eq!(app.atab().loc, Location::fs(&second));
+            click(&mut app, PointerButton::Extra2);
+            assert_eq!(app.atab().loc, Location::fs(&second));
+
+            app.error("Modal");
+            click(&mut app, PointerButton::Extra1);
+            assert_eq!(app.atab().loc, Location::fs(&second));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+    }
+
+    #[test]
+    fn panel_header_places_and_history_are_separate_on_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let click = |app: &mut App, id| {
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![]);
+        };
+        draw_frame(&mut app, &ctx, vec![]);
+        for side in [Side::Left, Side::Right] {
+            let other = app.tab(side.other()).loc.clone();
+            let id = egui::Id::unique(("hdrplaces", side.index()));
+            click(&mut app, id);
+            assert!(app.popup.is_some());
+            click(&mut app, id);
+            assert!(app.popup.is_none());
+            click(&mut app, id);
+            let popup = app.popup.as_ref().unwrap();
+            assert!(matches!(popup.placement, PopupPlacement::Places(s) if s == side));
+            assert_eq!(app.active, side);
+            assert_eq!(popup.items[0].label, "Home");
+            assert_eq!(popup.items.last().unwrap().label, "Recycle Bin");
+            let profile = popup.items.iter().position(|i| i.cmd == Some(Cmd::OpenPlace(side, crate::win::places::PROFILE))).unwrap();
+            assert!(!popup.items[profile].label.is_empty());
+            let anchor = ctx.read_response(id).unwrap();
+            let bounds = ctx.read_response(egui::Popup::default_response_id(&anchor)).unwrap().rect;
+            assert!((bounds.left() - anchor.rect.left()).abs() < 1.0 && bounds.top() >= anchor.rect.bottom());
+            for _ in 0..profile {
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+            }
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.popup.is_none());
+            assert_eq!(app.tab(side).loc, Location::fs(std::env::var_os("USERPROFILE").unwrap()));
+            assert_eq!(app.tab(side.other()).loc, other);
+
+            click(&mut app, egui::Id::unique(("hdrbtn", side.index(), 1usize)));
+            let history = app.popup.as_ref().unwrap();
+            assert!(history.items.iter().all(|i| matches!(i.cmd, Some(Cmd::HistoryGoto(_)))));
+            assert_eq!(history.items.len(), 2);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+            draw_frame(&mut app, &ctx, modified_key(Key::ArrowDown, egui::Modifiers::ALT));
+            assert!(matches!(app.popup.as_ref().unwrap().items[0].cmd, Some(Cmd::HistoryGoto(1))));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows profile with available personal folders and network discovery"]
+    fn live_panel_places_open_in_the_selected_tab() {
+        use crate::win::places::{self, Place};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let wait = |app: &mut App, label: &str| {
+            let start = std::time::Instant::now();
+            while app.atab().loading.is_some() {
+                assert!(start.elapsed().as_secs() < 45, "{label} timed out");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                draw_frame(app, &ctx, vec![]);
+            }
+            if let Some(crate::dialogs::Dialog::Message { text, .. }) = &app.dialog {
+                panic!("{label}: {text}");
+            }
+            assert!(app.dialog.is_none() && app.atab().error.is_none(), "{label}");
+        };
+        draw_frame(&mut app, &ctx, vec![]);
+        for (index, (label, place)) in places::entries().enumerate() {
+            let side = if index % 2 == 0 { Side::Left } else { Side::Right };
+            let other = app.tab(side.other()).loc.clone();
+            let tab_id = app.tab(side).id;
+            let anchor = ctx.read_response(egui::Id::unique(("hdrplaces", side.index()))).unwrap();
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, pointer_button(anchor.rect.center(), pressed, egui::Modifiers::NONE));
+            }
+            draw_frame(&mut app, &ctx, vec![]);
+            for _ in 0..index {
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+            }
+            let menu = app.popup.as_ref().unwrap();
+            assert_eq!(menu.items[menu.sel].cmd, Some(Cmd::OpenPlace(side, place)));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            wait(&mut app, label);
+            assert_eq!(app.active, side);
+            assert_eq!(app.atab().id, tab_id);
+            assert_eq!(app.tab(side.other()).loc, other);
+            let tab = app.atab();
+            let count = tab.entries.iter().filter(|e| !e.is_parent).count();
+            println!("{label}: {count} entries, {} virtual targets", tab.entries.iter().filter(|e| e.navigation().is_some()).count());
+            match place {
+                Place::Folder(id) => assert_eq!(tab.loc, Location::fs(places::folder_path(&id).unwrap())),
+                Place::Network => assert_eq!(tab.loc, Location::Network(None)),
+                Place::Shell(id) => {
+                    assert!(matches!(&tab.loc, Location::Shell { name, .. } if name == id));
+                    assert!(tab.entries[0].is_parent);
+                    if label == "Recycle Bin" {
+                        assert!(tab.entries.iter().all(|e| e.full_path.is_none() && e.navigation().is_none() && (e.is_parent || e.shell_id().is_some())));
+                        println!("  {} dated items, {} non-empty files", tab.entries.iter().filter(|e| e.modified.is_some()).count(),
+                            tab.entries.iter().filter(|e| e.size > 0).count());
+                    }
+                    if matches!(label, "This PC" | "Libraries" | "Control Panel") {
+                        let parent = tab.loc.clone();
+                        let i = tab.entries.iter().position(|e| e.navigation().is_some_and(|target| {
+                            label != "This PC" || target.drive_letter() == Location::fs(dir.path()).drive_letter()
+                        })).expect(label);
+                        app.open_entry(side, i, false);
+                        wait(&mut app, label);
+                        assert_ne!(app.atab().loc, parent, "{label}");
+                        println!("  Child opened with {} entries", app.atab().entries.len());
+                        app.exec(&ctx, Cmd::Parent);
+                        wait(&mut app, label);
+                        assert_eq!(app.atab().loc, parent);
+                    }
+                }
+            }
+        }
+        unsafe { CoUninitialize() };
+    }
+
+    #[test]
+    fn command_line_cd_tilde_opens_the_windows_profile_in_the_active_panel() {
+        let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let start = Location::fs(dir.path());
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for line in ["cd ~", r#"CD /D "~""#] {
+            app.go(Side::Right, start.clone(), None);
+            draw_frame(&mut app, &ctx, vec![]);
+            draw_frame(&mut app, &ctx, vec![egui::Event::Text(line.into())]);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.dialog.is_none());
+            assert_eq!(app.tab(Side::Right).loc, Location::fs(&home), "{line}");
+            assert_eq!(app.tab(Side::Left).loc, start);
+        }
+    }
+
+    #[test]
+    fn options_scroll_in_a_short_window_and_expand_after_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let short = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 420.0));
+        let tall = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0));
+        let render = |app: &mut App, screen, events| {
+            let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.75);
+            render_frame(app, &ctx, input)
+        };
+        let label_rect = |frame: &egui::FullOutput, screen, label| {
+            painted_text(frame, screen)
+                .find(|(text, clip)| text.galley.text() == label && clip.contains(text.pos + text.galley.size() * 0.5))
+                .map(|(text, clip)| (text.pos + text.galley.size() * 0.5, clip))
+        };
+
+        app.exec(&ctx, Cmd::Options);
+        render(&mut app, short, vec![]);
+        let frame = render(&mut app, short, vec![]);
+        let (title, _) = label_rect(&frame, short, "Options").expect("The title must fit in the window");
+        let (display, _) = label_rect(&frame, short, "Display").expect("The first settings group must fit");
+        assert!(display.y - title.y > 18.0, "The title must stay above the settings");
+        let (theme, fields_clip) = label_rect(&frame, short, "Theme").unwrap();
+        let (ok, _) = label_rect(&frame, short, "OK").unwrap();
+        assert!(ok.y - fields_clip.bottom() < 36.0, "The buttons must follow the scroll area");
+        assert!(label_rect(&frame, short, "Cancel").is_some());
+        assert!(label_rect(&frame, short, "Command prompt").is_none());
+
+        render(&mut app, short, vec![
+            egui::Event::PointerMoved(theme),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -2500.0), phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let frame = render(&mut app, short, vec![]);
+        assert!(label_rect(&frame, short, "Command prompt").is_some());
+        assert!(label_rect(&frame, short, "OK").unwrap().0.distance(ok) < 4.0);
+
+        render(&mut app, tall, vec![]);
+        let frame = render(&mut app, tall, vec![]);
+        assert!(label_rect(&frame, tall, "Theme").is_some());
+        assert!(label_rect(&frame, tall, "Command prompt").is_some());
+        let (settings_file, _) = painted_text(&frame, tall)
+            .find(|(text, _)| text.galley.text().starts_with("Settings file:")).unwrap();
+        let content_end = settings_file.pos.y + settings_file.galley.size().y;
+        let (ok, _) = label_rect(&frame, tall, "OK").unwrap();
+        assert!(ok.y - content_end < 36.0, "The buttons must follow the settings without a large gap. Content ends at {content_end}, OK: {ok:?}");
+    }
+
+    #[test]
+    fn dialogs_keep_actions_visible_at_the_minimum_window_height() {
+        use crate::dialogs::{ConfirmAction, Dialog};
+        use crate::remote::{ConnParams, Protocol, sites::Site};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 420.0));
+        let long_text = (0..40).map(|i| format!("Line {i}")).collect::<Vec<_>>().join("\n");
+        let entries = (0..40).map(|i| crate::config::HotlistEntry {
+            name: format!("Folder {i}"), path: dir.path().to_string_lossy().into_owned(),
+        }).collect();
+        app.cfg.sites = (0..40).map(|i| Site::new(&format!("Connection {i}"), ConnParams::new(Protocol::Ftp, "localhost"))).collect();
+
+        for (dialog, title, action, scrolls) in [
+            (Dialog::Message { title: "Short message".into(), text: "Done".into(), error: false }, "Short message", "OK", false),
+            (Dialog::Message { title: "Long message".into(), text: long_text.clone(), error: false }, "Long message", "OK", true),
+            (Dialog::Confirm { title: "Confirm operation".into(), text: long_text, action: ConfirmAction::Delete(vec![], true) }, "Confirm operation", "No", true),
+            (Dialog::Keyboard, "Keyboard", "OK", true),
+            (Dialog::Hotlist { entries, sel: 0, reveal: false }, "Directory hotlist", "OK", true),
+            (Dialog::Sites { sel: 0 }, "Connect to server", "Close", true),
+            (Dialog::Sync(Box::new(crate::sync::SyncTool::new(dir.path(), dir.path()))), "Synchronize directories", "Close", false),
+        ] {
+            app.dialog = Some(dialog);
+            let draw = |app: &mut App| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+            draw(&mut app);
+            let frame = draw(&mut app);
+            let visible = |label| painted_text(&frame, screen).any(|(text, clip)| {
+                text.galley.text() == label && clip.contains(text.pos + text.galley.size() * 0.5)
+            });
+            assert!(visible(title), "{title}: title is clipped");
+            assert!(visible(action), "{title}: {action} is clipped");
+            let tracks = frame.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Rect(shape)
+                if shape.fill == app.pal.scrollbar_track && shape.rect.height() > 48.0
+                && (shape.rect.width() - COMPACT_SCROLL_W).abs() < 1.0)).count();
+            assert_eq!(tracks, usize::from(scrolls), "{title}: unexpected scrollbars");
+        }
+    }
+
+    #[test]
+    fn command_line_cd_opens_a_unc_computer_in_the_active_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _ctx) = test_app(dir.path(), ViewMode::Brief);
+        assert_eq!(app.active, Side::Right);
+
+        for line in [r"cd \\localhost", r#"CD /d "\\localhost\""#, r"cd \\\localhost"] {
+            let local = Location::fs(dir.path().to_path_buf());
+            app.tab_mut(Side::Right).loc = local.clone();
+            app.run_command_line(line, false);
+
+            let network = Location::Network(Some("localhost".into()));
+            assert_eq!(app.tab(Side::Right).loc, network, "{line}");
+            assert_eq!(app.tab(Side::Right).loading.as_ref(), Some(&network));
+            assert_eq!(app.tab(Side::Left).loc, local);
+        }
+    }
+
+    #[test]
+    fn menu_key_edits_copy_target_without_submitting_the_dialog() {
+        use crate::dialogs::Dialog;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("пример.txt"), b"").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        app.atab_mut().set_cursor(1);
+        app.exec(&ctx, Cmd::Copy);
+        let id = egui::Id::unique("dlg-transfer-target");
+        render(&mut app, vec![]);
+        render(&mut app, vec![]);
+        for key in [Key::Menu, Key::F10] {
+            let mut events = dialog_key(key);
+            if key == Key::F10 {
+                for event in &mut events {
+                    if let egui::Event::Key { modifiers, .. } = event {
+                        *modifiers = egui::Modifiers::SHIFT;
+                    }
+                }
+            }
+            render(&mut app, events);
+            let frame = render(&mut app, vec![]);
+            assert!(crate::text_edit::menu_open(&ctx, id));
+            assert!(!command_line_menu_open(&ctx));
+            if key == Key::Menu {
+                render(&mut app, dialog_key(Key::Escape));
+                assert!(ctx.memory(|m| m.has_focus(id)));
+            } else {
+                let focus = ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).unwrap();
+                assert!(focus.rect.contains(dialog_label(&frame, "Cut")));
+                render(&mut app, dialog_key(Key::Enter));
+                let cut = render(&mut app, vec![]);
+                assert!(cut.platform_output.commands.contains(&egui::OutputCommand::CopyText("пример.txt".into())));
+                let Some(Dialog::Transfer { target, .. }) = &app.dialog else { panic!("Copy dialog closed") };
+                assert!(target.ends_with('\\'));
+            }
+            assert!(!crate::text_edit::menu_open(&ctx, id));
+            assert!(app.dialog.is_some() && app.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn path_header_context_menu_targets_the_clicked_directory() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for side in [Side::Left, Side::Right] {
+            let current = Location::fs(r"D:\GitHub\MCommander");
+            app.tab_mut(side).loc = current.clone();
+            let render = |app: &mut App, events| {
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(400.0, HEADER_H));
+                let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| path_header(app, ui, rect, side));
+                frame.textures_delta.clear();
+                frame
+            };
+            let frame = render(&mut app, vec![]);
+            let text_rect = ctx.read_response(egui::Id::unique(("hdrpath", side.index()))).unwrap().rect;
+
+            for (at, path, modifiers) in [
+                (dialog_label(&frame, r"D:\"), r"D:\", Modifiers::NONE),
+                (dialog_label(&frame, r"GitHub\"), r"D:\GitHub", Modifiers::SHIFT),
+                (dialog_label(&frame, r"MCommander\"), r"D:\GitHub\MCommander", Modifiers::NONE),
+                (dialog_label(&frame, "*.*"), r"D:\GitHub\MCommander", Modifiers::NONE),
+                (text_rect.right_center() - vec2(8.0, 0.0), r"D:\GitHub\MCommander", Modifiers::NONE),
+            ] {
+                app.active = side.other();
+                for pressed in [true, false] {
+                    render(&mut app, vec![Event::PointerMoved(at), Event::PointerButton {
+                        pos: at, button: PointerButton::Secondary, pressed, modifiers,
+                    }]);
+                }
+                assert_eq!(std::mem::take(&mut app.pending), [Cmd::FolderContextMenu {
+                    side, dir: path.into(), at, extended: modifiers.shift,
+                }]);
+                assert_eq!(app.active, side);
+                assert_eq!(app.tab(side).loc, current);
+                assert!(app.path_edit.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn path_header_double_click_opens_the_hotlist_in_the_clicked_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("Projects").join("MCommander");
+        let favorite = dir.path().join("Favorite");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir(&favorite).unwrap();
+
+        for (side, same_frame) in [(Side::Left, false), (Side::Right, true)] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.go(side, Location::fs(&current), None);
+            app.active = side.other();
+            let path = favorite.to_string_lossy().into_owned();
+            app.cfg.hotlist.push(crate::config::HotlistEntry { name: "Favorite".into(), path: path.clone() });
+            let frame = timed_frame(&mut app, &ctx, 0.0, vec![]);
+            let rect = ctx.read_response(egui::Id::unique(("hdrpath", side.index()))).unwrap().rect;
+            let at = rect.right_center() - vec2(8.0, 0.0);
+            assert!(painted_text(&frame, rect).all(|(text, _)| text.pos.x + text.galley.size().x < at.x));
+            let click = || [true, false].into_iter().flat_map(|pressed| pointer_button(at, pressed, egui::Modifiers::NONE));
+            let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+            if same_frame {
+                timed_frame(&mut app, &ctx, 1.0, click().chain(click()).collect());
+            } else {
+                timed_frame(&mut app, &ctx, 1.0, click().collect());
+                assert!(app.popup.is_none() && app.path_edit.is_none());
+                assert_eq!(app.tab(side).loc, Location::fs(&current));
+                timed_frame(&mut app, &ctx, 1.0 + delay / 2.0, click().collect());
+            }
+            timed_frame(&mut app, &ctx, 1.0 + delay * 2.0, vec![]);
+            assert_eq!(app.active, side);
+            assert_eq!(app.tab(side).loc, Location::fs(&current));
+            assert!(app.path_edit.is_none());
+            let popup = app.popup.as_ref().unwrap();
+            assert!(matches!(popup.placement, PopupPlacement::Point(pos) if pos == at));
+            assert_eq!(popup.items.iter().filter_map(|item| item.cmd.as_ref()).cloned().collect::<Vec<_>>(),
+                [Cmd::GotoPath(path), Cmd::AddToHotlist, Cmd::ConfigureHotlist]);
+            timed_frame(&mut app, &ctx, 2.0 + delay * 2.0, dialog_key(Key::Enter));
+            assert_eq!(app.tab(side).loc, Location::fs(&favorite));
+            assert_eq!(app.tab(side.other()).loc, Location::fs(dir.path()));
+        }
+    }
+
+    #[test]
+    fn path_header_folder_click_navigates_without_waiting_for_a_double_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Projects");
+        let current = parent.join("MCommander");
+        std::fs::create_dir_all(&current).unwrap();
+        let (mut app, ctx) = test_app(&current, ViewMode::Brief);
+        let frame = timed_frame(&mut app, &ctx, 0.0, vec![]);
+        let at = dialog_label(&frame, r"Projects\");
+        let events = [true, false].into_iter().flat_map(|pressed| pointer_button(at, pressed, egui::Modifiers::NONE)).collect();
+        timed_frame(&mut app, &ctx, 1.0, events);
+        assert_eq!(app.tab(Side::Left).loc, Location::fs(&parent));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(&current));
+        assert!(app.popup.is_none() && app.path_click.is_none());
+
+        let frame = timed_frame(&mut app, &ctx, 2.0, vec![]);
+        let rect = ctx.read_response(egui::Id::unique(("hdrpath", Side::Left.index()))).unwrap().rect;
+        let at = rect.right_center() - vec2(8.0, 0.0);
+        assert!(painted_text(&frame, rect).all(|(text, _)| text.pos.x + text.galley.size().x < at.x));
+        let events = [true, false].into_iter().flat_map(|pressed| pointer_button(at, pressed, egui::Modifiers::NONE)).collect();
+        timed_frame(&mut app, &ctx, 2.1, events);
+        assert!(app.path_edit.is_none());
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        timed_frame(&mut app, &ctx, 2.2 + delay, vec![]);
+        assert!(app.path_edit.as_ref().is_some_and(|edit| edit.side == Side::Left && !edit.edit_mask));
+    }
+
+    #[test]
+    fn header_navigation_closes_the_search_box_and_remembers_the_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Projects");
+        let current = parent.join("MCommander");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("readme.md"), b"").unwrap();
+        let (mut app, ctx) = test_app(&current, ViewMode::Brief);
+        app.active = Side::Left;
+        draw_frame(&mut app, &ctx, modified_key(Key::S, egui::Modifiers::CTRL));
+        let frame = draw_frame(&mut app, &ctx, vec![egui::Event::Text("read".into())]);
+        assert_eq!(app.atab().search_text, "read");
+        let at = dialog_label(&frame, r"Projects\");
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(at, pressed, egui::Modifiers::NONE));
+        }
+        assert_eq!(app.atab().loc, Location::fs(&parent));
+        assert!(app.quick.is_none() && app.atab().search_text.is_empty());
+        assert_eq!(app.last_filter, "read");
+    }
+
+    #[test]
+    fn path_header_selects_the_mask_and_filters_only_the_clicked_panel() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Мои файлы");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["ba.txt", "a.txt", "test.exe"] {
+            std::fs::write(root.join(file), b"").unwrap();
+        }
+        let (mut app, ctx) = test_app(&root, ViewMode::Brief);
+        let click_mask = |app: &mut App, label: &str| {
+            let frame = draw_frame(app, &ctx, vec![]);
+            let pos = dialog_label(&frame, label);
+            let events = [true, false].into_iter().flat_map(|pressed| pointer_button(pos, pressed, Modifiers::NONE)).collect();
+            draw_frame(app, &ctx, events);
+            assert!(app.path_edit.is_some() && app.popup.is_none() && app.path_click.is_none());
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![]);
+            let id = egui::Id::unique(("path-edit", app.active.index()));
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            let field = &app.path_edit.as_ref().unwrap().text;
+            assert_eq!(field, &format!("{}{label}", app.atab().loc.display()));
+            assert_eq!(state.cursor.char_range().unwrap().slice_str(field), label);
+        };
+        draw_frame(&mut app, &ctx, vec![]);
+        click_mask(&mut app, "*.*");
+        let side = app.active;
+        draw_frame(&mut app, &ctx, vec![Event::Text("?a.*".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.path_edit.is_none());
+        assert_eq!(app.atab().filter, FileFilter::Custom("?a.*".into()));
+        assert!(app.atab().index_of("src").is_some() && app.atab().entries[0].is_parent);
+        assert!(app.atab().index_of("ba.txt").is_some() && app.atab().index_of("a.txt").is_none());
+        assert!(app.tab(side.other()).index_of("a.txt").is_some());
+        click_mask(&mut app, "?a.*");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Backspace));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().filter, FileFilter::All);
+        assert!(app.atab().index_of("test.exe").is_some());
+    }
+
+    #[test]
+    fn hotlist_editor_edits_the_selected_entry_and_saves_only_on_ok() {
+        use crate::config::{Config, HotlistEntry};
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let original = [
+            HotlistEntry { name: "First shortcut".into(), path: r"D:\First".into() },
+            HotlistEntry { name: "Second shortcut".into(), path: r"\\server\Second".into() },
+        ];
+        app.cfg.hotlist = original.to_vec();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 420.0));
+        let render = |app: &mut App, events| render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, ..Default::default() });
+        let click_at = |app: &mut App, at| {
+            for pressed in [true, false] {
+                render(app, pointer_button(at, pressed, Modifiers::NONE));
+            }
+        };
+        let click = |app: &mut App, label| {
+            let frame = render(app, vec![]);
+            click_at(app, dialog_label(&frame, label));
+        };
+
+        app.exec(&ctx, Cmd::ConfigureHotlist);
+        render(&mut app, vec![]);
+        click(&mut app, "Second shortcut");
+        let frame = render(&mut app, vec![]);
+        let text = |label| painted_text(&frame, Rect::EVERYTHING).any(|(text, _)| text.galley.text() == label);
+        assert!(text(r"\\server\Second"));
+        assert!(!text(r"D:\First"));
+        click(&mut app, "Move up");
+        assert!(matches!(&app.dialog, Some(crate::dialogs::Dialog::Hotlist { entries, sel: 0, .. }) if entries[0] == original[1]));
+        click(&mut app, "Cancel");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cfg.hotlist, original);
+
+        app.exec(&ctx, Cmd::ConfigureHotlist);
+        render(&mut app, vec![]);
+        click(&mut app, "Add item");
+        render(&mut app, vec![Event::Text("Archive shortcut".into())]);
+        click(&mut app, "OK");
+        assert!(app.dialog.is_some());
+        assert_eq!(app.cfg.hotlist, original);
+        let at = ctx.read_response(egui::Id::unique("hotlist-path")).unwrap().rect.center();
+        click_at(&mut app, at);
+        render(&mut app, vec![Event::Text(r"D:\Archive".into())]);
+        click(&mut app, "Add separator");
+        click(&mut app, "Move up");
+        click(&mut app, "OK");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.cfg.hotlist[..2], original);
+        assert_eq!(app.cfg.hotlist[2], HotlistEntry { name: "-".into(), path: String::new() });
+        assert_eq!(app.cfg.hotlist[3], HotlistEntry { name: "Archive shortcut".into(), path: r"D:\Archive".into() });
+        assert_eq!(Config::load(app.cfg.file.clone()).hotlist, app.cfg.hotlist);
+    }
+
+    #[test]
+    fn path_header_accepts_masks_relative_paths_and_the_user_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Моя папка");
+        std::fs::create_dir(&sub).unwrap();
+        for file in ["app.EXE", "other.txt", "skip.txt"] {
+            std::fs::write(sub.join(file), b"").unwrap();
+        }
+        let (mut app, _ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = app.active;
+        assert!(app.goto_typed_path(side, r".\Моя папка\*.exe"));
+        assert_eq!(app.atab().loc, Location::fs(&sub));
+        assert!(app.atab().index_of("app.EXE").is_some() && app.atab().index_of("other.txt").is_none());
+        let history = app.atab().history.clone();
+        assert!(app.goto_typed_path(side, "*.txt;*.exe | skip*"));
+        assert_eq!(app.atab().history, history);
+        assert!(app.atab().index_of("other.txt").is_some() && app.atab().index_of("skip.txt").is_none());
+        assert!(!app.goto_typed_path(side, r"missing\*.rs"));
+        assert_eq!(app.atab().loc, Location::fs(&sub));
+        assert_eq!(app.atab().filter.mask(), "*.txt;*.exe | skip*");
+        app.dialog = None;
+        assert!(app.goto_typed_path(side, "*"));
+        assert_eq!(app.atab().filter, FileFilter::All);
+        assert!(app.goto_typed_path(side, "."));
+        assert_eq!(app.atab().loc, Location::fs(&sub));
+        assert!(app.goto_typed_path(side, ".."));
+        assert_eq!(app.atab().loc, Location::fs(dir.path()));
+        assert!(app.goto_typed_path(side, "~"));
+        assert_eq!(app.atab().loc, Location::fs(std::env::var_os("USERPROFILE").unwrap()));
+        assert!(app.goto_typed_path(side, r"~\*.md"));
+        assert_eq!(app.atab().filter.mask(), "*.md");
+    }
+
+    #[test]
+    fn path_header_applies_the_mask_to_the_new_tab_when_the_source_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("release")).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = app.active;
+        app.atab_mut().locked_name = Some("locked".into());
+        assert!(app.goto_typed_path(side, "*.txt"));
+        assert!(app.goto_typed_path(side, r"release\*.exe"));
+        assert_eq!(app.panels[side.index()].tabs[0].filter.mask(), "*.txt");
+        assert_eq!(app.atab().filter.mask(), "*.exe");
+        app.exec(&ctx, Cmd::ShowAll);
+        assert_eq!(app.atab().filter, FileFilter::All);
+    }
+
+    #[test]
+    fn path_menu_escape_restores_the_selected_path_without_navigation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let side = app.active;
+        let id = egui::Id::unique(("path-edit", side.index()));
+        let original = app.atab().loc.clone();
+        let path = "другой путь";
+        app.path_edit = Some(PathEdit { side, text: path.into(), edit_mask: false, init: true });
+        for events in [vec![], vec![], dialog_key(Key::Menu), vec![]] {
+            draw_frame(&mut app, &ctx, events);
+        }
+        assert!(crate::text_edit::menu_open(&ctx, id));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(!crate::text_edit::menu_open(&ctx, id));
+        assert!(ctx.memory(|m| m.has_focus(id)));
+        let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        assert_eq!(state.cursor.char_range().unwrap().slice_str(&app.path_edit.as_ref().unwrap().text), path);
+        assert_eq!(app.atab().loc, original);
+    }
+
+    #[test]
+    fn menu_targets_the_focused_field_and_disables_password_export() {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let mut user = "User".to_owned();
+        let mut password = "secret".to_owned();
+        let mut render = |events| {
+            let mut ids = [egui::Id::NULL; 2];
+            let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                ids[0] = ui.add(crate::text_edit::field(&mut user, 200.0)).id;
+                ids[1] = ui.add(crate::text_edit::field(&mut password, 200.0).password()).id;
+            });
+            frame.textures_delta.clear();
+            (ids, frame)
+        };
+        let (ids, _) = render(vec![]);
+        for (index, label) in [(0, "Copy"), (1, "Copy"), (1, "Cut")] {
+            let id = ids[index];
+            ctx.memory_mut(|m| m.request_focus(id));
+            let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(4))));
+            state.store(&ctx, id);
+            render(dialog_key(Key::Menu));
+            let (_, frame) = render(vec![]);
+            assert!(crate::text_edit::menu_open(&ctx, id));
+            assert!(!crate::text_edit::menu_open(&ctx, ids[1 - index]));
+            let pos = dialog_label(&frame, label);
+            for pressed in [true, false] {
+                render(pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+            let output = render(vec![]).1.platform_output.commands;
+            if index == 0 {
+                assert!(output.contains(&egui::OutputCommand::CopyText("User".into())));
+            } else {
+                assert!(!output.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_))));
+            }
+            render(dialog_key(Key::Escape));
+        }
+        assert_eq!(password, "secret");
+    }
+
+    #[test]
+    fn rename_context_menu_edits_the_stem_without_selecting_or_renaming_files() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("пример.txt");
+        std::fs::write(&source, b"").unwrap();
+        for right_button_select in [true, false] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            ctx.all_styles_mut(|style| style.animation_time = 0.0);
+            app.cfg.right_button_select = right_button_select;
+            app.active = Side::Left;
+            app.atab_mut().set_cursor(1);
+            let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+            render(&mut app, vec![]);
+            app.start_mouse_rename();
+            render(&mut app, vec![]);
+            let id = egui::Id::unique("inline-rename");
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            for pressed in [true, false] {
+                render(&mut app, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            assert!(crate::text_edit::menu_open(&ctx, id));
+            let frame = render(&mut app, vec![]);
+            let delete = dialog_label(&frame, "Delete");
+            for pressed in [true, false] {
+                render(&mut app, pointer_button(delete, pressed, Modifiers::NONE));
+            }
+            render(&mut app, vec![]);
+            assert_eq!(app.rename.as_ref().unwrap().text, ".txt");
+            assert!(!app.atab().cursor_entry().unwrap().selected);
+            assert!(app.jobs.is_empty() && source.exists());
+        }
+    }
+
+    #[test]
+    fn command_line_context_menu_edits_selected_text_and_escape_only_closes_menu() {
+        use egui::{Event, Modifiers, PointerButton, text::{CCursor, CCursorRange}};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        render(&mut app, vec![]);
+        render(&mut app, vec![Event::Text("echo Привет".into())]);
+        let id = egui::Id::unique("cmdline");
+        let selection = CCursorRange::two(CCursor::new(5), CCursor::new(11));
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state.cursor.set_char_range(Some(selection));
+        state.store(&ctx, id);
+        render(&mut app, vec![]);
+
+        let right_click = |app: &mut App| {
+            let rect = ctx.read_response(id).unwrap().rect;
+            let pos = pos2(rect.right() - 8.0, rect.center().y);
+            for pressed in [true, false] {
+                render(app, vec![Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            assert!(command_line_menu_open(&ctx));
+            render(app, vec![])
+        };
+        let click_item = |app: &mut App, frame: &egui::FullOutput, label| {
+            let pos = dialog_label(frame, label);
+            for pressed in [true, false] {
+                render(app, pointer_button(pos, pressed, Modifiers::NONE));
+            }
+            assert!(!command_line_menu_open(&ctx));
+            render(app, vec![])
+        };
+        let current_selection = || egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap();
+
+        let frame = right_click(&mut app);
+        for (label, shortcut) in [("Undo", "Ctrl+Z"), ("Cut", "Ctrl+X"), ("Copy", "Ctrl+C"), ("Paste", "Ctrl+V"), ("Delete", "Del"), ("Select All", "Ctrl+A")] {
+            let item = dialog_label(&frame, label);
+            let hint = dialog_label(&frame, shortcut);
+            assert!(hint.x > item.x && (hint.y - item.y).abs() < 1.0);
+        }
+        assert_eq!(current_selection(), selection);
+        let copied = click_item(&mut app, &frame, "Copy");
+        assert!(copied.platform_output.commands.contains(&egui::OutputCommand::CopyText("Привет".into())));
+        assert_eq!(app.cmdline, "echo Привет");
+        assert!(ctx.memory(|m| m.has_focus(id)));
+
+        let frame = right_click(&mut app);
+        let deleted = click_item(&mut app, &frame, "Delete");
+        assert_eq!(app.cmdline, "echo ");
+        assert!(!deleted.platform_output.commands.iter().any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_))));
+
+        let frame = right_click(&mut app);
+        click_item(&mut app, &frame, "Undo");
+        assert_eq!(app.cmdline, "echo Привет");
+
+        let frame = right_click(&mut app);
+        click_item(&mut app, &frame, "Select All");
+        assert_eq!(current_selection().slice_str(&app.cmdline), "echo Привет");
+        let frame = right_click(&mut app);
+        let cut = click_item(&mut app, &frame, "Cut");
+        assert!(app.cmdline.is_empty());
+        assert!(cut.platform_output.commands.contains(&egui::OutputCommand::CopyText("echo Привет".into())));
+
+        render(&mut app, vec![Event::Text("echo kept".into())]);
+        right_click(&mut app);
+        render(&mut app, dialog_key(Key::Escape));
+        assert!(!command_line_menu_open(&ctx));
+        assert_eq!(app.cmdline, "echo kept");
+        assert!(app.dialog.is_none());
+
+        let word = CCursorRange::two(CCursor::new(5), CCursor::new(9));
+        ctx.data_mut(|data| data.insert_temp(id.with("context-edit"), Some((Some(word), Event::Paste("вставка".into())))));
+        render(&mut app, vec![]);
+        assert_eq!(app.cmdline, "echo вставка");
+    }
+
+    #[test]
+    fn menu_key_opens_the_command_line_menu_and_supports_keyboard_selection() {
+        use egui::{Event, Modifiers, text::{CCursor, CCursorRange}};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        render(&mut app, vec![]);
+        render(&mut app, dialog_key(Key::Menu));
+        assert!(app.popup.is_some(), "The Menu key should use the file panel when idle");
+        render(&mut app, dialog_key(Key::Escape));
+        render(&mut app, vec![]);
+        render(&mut app, vec![Event::Text("echo Привет".into())]);
+
+        let id = egui::Id::unique("cmdline");
+        let selection = CCursorRange::two(CCursor::new(5), CCursor::new(11));
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap();
+        state.cursor.set_char_range(Some(selection));
+        state.store(&ctx, id);
+        assert!(ctx.pointer_hover_pos().is_none());
+
+        render(&mut app, dialog_key(Key::Menu));
+        let frame = render(&mut app, vec![]);
+        assert!(command_line_menu_open(&ctx));
+        assert!(app.popup.is_none());
+        let copy = dialog_label(&frame, "Copy");
+        let command = ctx.read_response(id).unwrap().rect;
+        assert!(copy.y < command.top(), "The keyboard menu should fit above the command line");
+        let copy_focused = || ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.rect.contains(copy));
+        for _ in 0..3 {
+            if copy_focused() {
+                break;
+            }
+            render(&mut app, dialog_key(Key::ArrowDown));
+            render(&mut app, vec![]);
+        }
+        assert!(copy_focused());
+        render(&mut app, dialog_key(Key::Enter));
+        let copied = render(&mut app, vec![]);
+        assert!(copied.platform_output.commands.contains(&egui::OutputCommand::CopyText("Привет".into())));
+        assert_eq!(app.cmdline, "echo Привет");
+        assert!(!command_line_menu_open(&ctx));
+
+        for key in [Key::Menu, Key::F10] {
+            let shifted = [true, false].map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::SHIFT,
+            });
+            render(&mut app, shifted.into());
+            render(&mut app, vec![]);
+            assert!(command_line_menu_open(&ctx));
+            assert!(app.popup.is_none());
+            render(&mut app, dialog_key(Key::Escape));
+            assert!(!command_line_menu_open(&ctx));
+            assert!(ctx.memory(|m| m.has_focus(id)));
+            assert_eq!(egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range(), Some(selection));
+            assert_eq!(app.cmdline, "echo Привет");
+        }
+    }
+
+    #[test]
+    fn ctrl_a_selects_the_command_text_when_editing_and_files_when_idle() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), b"test").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let ctrl_a = || [true, false].map(|pressed| Event::Key { key: Key::A, physical_key: Some(Key::A), pressed, repeat: false, modifiers });
+        let files_selected = |app: &App| app.atab().entries.iter().any(|entry| entry.selected);
+        let id = egui::Id::unique("cmdline");
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, ctrl_a().into());
+        assert!(files_selected(&app));
+        app.exec(&ctx, Cmd::UnselectAll);
+
+        for same_frame in [false, true] {
+            let text = Event::Text("echo Привет".into());
+            let mut keys = ctrl_a().to_vec();
+            if same_frame {
+                keys.insert(0, text);
+            } else {
+                draw_frame(&mut app, &ctx, vec![text]);
+            }
+            draw_frame(&mut app, &ctx, keys);
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            assert_eq!(state.cursor.char_range().unwrap().slice_str(&app.cmdline), "echo Привет");
+            assert!(!files_selected(&app));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+
+        let pos = ctx.read_response(id).unwrap().rect.center();
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(pos, pressed, Modifiers::NONE));
+        }
+        assert_eq!(app.focus, MainFocus::CommandLine);
+        draw_frame(&mut app, &ctx, ctrl_a().into());
+        assert!(!files_selected(&app));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
+        assert!(app.dialog.is_none());
+        assert!(app.jobs.is_empty());
+    }
+
+    #[test]
+    fn command_line_routes_keys_by_focus_even_with_a_saved_draft() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"text").unwrap();
+        }
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for view in [ViewMode::Brief, ViewMode::Full, ViewMode::Thumbs] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            app.active = Side::Left;
+            app.atab_mut().set_cursor(1);
+            let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+            let id = egui::Id::unique("cmdline");
+            let caret = || egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap().primary.index.0;
+            render(&mut app, vec![]);
+            render(&mut app, vec![Event::Text("тест".into())]);
+            render(&mut app, dialog_key(Key::Home));
+            assert_eq!(caret(), 0);
+            render(&mut app, dialog_key(Key::End));
+            assert_eq!(caret(), 4);
+            render(&mut app, modified_key(Key::ArrowLeft, ctrl));
+            assert_eq!(caret(), 0);
+            render(&mut app, dialog_key(Key::Space).into_iter().chain([Event::Text(" ".into())]).collect());
+            assert_eq!(app.cmdline, " тест");
+            assert_eq!(app.atab().cursor, 1);
+            assert!(!app.atab().entries.iter().any(|e| e.selected));
+            for key in [Key::ArrowDown, Key::ArrowUp] {
+                if key == Key::ArrowUp {
+                    render(&mut app, modified_key(Key::ArrowRight, Modifiers::SHIFT));
+                }
+                assert_eq!(app.focus, MainFocus::CommandLine);
+                let before = app.atab().cursor;
+                let frame = render(&mut app, dialog_key(key));
+                assert!(frame.platform_output.ime.is_none());
+                assert_eq!(app.focus, MainFocus::Panel);
+                assert_eq!(app.atab().cursor, before);
+                assert_eq!(app.cmdline, " тест");
+                render(&mut app, dialog_key(key));
+                if key == Key::ArrowDown {
+                    assert!(app.atab().cursor > before);
+                } else {
+                    assert!(app.atab().cursor < before);
+                }
+            }
+            render(&mut app, dialog_key(Key::Home));
+            assert_eq!(app.atab().cursor, 0);
+            render(&mut app, dialog_key(Key::End));
+            assert_eq!(app.atab().cursor, 3);
+            render(&mut app, modified_key(Key::A, ctrl));
+            assert!(app.atab().entries.iter().skip(1).all(|e| e.selected));
+            render(&mut app, dialog_key(Key::Menu));
+            assert!(app.popup.is_some() && !command_line_menu_open(&ctx));
+            render(&mut app, dialog_key(Key::Escape));
+            render(&mut app, vec![Event::Text("!".into())]);
+            assert_eq!(app.cmdline, " тест!");
+            render(&mut app, dialog_key(Key::Escape));
+            assert_eq!(app.focus, MainFocus::Panel);
+            assert!(app.cmdline.is_empty());
+        }
+    }
+
+    #[test]
+    fn ctrl_up_opens_a_folder_or_the_current_directory_in_a_background_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        let file = dir.path().join("file.txt");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(&file, b"test").unwrap();
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        for side in [Side::Left, Side::Right] {
+            for (name, expected) in [("child", child.as_path()), ("file.txt", dir.path())] {
+                let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+                app.active = side;
+                let cursor = app.atab().index_of(name).unwrap();
+                app.atab_mut().set_cursor(cursor);
+                draw_frame(&mut app, &ctx, vec![egui::Event::Text("draft".into())]);
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowUp));
+                draw_frame(&mut app, &ctx, modified_key(Key::ArrowUp, ctrl));
+                let panel = &app.panels[side.index()];
+                assert_eq!(panel.tabs.len(), 2);
+                assert_eq!(panel.active, 0);
+                assert_eq!(panel.tab().loc, Location::fs(dir.path()));
+                assert_eq!(panel.tab().cursor, cursor);
+                assert_eq!(panel.tabs[1].loc, Location::fs(expected));
+                assert_eq!(app.panels[side.other().index()].tabs.len(), 1);
+                assert_eq!(app.focus, MainFocus::Panel);
+                assert_eq!(app.cmdline, "draft");
+                draw_frame(&mut app, &ctx, modified_key(Key::Tab, ctrl));
+                assert_eq!(app.panels[side.index()].active, 1);
+                assert_eq!(app.atab().loc, Location::fs(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn background_listing_keeps_the_active_tab_even_after_switching_tabs() {
+        use crate::app::{BgMsg, ListingTarget};
+        let dir = tempfile::tempdir().unwrap();
+        for switch in [false, true] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            let loc = Location::Network(Some("Office".into()));
+            let source = app.atab_mut();
+            source.loading = Some(loc.clone());
+            let (tab_id, generation) = (source.id, source.listing_generation);
+            if switch {
+                app.exec(&ctx, Cmd::NewTab);
+            }
+            let active_id = app.atab().id;
+            app.bg_tx.send(BgMsg::Listed {
+                tab_id, generation, loc: loc.clone(), listing: Ok((Vec::new(), None)),
+                focus: None, target: ListingTarget::NewTab { activate: false, filter: None }, opts: app.list_opts(),
+            }).unwrap();
+            draw_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.atab().id, active_id);
+            assert_eq!(app.panels[app.active.index()].tabs[1].loc, loc);
+        }
+    }
+
+    #[test]
+    fn ctrl_up_resolves_folder_and_file_locations_in_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("nested");
+        let child = folder.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let file = folder.join("item.txt");
+        std::fs::write(&file, b"test").unwrap();
+        let results = Location::Results { title: "Search".into(), items: std::sync::Arc::new(vec![child.clone(), file]) };
+        for (name, expected) in [("child", child), ("item.txt", folder)] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+            app.go(app.active, results.clone(), Some(name));
+            draw_frame(&mut app, &ctx, modified_key(Key::ArrowUp, egui::Modifiers::CTRL | egui::Modifiers::COMMAND));
+            assert_eq!(app.atab().loc, results);
+            assert_eq!(app.panels[app.active.index()].tabs[1].loc, Location::fs(expected));
+        }
+    }
+
+    #[test]
+    fn command_line_editing_shortcuts_never_change_tabs_or_delete_files() {
+        use egui::{Event, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), b"keep").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.atab_mut().set_cursor(1);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        render(&mut app, vec![Event::Text("one two".into())]);
+        render(&mut app, modified_key(Key::W, ctrl));
+        assert_eq!(app.cmdline, "one ");
+        render(&mut app, dialog_key(Key::Home));
+        render(&mut app, modified_key(Key::T, ctrl));
+        assert_eq!(app.cmdline.trim(), "");
+        assert_eq!(app.panels[app.active.index()].tabs.len(), 1);
+        render(&mut app, modified_key(Key::A, ctrl));
+        render(&mut app, vec![Event::Paste("пример".into())]);
+        render(&mut app, modified_key(Key::A, ctrl));
+        let copied = render(&mut app, vec![Event::Copy]);
+        assert!(copied.platform_output.commands.contains(&egui::OutputCommand::CopyText("пример".into())));
+        render(&mut app, vec![Event::Cut]);
+        assert!(app.cmdline.is_empty());
+        render(&mut app, dialog_key(Key::Backspace));
+        render(&mut app, dialog_key(Key::Delete));
+        assert_eq!(app.focus, MainFocus::CommandLine);
+        assert!(app.dialog.is_none() && app.jobs.is_empty());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "keep.txt");
+    }
+
+    #[test]
+    fn command_line_applies_last_edit_before_navigation_or_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("child");
+        std::fs::create_dir(&sub).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, vec![]);
+        let type_then = |app: &mut App, text: &str, key| {
+            let mut events = vec![egui::Event::Text(text.into())];
+            events.extend(dialog_key(key));
+            draw_frame(app, &ctx, events);
+            assert_eq!(app.focus, MainFocus::Panel);
+            assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+        };
+        type_then(&mut app, "cd ", Key::ArrowDown);
+        assert_eq!(app.cmdline, "cd ");
+        assert_eq!(app.atab().cursor, 0);
+        type_then(&mut app, "child", Key::Enter);
+        assert!(app.cmdline.is_empty());
+        assert_eq!(app.cfg.cmd_history, ["cd child"]);
+        assert_eq!(app.atab().loc.fs_path(), Some(sub.as_path()));
+    }
+
+    #[test]
+    fn quick_filter_handles_shortcuts_without_losing_the_command_line_draft() {
+        use egui::{Event, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["other.txt", "win.ini", "wincmd.ini"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        render(&mut app, vec![]);
+        render(&mut app, vec![Event::Text("draft".into())]);
+        render(&mut app, modified_key(Key::S, ctrl));
+        assert_eq!(app.focus, MainFocus::Panel);
+        render(&mut app, vec![Event::Text("win".into())]);
+        let mut events = dialog_key(Key::Period);
+        events.push(Event::Text(".ix".into()));
+        render(&mut app, events);
+        assert_eq!(app.atab().search_text, "win.i");
+        assert_eq!(app.atab().entries.len(), 3);
+        assert_eq!(app.tab(Side::Right).entries.len(), 4);
+        render(&mut app, dialog_key(Key::Insert));
+        assert_eq!(app.atab().stats().sel_files, 1);
+        render(&mut app, modified_key(Key::W, ctrl));
+        assert_eq!(app.atab().search_text, "win.");
+        render(&mut app, dialog_key(Key::Escape));
+        assert!(app.quick.is_none());
+        assert_eq!(app.atab().entries.len(), 3);
+        render(&mut app, dialog_key(Key::Escape));
+        assert_eq!(app.atab().entries.len(), 4);
+        assert_eq!(app.cmdline, "draft");
+        render(&mut app, modified_key(Key::S, ctrl | Modifiers::SHIFT));
+        assert_eq!(app.atab().search_text, "win.");
+        render(&mut app, vec![]);
+        let funnel = ctx.read_response(egui::Id::unique(("quickfilter", Side::Left.index()))).unwrap();
+        for pressed in [true, false] {
+            render(&mut app, pointer_button(funnel.rect.center(), pressed, Modifiers::NONE));
+            assert!(app.quick.is_some(), "filter button lost the search box on pressed={pressed}");
+        }
+        assert!(app.atab().search_text.is_empty());
+        assert!(!app.cfg.filter_while_searching);
+        render(&mut app, modified_key(Key::S, ctrl));
+        assert_eq!(app.atab().search_text, "win.");
+        render(&mut app, modified_key(Key::R, ctrl));
+        assert!(app.quick.is_none() && app.atab().search_text.is_empty());
+        assert_eq!(app.cmdline, "draft");
+    }
+
+    #[test]
+    fn command_line_does_not_override_letter_search_or_capture_keys_while_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("query.txt"), b"").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.quick_search = crate::config::QuickSearchMode::Letters;
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("q".into())]);
+        assert_eq!(app.quick.as_ref().unwrap().text, "q");
+        assert_eq!(app.focus, MainFocus::Panel);
+        draw_frame(&mut app, &ctx, modified_key(Key::ArrowRight, egui::Modifiers::SHIFT));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("q".into())]);
+        assert!(app.quick.is_none());
+        assert_eq!(app.cmdline, "q");
+        app.cfg.show_cmdline = false;
+        draw_frame(&mut app, &ctx, dialog_key(Key::End));
+        assert_eq!(app.focus, MainFocus::Panel);
+        assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+    }
+
+    #[test]
+    fn command_line_history_keeps_the_draft_and_never_moves_the_panel() {
+        use egui::{Event, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.cmd_history = vec!["echo один".into(), "echo два".into(), "echo три".into()];
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let press = |app: &mut App, key, mods| draw_frame(app, &ctx, modified_key(key, mods));
+        draw_frame(&mut app, &ctx, vec![Event::Text("draft".into())]);
+        for (key, line) in [(Key::ArrowUp, "echo один"), (Key::ArrowUp, "echo два"),
+                            (Key::ArrowDown, "echo один"), (Key::ArrowDown, "draft")] {
+            press(&mut app, key, Modifiers::SHIFT);
+            assert_eq!(app.cmdline, line);
+            assert!(app.popup.is_none());
+            draw_frame(&mut app, &ctx, vec![]);
+            let state = egui::TextEdit::load_state(&ctx, egui::Id::unique("cmdline")).unwrap();
+            let selection = state.cursor.char_range().unwrap().as_sorted_char_range();
+            let end = line.chars().count();
+            assert_eq!(selection.start.0, if line == "draft" { end } else { 0 });
+            assert_eq!(selection.end.0, end);
+        }
+        let check_preview = |app: &mut App, index: usize| {
+            let frame = draw_frame(app, &ctx, vec![]);
+            let id = egui::Id::unique("cmdline-preview");
+            let rect = ctx.read_response(id).unwrap().rect;
+            let line = &app.cfg.cmd_history[index];
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if rect.contains(t.pos) && t.galley.text() == line)));
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            let selection = state.cursor.char_range().unwrap().as_sorted_char_range();
+            assert_eq!(selection.start.0..selection.end.0, 0..line.chars().count());
+            assert!(ctx.memory(|m| m.has_focus(id)));
+        };
+        for key in [Key::ArrowDown, Key::ArrowUp] {
+            press(&mut app, key, ctrl);
+            assert_eq!(app.popup.as_ref().unwrap().sel, 0);
+            check_preview(&mut app, 0);
+            press(&mut app, Key::ArrowDown, ctrl);
+            assert_eq!(app.popup.as_ref().unwrap().sel, 1);
+            check_preview(&mut app, 1);
+            press(&mut app, Key::ArrowUp, ctrl);
+            assert_eq!(app.popup.as_ref().unwrap().sel, 0);
+            check_preview(&mut app, 0);
+            press(&mut app, Key::Escape, Modifiers::NONE);
+            assert!(app.popup.is_none());
+            assert_eq!(app.cmdline, "draft");
+        }
+        press(&mut app, Key::ArrowDown, ctrl);
+        press(&mut app, Key::ArrowDown, ctrl);
+        draw_frame(&mut app, &ctx, vec![Event::Text("new".into())]);
+        assert!(app.popup.is_none());
+        assert_eq!(app.cmdline, "new");
+        press(&mut app, Key::F8, Modifiers::ALT);
+        press(&mut app, Key::ArrowDown, Modifiers::NONE);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.popup.is_none());
+        assert_eq!(app.cmdline, "echo два");
+        draw_frame(&mut app, &ctx, vec![Event::Text("!".into())]);
+        assert_eq!(app.cmdline, "!");
+        for key in [Key::ArrowUp, Key::ArrowDown] {
+            press(&mut app, key, Modifiers::SHIFT);
+            assert_eq!(app.cmdline, "echo один");
+            draw_frame(&mut app, &ctx, vec![Event::Text("новая".into())]);
+            assert_eq!(app.cmdline, "новая");
+            assert!(app.cmd_recall.is_none());
+        }
+        assert_eq!(app.atab().cursor, 0);
+        assert!(!app.atab().entries.iter().any(|e| e.selected));
+        assert_eq!(app.panels[app.active.index()].tabs.len(), 1);
+    }
+
+    #[test]
+    fn command_line_releases_focus_on_file_press_and_keeps_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let id = egui::Id::unique("cmdline");
+        assert!(draw_frame(&mut app, &ctx, vec![]).platform_output.ime.is_none());
+
+        for (side, index) in [(Side::Right, 1), (Side::Right, 2), (Side::Left, 1)] {
+            let frame = draw_frame(&mut app, &ctx, vec![egui::Event::Text("я".into())]);
+            assert!(frame.platform_output.ime.is_some());
+            assert!(ctx.memory(|m| m.has_focus(id)));
+            let list = app.list_rects[side.index()];
+            let pos = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * file_row_height(&app));
+            for pressed in [true, false] {
+                let output = draw_frame(&mut app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+                assert!(output.platform_output.ime.is_none());
+                assert!(!ctx.memory(|m| m.has_focus(id)));
+                assert_eq!(app.focus, MainFocus::Panel);
+                assert_eq!(app.active, side);
+                assert_eq!(app.tab(side).cursor, index, "The file should be current from the button press");
+            }
+        }
+
+        let down = egui::Event::Key { key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let output = draw_frame(&mut app, &ctx, vec![down]);
+        assert!(output.platform_output.ime.is_none());
+        assert_eq!(app.atab().cursor, 2);
+        assert_eq!(app.cmdline, "яяя");
+    }
+
+    #[test]
+    fn command_line_tab_returns_to_source_before_switching_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, Vec::new());
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("draft".into())]);
+
+        for side in [Side::Right, Side::Left, Side::Right] {
+            let events = [true, false].map(|pressed| egui::Event::Key {
+                key: Key::Tab, physical_key: Some(Key::Tab), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            });
+            let frame = draw_frame(&mut app, &ctx, events.into());
+            assert_eq!(app.active, side);
+            assert!(frame.platform_output.ime.is_none());
+            assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+            assert_eq!(app.cmdline, "draft");
+        }
+    }
+
+    #[test]
+    fn command_line_draft_survives_drive_switch_without_stealing_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("drive-target");
+        std::fs::create_dir(&target).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.drives = ['C', 'E'].into_iter().map(|letter| crate::win::DriveInfo { letter, kind: crate::win::DriveKind::Fixed }).collect();
+        for side in [Side::Left, Side::Right] {
+            for letter in ['C', 'E'] {
+                app.panels[side.index()].drive_dirs.insert(letter, target.clone());
+            }
+        }
+
+        draw_frame(&mut app, &ctx, Vec::new());
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("echo".into())]);
+        let press = |key, modifiers| [true, false].into_iter().map(|pressed| egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
+        }).collect();
+        let render = |app: &mut App, events| {
+            let frame = draw_frame(app, &ctx, events);
+            assert!(frame.platform_output.ime.is_none());
+            assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+            frame
+        };
+
+        for (shortcut, side) in [(Key::F1, Side::Left), (Key::F2, Side::Right)] {
+            render(&mut app, press(shortcut, egui::Modifiers::ALT));
+            render(&mut app, Vec::new());
+            let frame = render(&mut app, Vec::new());
+            assert!(matches!(app.popup.as_ref().map(|p| p.placement), Some(PopupPlacement::Drive(s)) if s == side));
+            render(&mut app, vec![egui::Event::Text("ignored while the menu is open".into())]);
+            assert_eq!(app.cmdline, "echo");
+            if side == Side::Left {
+                render(&mut app, press(Key::ArrowDown, egui::Modifiers::NONE));
+                render(&mut app, press(Key::Enter, egui::Modifiers::NONE));
+            } else {
+                let anchor = ctx.read_response(egui::Id::unique(("drivecombo", side.index()))).unwrap();
+                let bounds = ctx.read_response(egui::Popup::default_response_id(&anchor)).unwrap().rect;
+                let (text, _) = painted_text(&frame, bounds).find(|(t, _)| t.galley.text().starts_with("e:")).unwrap();
+                let pos = text.pos + text.galley.size() * 0.5;
+                for pressed in [true, false] {
+                    render(&mut app, pointer_button(pos, pressed, egui::Modifiers::NONE));
+                }
+            }
+            assert!(app.popup.is_none());
+            assert_eq!(app.active, side);
+            assert_eq!(app.atab().loc.fs_path(), Some(target.as_path()));
+            assert_eq!(app.cmdline, "echo");
+            render(&mut app, Vec::new());
+        }
+        render(&mut app, press(Key::F2, egui::Modifiers::ALT));
+        render(&mut app, press(Key::Escape, egui::Modifiers::NONE));
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn brief_view_marks_on_press_and_drags_the_marked_files() {
+        use egui::Modifiers;
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"text").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, Vec::new());
+        let list = app.list_rects[Side::Left.index()];
+        let height = file_row_height(&app);
+        let position = |row| pos2(list.left() + 40.0, list.top() + (row as f32 + 0.5) * height);
+
+        for (row, modifiers, expected) in [(1, Modifiers::CTRL, 1), (3, Modifiers::SHIFT, 3)] {
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, pointer_button(position(row), pressed, modifiers));
+                let tab = app.tab(Side::Left);
+                assert_eq!(tab.cursor, row);
+                assert_eq!(tab.targets().len(), expected);
+                assert!(tab.entries[row].selected);
+            }
+        }
+
+        draw_frame(&mut app, &ctx, pointer_button(position(3), true, Modifiers::NONE));
+        draw_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(position(2))]);
+        assert_eq!(app.drag.as_ref().unwrap().names, ["a.txt", "b.txt", "c.txt"]);
+        draw_frame(&mut app, &ctx, pointer_button(position(1), false, Modifiers::NONE));
+        timed_frame(&mut app, &ctx, 2.0, Vec::new());
+        assert!(app.drag.is_none());
+        assert!(app.rename.is_none());
+        assert_eq!(app.tab(Side::Left).cursor, 3);
+    }
+
+    #[test]
+    fn a_slow_click_on_the_current_filename_starts_inline_rename() {
+        use egui::{Event, Modifiers};
+
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            let dir = tempfile::tempdir().unwrap();
+            let original = dir.path().join("alpha.txt");
+            std::fs::write(&original, b"a").unwrap();
+            let (mut app, ctx) = test_app(dir.path(), view);
+            app.active = Side::Left;
+            let frame = timed_frame(&mut app, &ctx, 0.0, Vec::new());
+            let pos = filename_pos(&app, &frame, Side::Left, "alpha.txt");
+            let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+
+            timed_frame(&mut app, &ctx, 1.0, pointer_button(pos, true, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 1.05, pointer_button(pos, false, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 1.06 + delay, Vec::new());
+            assert_eq!(app.atab().cursor, 1);
+            assert!(app.rename.is_none(), "The first click only selects the file in {view:?}");
+
+            let outside_name = pos + if view == ViewMode::Thumbs { vec2(0.0, -20.0) } else { vec2(48.0, 0.0) };
+            timed_frame(&mut app, &ctx, 2.0 + delay, pointer_button(outside_name, true, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 2.05 + delay, pointer_button(outside_name, false, Modifiers::NONE));
+            timed_frame(&mut app, &ctx, 2.06 + 2.0 * delay, Vec::new());
+            assert!(app.rename.is_none(), "Only the filename should start rename in {view:?}");
+
+            let second_click = 3.0 + 2.0 * delay;
+            timed_frame(&mut app, &ctx, second_click, pointer_button(pos, true, Modifiers::NONE));
+            assert!(app.rename.is_none());
+            timed_frame(&mut app, &ctx, second_click + 0.05, pointer_button(pos, false, Modifiers::NONE));
+            assert!(app.rename.is_none());
+            timed_frame(&mut app, &ctx, second_click + 0.06 + delay, Vec::new());
+            let rename = app.rename.as_ref().unwrap_or_else(|| panic!("Rename should be active in {view:?}"));
+            assert_eq!(rename.original, "alpha.txt");
+            assert_eq!(rename.index, 1);
+
+            let edit_time = second_click + 0.1 + delay;
+            timed_frame(&mut app, &ctx, edit_time, vec![Event::Text("beta".into())]);
+            assert_eq!(app.rename.as_ref().unwrap().text, "beta.txt");
+            let enter = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            timed_frame(&mut app, &ctx, edit_time + 0.05, vec![enter]);
+            assert!(app.rename.is_none());
+            if let Some(job) = app.jobs.first() {
+                wait_for_job(job, |p| p.finished);
+            }
+            assert!(!original.exists());
+            assert_eq!(std::fs::read(dir.path().join("beta.txt")).unwrap(), b"a");
+        }
+    }
+
+    #[test]
+    fn inline_rename_keeps_the_filename_vertically_aligned() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "alpha.txt";
+        std::fs::write(dir.path().join(name), b"a").unwrap();
+
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            for scale in [1.0, 1.5] {
+                let (mut app, ctx) = test_app(dir.path(), view);
+                app.active = Side::Left;
+                app.atab_mut().set_cursor(1);
+                let render = |app: &mut App| {
+                    let mut input = egui::RawInput::default();
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                    render_frame(app, &ctx, input)
+                };
+
+                let frame = render(&mut app);
+                let label = filename_pos(&app, &frame, Side::Left, name);
+                app.start_mouse_rename();
+                assert!(app.rename.is_some());
+                let frame = render(&mut app);
+                let editor = filename_pos(&app, &frame, Side::Left, name);
+                let offset = (editor.y - label.y) * frame.pixels_per_point;
+                assert!(offset.abs() <= 1.0, "Rename text moved {offset:.2} px in {view:?} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn file_list_opens_a_folder_on_double_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        let frame = timed_frame(&mut app, &ctx, 0.0, Vec::new());
+        let pos = filename_pos(&app, &frame, Side::Right, "[folder]");
+        let mut first_click = pointer_button(pos, true, egui::Modifiers::NONE);
+        first_click.extend(pointer_button(pos, false, egui::Modifiers::NONE));
+        timed_frame(&mut app, &ctx, 1.0, first_click.clone());
+        assert_eq!(app.atab().cursor, 1);
+        assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
+
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        timed_frame(&mut app, &ctx, 2.0 + delay, first_click);
+        assert!(app.mouse_rename.is_some(), "The first click of the double-click should queue rename");
+        timed_frame(&mut app, &ctx, 2.0 + delay * 1.25, pointer_button(pos, true, egui::Modifiers::NONE));
+        assert_eq!(app.atab().loc.fs_path(), Some(dir.path()));
+        timed_frame(&mut app, &ctx, 2.0 + delay * 1.5, pointer_button(pos, false, egui::Modifiers::NONE));
+        assert_eq!(app.atab().loc.fs_path(), Some(folder.as_path()));
+        timed_frame(&mut app, &ctx, 2.0 + delay * 3.0, Vec::new());
+        assert!(app.rename.is_none());
+    }
+
+    #[test]
+    fn shift_right_click_requests_extended_menu_in_both_mouse_modes() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+        std::fs::write(dir.path().join("beta.txt"), b"b").unwrap();
+        for right_button_select in [true, false] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            app.cfg.right_button_select = right_button_select;
+            let tab = app.tab_mut(Side::Right);
+            let alpha = tab.index_of("alpha.txt").unwrap();
+            let beta = tab.index_of("beta.txt").unwrap();
+            tab.set_cursor(alpha);
+            tab.anchor = Some(alpha);
+            tab.entries[alpha].selected = true;
+            let frame = draw_frame(&mut app, &ctx, vec![]);
+            let pos = filename_pos(&app, &frame, Side::Right, "beta.txt");
+            for pressed in [true, false] {
+                let events = vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::SHIFT,
+                }, Event::ModifiersChanged(Modifiers::NONE)];
+                ctx.run_ui(RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 500.0))), ..Default::default() },
+                    |ui| draw(&mut app, ui)).textures_delta.clear();
+                if pressed {
+                    assert!(app.pending.is_empty());
+                }
+            }
+            assert_eq!(app.pending, [Cmd::PointerContextMenu { at: pos, background: false, extended: true }]);
+            let tab = app.tab(Side::Right);
+            assert_eq!(tab.cursor, beta);
+            assert_eq!(tab.targets(), [alpha]);
+            assert!(app.right_sel.is_none());
+        }
+    }
+
+    #[test]
+    fn shell_menu_follows_the_pointer_or_the_visible_cursor_cell() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..28 {
+            std::fs::write(dir.path().join(format!("{i:02}.txt")), b"x").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        app.hwnd = None;
+        let loc = Location::Shell { title: "Test".into(), name: dir.path().to_string_lossy().into_owned(), parent: None };
+        let (entries, _) = crate::panel::read_shell(&loc, Default::default()).unwrap();
+        app.atab_mut().loc = loc;
+        app.atab_mut().entries = entries;
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            app.atab_mut().view = view;
+            app.atab_mut().set_cursor(20);
+            draw_frame(&mut app, &ctx, vec![]);
+            let cell = app.cursor_rects[Side::Left.index()].unwrap();
+            assert!(cell.is_positive());
+            app.exec(&ctx, Cmd::ContextMenu { extended: false });
+            let menu = app.popup.take().unwrap();
+            assert!(matches!(menu.placement, PopupPlacement::Point(p) if cell.contains(p) && p.y == cell.bottom()));
+            assert_eq!(menu.items[0].cmd, Some(Cmd::Open));
+            let at = cell.center();
+            for background in [false, true] {
+                app.exec(&ctx, Cmd::PointerContextMenu { at, background, extended: false });
+                let menu = app.popup.take().unwrap();
+                assert!(matches!(menu.placement, PopupPlacement::Point(p) if p == at));
+                assert_eq!(menu.items[0].cmd, Some(if background { Cmd::Reread } else { Cmd::Open }));
+            }
+        }
+    }
+
+    #[test]
+    fn right_click_opens_the_context_menu_instead_of_a_pending_rename() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.right_button_select = false;
+        app.tab_mut(Side::Right).set_cursor(1);
+        let frame = timed_frame(&mut app, &ctx, 0.0, Vec::new());
+        let pos = filename_pos(&app, &frame, Side::Right, "alpha.txt");
+        timed_frame(&mut app, &ctx, 1.0, pointer_button(pos, true, Modifiers::NONE));
+        timed_frame(&mut app, &ctx, 1.05, pointer_button(pos, false, Modifiers::NONE));
+        assert!(app.mouse_rename.is_some());
+
+        let delay = ctx.options(|o| o.input_options.max_double_click_delay);
+        for (pressed, time) in [(true, 1.05 + delay / 3.0), (false, 1.05 + 2.0 * delay / 3.0)] {
+            let event = Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+            timed_frame(&mut app, &ctx, time, vec![event]);
+        }
+        timed_frame(&mut app, &ctx, 1.06 + delay, Vec::new());
+        assert!(app.popup.is_some());
+        assert!(app.rename.is_none());
+        assert!(app.mouse_rename.is_none());
+    }
+
+    #[test]
+    fn divider_menu_applies_and_saves_split_and_updates_vertical_bar_action() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.show_middle_bar = false;
+        let open_menu = |app: &mut App| {
+            draw_frame(app, &ctx, vec![]);
+            let [left, right] = app.panel_rects;
+            let pos = pos2((left.right() + right.left()) * 0.5, left.bottom() - 24.0);
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+
+        open_menu(&mut app);
+        let popup = app.popup.as_ref().unwrap();
+        let labels: Vec<_> = popup.items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["20/80", "30/70", "40/60", "50/50", "60/40", "70/30", "80/20", "",
+            "Change vertical button bar...", "Show vertical button bar"]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        draw_frame(&mut app, &ctx, vec![]);
+        let [left, right] = app.panel_rects;
+        assert!((left.width() - 0.2 * (left.width() + right.width())).abs() <= 0.5);
+        assert_eq!(crate::config::Config::load(app.cfg.file.clone()).divider, 0.2);
+
+        open_menu(&mut app);
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowUp));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.cfg.show_middle_bar);
+        open_menu(&mut app);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.items[6].label, "80/20");
+        assert_eq!(popup.items.last().unwrap().label, "Hide vertical button bar");
+    }
+
+    #[test]
+    fn hovering_disabled_tab_commands_never_highlights_or_activates_another_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let side = app.active;
+        app.exec(&ctx, Cmd::NewTab);
+        app.go(side, Location::fs(&child), None);
+        draw_frame(&mut app, &ctx, vec![]);
+        app.open_tab_menu(side, 1, pos2(100.0, 100.0));
+        draw_frame(&mut app, &ctx, vec![]);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let menu = ctx.read_response(egui::Id::unique("mc-popup")).unwrap().rect;
+        let color = app.pal.cursor_fill;
+        let check = |frame: egui::FullOutput, target: Option<Pos2>| {
+            let rows: Vec<_> = frame.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == color && menu.contains_rect(r.rect) => Some(r.rect),
+                _ => None,
+            }).collect();
+            assert_eq!(rows.len(), usize::from(target.is_some()), "Unexpected highlights: {rows:?}, target {target:?}");
+            if let Some(pos) = target {
+                assert!(rows[0].contains(pos));
+            }
+        };
+        let first = dialog_label(&frame, "Duplicate this tab");
+        let disabled = dialog_label(&frame, "Close duplicate tabs");
+        let last = dialog_label(&frame, "Show list of all tabs");
+        let hover = |app: &mut App, pos| draw_frame(app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        check(hover(&mut app, first), Some(first));
+        check(hover(&mut app, last), Some(last));
+        for dx in [0.0, 4.0, 8.0, 0.0] {
+            check(hover(&mut app, disabled + vec2(dx, 0.0)), None);
+            check(draw_frame(&mut app, &ctx, vec![]), None);
+        }
+        for pressed in [true, false] {
+            check(draw_frame(&mut app, &ctx, pointer_button(disabled, pressed, egui::Modifiers::NONE)), None);
+        }
+        check(draw_frame(&mut app, &ctx, dialog_key(Key::Enter)), None);
+        assert_eq!(app.panels[side.index()].tabs.len(), 2);
+        assert!(app.popup.is_some());
+        check(draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown)), Some(last));
+    }
+
+    #[test]
+    fn tab_menu_targets_the_clicked_tab_and_keeps_background_duplicates_inactive() {
+        use egui::{Event, Modifiers, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("child");
+        std::fs::create_dir(&sub).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = Side::Left;
+        app.active = side;
+        app.exec(&ctx, Cmd::NewTab);
+        app.go(side, Location::fs(&sub), None);
+        app.exec(&ctx, Cmd::PrevTab);
+        app.active = Side::Right;
+        let click_tab = |app: &mut App| {
+            draw_frame(app, &ctx, vec![]);
+            let pos = ctx.read_response(egui::Id::unique(("tab", side.index(), 1_usize))).unwrap().rect.center();
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        click_tab(&mut app);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.items[0].detail, "Ctrl+Shift+T");
+        assert_eq!(popup.items.iter().filter(|i| !i.label.is_empty()).count(), 8);
+        assert!(popup.items.iter().find(|i| i.label == "Close duplicate tabs").unwrap().cmd.is_none());
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        let panel = &app.panels[side.index()];
+        assert_eq!(panel.active, 0);
+        assert_eq!(panel.tabs.len(), 3);
+        assert_eq!(panel.tabs[2].loc, Location::fs(&sub));
+        assert_ne!(panel.tabs[1].id, panel.tabs[2].id);
+        assert_eq!(app.active, Side::Right);
+        click_tab(&mut app);
+        assert!(app.popup.as_ref().unwrap().items.iter().any(|i| matches!(i.cmd, Some(Cmd::TabAt(_, _, TabAction::CloseDuplicates)))));
+        for _ in 0..3 {
+            draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+        }
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(&sub));
+        assert_eq!(app.panels[Side::Right.index()].tabs.len(), 2);
+        assert_eq!(app.tab(side).loc, Location::fs(dir.path()));
+    }
+
+    #[test]
+    fn tab_shortcuts_and_bulk_closing_preserve_the_target_and_locked_tabs() {
+        use egui::Modifiers;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        let side = app.active;
+        let original = app.atab().id;
+        let press = |app: &mut App, key| {
+            draw_frame(app, &ctx, modified_key(key, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT));
+        };
+        press(&mut app, Key::T);
+        press(&mut app, Key::T);
+        assert_eq!(app.atab().id, original);
+        let panel = &app.panels[side.index()];
+        let keep = panel.tabs[1].id;
+        let locked = panel.tabs[2].id;
+        app.exec(&ctx, Cmd::TabAt(side, locked, TabAction::ToggleLock));
+        app.exec(&ctx, Cmd::TabAt(side, keep, TabAction::CloseDuplicates));
+        assert_eq!(app.atab().id, keep);
+        press(&mut app, Key::T);
+        press(&mut app, Key::W);
+        assert_eq!(app.panels[side.index()].tabs.len(), 2);
+        press(&mut app, Key::A);
+        assert_eq!(app.popup.as_ref().unwrap().items.len(), 2);
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().id, locked);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::Close));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Confirm { .. })));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert_eq!(app.atab().id, locked);
+        app.exec(&ctx, Cmd::TabAt(side, keep, TabAction::Close));
+        assert_eq!(app.atab().id, locked);
+        assert_eq!(app.panels[side.index()].active, 0);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(ctx.read_response(egui::Id::unique(("tab", side.index(), 0_usize))).is_some());
+    }
+
+    #[test]
+    fn rename_tab_changes_only_its_caption_and_locks_the_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::Rename));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("Проекты".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().caption(), "Проекты");
+        app.go(app.active, Location::fs(&child), None);
+        let panel = &app.panels[app.active.index()];
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(panel.tabs[0].loc, Location::fs(dir.path()));
+        assert_eq!(panel.tab().loc, Location::fs(&child));
+        app.save_config();
+        let cfg = crate::config::Config::load(dir.path().join("mcommander.ini"));
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let saved = App::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), cfg, opts);
+        let restored = &saved.panels[app.active.index()].tabs[0];
+        assert_eq!(restored.loc, Location::fs(dir.path()));
+        assert_eq!(restored.caption(), "Проекты");
+        app.exec(&ctx, Cmd::PrevTab);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::ToggleLock));
+        assert_eq!(app.atab().caption(), app.atab().loc.caption());
+    }
+
+    #[test]
+    fn panel_header_menu_switches_only_the_clicked_panels_view() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.tab_mut(Side::Right).view = ViewMode::Brief;
+        app.active = Side::Right;
+        draw_frame(&mut app, &ctx, vec![]);
+        let sort = app.tab(Side::Left).sort;
+        let right_click = |app: &mut App, pos| {
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        let header_at = |app: &App| app.list_rects[Side::Left.index()].left_top() + vec2(25.0, -COLHDR_H * 0.5);
+        let choose_next = |app: &mut App| {
+            draw_frame(app, &ctx, dialog_key(Key::ArrowDown));
+            draw_frame(app, &ctx, dialog_key(Key::Enter));
+            assert!(app.popup.is_none());
+            draw_frame(app, &ctx, vec![]);
+        };
+
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, 0);
+        assert_eq!(popup.items.iter().map(|item| item.detail.as_str()).collect::<Vec<_>>(), ["Ctrl+F1", "Ctrl+F2", "Ctrl+Shift+F1"]);
+        assert_eq!(popup.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Brief", "Full", "Thumbnail View"]);
+        assert!(popup.items[0].checked);
+        assert!(!popup.items[1].checked && !popup.items[2].checked);
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.tab(Side::Left).sort, sort);
+        choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Full);
+
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, 1);
+        assert!(popup.items[1].checked);
+        choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Thumbs);
+
+        let at = header_at(&app);
+        right_click(&mut app, at);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.sel, 2);
+        assert!(popup.items[2].checked);
+        choose_next(&mut app);
+        assert_eq!(app.tab(Side::Left).view, ViewMode::Brief);
+        assert_eq!(app.tab(Side::Right).view, ViewMode::Brief);
+    }
+
+    #[test]
+    fn brief_view_sorts_by_clicking_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.zip"), b"a").unwrap();
+        std::fs::write(dir.path().join("z.txt"), b"text").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, Vec::new());
+
+        let list = app.list_rects[Side::Left.index()];
+        let header = Rect::from_min_max(pos2(list.left(), list.top() - COLHDR_H), list.right_top());
+        let click_header = |app: &mut App, column: usize| {
+            let pos = pos2(header.left() + header.width() * (column as f32 + 0.5) / 4.0, header.center().y);
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+        };
+        let assert_arrow = |app: &mut App, title: &str, descending| {
+            let frame = draw_frame(app, &ctx, Vec::new());
+            let (label, clip) = painted_text(&frame, header).find(|(text, _)| text.galley.text() == title).unwrap();
+            let head = frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::Shape::Path(path) if clipped.clip_rect == clip && path.closed && path.fill == app.pal.text => {
+                    Some(path.points.as_slice())
+                }
+                _ => None,
+            }).unwrap();
+            let [tip, right, left] = head else { panic!("Expected an arrowhead") };
+            assert_eq!(tip.y > right.y, descending);
+            assert!(head.iter().all(|p| clip.contains(*p) && p.x < label.pos.x));
+            assert!(right.x - left.x >= 8.0);
+        };
+        let initial_right_sort = app.tab(Side::Right).sort;
+        click_header(&mut app, 1);
+        assert_eq!(app.tab(Side::Left).sort.column, SortColumn::Ext);
+        assert_eq!(app.active, Side::Left);
+        assert_eq!(app.tab(Side::Right).sort, initial_right_sort);
+        assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
+        assert_arrow(&mut app, "Ext", false);
+
+        click_header(&mut app, 1);
+        assert!(app.tab(Side::Left).sort.reverse);
+        assert_eq!(app.tab(Side::Left).entries[1].name, "a.zip");
+        assert_arrow(&mut app, "Ext", true);
+
+        for (index, column) in [(0, SortColumn::Name), (3, SortColumn::Date), (2, SortColumn::Size)] {
+            click_header(&mut app, index);
+            assert_eq!(app.tab(Side::Left).sort.column, column);
+            assert!(!app.tab(Side::Left).sort.reverse);
+        }
+        assert_eq!(app.tab(Side::Left).entries[1].name, "z.txt");
+        app.exec(&ctx, Cmd::Full);
+        assert_eq!(app.tab(Side::Left).sort.column, SortColumn::Size);
+        app.cfg.columns[1] = 20.0;
+        for theme in [crate::config::ThemeMode::Light, crate::config::ThemeMode::Dark] {
+            app.cfg.theme = theme;
+            assert_arrow(&mut app, "Size", true);
+        }
+    }
+
+    #[test]
+    fn brief_status_shows_the_cursor_entry_until_files_are_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), vec![0; 12_345]).unwrap();
+        std::fs::write(dir.path().join("beta.bin"), [0; 64]).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        let index = app.atab().index_of("alpha.txt").unwrap();
+        app.atab_mut().set_cursor(index);
+        let status_text = |app: &App, frame: &egui::FullOutput| {
+            let list = app.list_rects[Side::Left.index()];
+            let footer = Rect::from_min_size(list.left_bottom() + vec2(0.0, 2.0), vec2(list.width(), STATUS_H));
+            painted_text(frame, footer).map(|(shape, _)| shape.galley.text().to_owned()).collect::<Vec<_>>()
+        };
+
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let alpha = app.atab().cursor_entry().unwrap();
+        let date = format::datetime(alpha.modified.unwrap());
+        assert_eq!(status_text(&app, &frame), ["alpha".to_owned(), format!("txt   12 345   {date}   {}", alpha.attr_text())]);
+
+        draw_frame(&mut app, &ctx, vec![egui::Event::Key {
+            key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "beta.bin");
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        let texts = status_text(&app, &frame);
+        assert_eq!(texts[0], "beta");
+        assert!(texts[1].starts_with("bin   64   "));
+
+        app.atab_mut().toggle(index);
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(status_text(&app, &frame)[0].contains("1 / 2 file(s)"));
+
+        app.atab_mut().toggle(index);
+        app.atab_mut().view = ViewMode::Full;
+        let frame = draw_frame(&mut app, &ctx, vec![]);
+        assert!(status_text(&app, &frame)[0].contains("0 / 2 file(s)"));
+    }
+
+    #[test]
+    fn brief_view_fits_long_names_and_elides_in_a_narrow_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = "Зарубежные хиты по-новому - сборник за 2024 год [03-06]";
+        let file = "2024 - концертные записи и дополнительные материалы - выпуск 07-10.flac";
+        std::fs::create_dir(dir.path().join(folder)).unwrap();
+        std::fs::write(dir.path().join(file), b"audio").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let folder_label = format!("[{folder}]");
+        let labels = [folder_label.as_str(), file];
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(480.0, 500.0));
+        let wide = Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 500.0));
+        let draw_at = |app: &mut App, screen, events, time| {
+            render_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), events, time, ..Default::default() })
+        };
+
+        for (screen, elided) in [(narrow, true), (wide, false), (narrow, true), (wide, false)] {
+            let frame = draw_at(&mut app, screen, Vec::new(), None);
+            let list = app.list_rects[Side::Left.index()];
+            for label in labels {
+                let (text, clip) = painted_text(&frame, list)
+                    .find(|(text, _)| text.galley.text() == label)
+                    .expect("The file name should be drawn in the brief panel");
+                assert_eq!(text.galley.elided, elided, "{label} at window width {}", screen.width());
+                assert!(text.pos.x + text.galley.size().x <= clip.right() + 1.0, "{label} exceeds the visible column");
+            }
+        }
+
+        let frame = draw_at(&mut app, narrow, Vec::new(), None);
+        let list = app.list_rects[Side::Left.index()];
+        let (_, file_rect) = painted_text(&frame, list).find(|(text, _)| text.galley.text() == file).unwrap();
+        draw_at(&mut app, narrow, vec![egui::Event::PointerMoved(file_rect.center())], Some(1.0));
+        draw_at(&mut app, narrow, Vec::new(), Some(2.0));
+        let frame = draw_at(&mut app, narrow, Vec::new(), Some(3.0));
+        assert!(painted_text(&frame, narrow).any(|(text, clip)| {
+            text.galley.text() == file && !text.galley.elided && text.pos.x + text.galley.size().x <= clip.right() + 1.0
+        }), "The tooltip should display the full file name");
+    }
 
     fn shown(parts: &[(String, Option<String>)]) -> String {
         parts.iter().map(|(s, _)| s.as_str()).collect()

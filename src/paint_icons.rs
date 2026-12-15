@@ -32,10 +32,12 @@ pub enum Icon {
     Hotlist,
     Network,
     ParentDir,
+    SortArrow { descending: bool },
     Folder,
     File,
     Tree,
     Gear,
+    ChevronDown,
     /// A button without a picture of its own.
     Command,
     /// A button that opens another bar as a menu.
@@ -93,6 +95,12 @@ fn arrow(pt: &Painter, g: &G, from: (f32, f32), to: (f32, f32), c: Color32, w: f
     let base = b - dir * head;
     pt.line_segment([a, base], Stroke::new(w * g.k, c));
     pt.add(Shape::convex_polygon(vec![b, base + n * head * 0.75, base - n * head * 0.75], c, Stroke::NONE));
+}
+
+fn vertical_arrow(pt: &Painter, g: &G, descending: bool, color: Color32) {
+    let y = |value| if descending { 16.0 - value } else { value };
+    pt.add(Shape::convex_polygon(vec![g.p(8.0, y(1.5)), g.p(14.0, y(8.0)), g.p(2.0, y(8.0))], color, Stroke::NONE));
+    pt.rect_filled(Rect::from_two_pos(g.p(5.5, y(7.5)), g.p(10.5, y(14.5))), 0.0, color);
 }
 
 /// Paints `icon` into `rect` (square). `fg` is the theme's text colour,
@@ -304,11 +312,8 @@ pub fn paint(pt: &Painter, rect: Rect, icon: Icon, fg: Color32) {
             pt.line_segment([g.p(7.5, 11.5), g.p(15.5, 11.5)], g.s(0.6, Color32::WHITE));
             pt.line_segment([g.p(11.5, 7.5), g.p(11.5, 15.5)], g.s(0.6, Color32::WHITE));
         }
-        Icon::ParentDir => {
-            let c = Color32::from_rgb(0x90, 0x9A, 0xA8);
-            pt.add(Shape::convex_polygon(vec![g.p(8.0, 1.5), g.p(14.0, 8.0), g.p(2.0, 8.0)], c, Stroke::NONE));
-            pt.rect_filled(g.rect(5.5, 7.5, 10.5, 14.5), 0.0, c);
-        }
+        Icon::ParentDir => vertical_arrow(pt, &g, false, Color32::from_rgb(0x90, 0x9A, 0xA8)),
+        Icon::SortArrow { descending } => vertical_arrow(pt, &g, descending, fg),
         Icon::Folder => folder(pt, &g, 0.5, 1.5, 15.0, 13.0),
         Icon::File => page(pt, &g, 2.5, 0.5, 11.0, 15.0, paper, GREY),
         Icon::Tree => {
@@ -332,6 +337,10 @@ pub fn paint(pt: &Painter, rect: Rect, icon: Icon, fg: Color32) {
             pt.add(Shape::convex_polygon(teeth, GREY, Stroke::NONE).into_concave_fix());
             pt.circle_filled(c, 4.6 * g.k, Color32::from_rgb(0x9A, 0x9A, 0x9A));
             pt.circle_filled(c, 2.0 * g.k, paper);
+        }
+        Icon::ChevronDown => {
+            let points = vec![g.p(4.0, 6.0), g.p(8.0, 10.0), g.p(12.0, 6.0)];
+            pt.add(Shape::line(points, g.s(1.6, fg)));
         }
         Icon::Command => {
             pt.rect(g.rect(1.5, 3.0, 14.5, 13.0), 2.0 * g.k, LIGHT_BLUE.gamma_multiply(0.35), g.s(1.0, BLUE), StrokeKind::Inside);

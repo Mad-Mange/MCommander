@@ -56,6 +56,7 @@ pub enum ViewMode {
 #[derive(Clone, Debug)]
 pub struct PanelConfig {
     pub tabs: Vec<String>,
+    pub locked_tabs: std::collections::HashMap<usize, String>,
     pub active_tab: usize,
     pub sort: SortSpec,
     pub view: ViewMode,
@@ -63,7 +64,7 @@ pub struct PanelConfig {
 
 impl PanelConfig {
     fn new(path: String) -> Self {
-        PanelConfig { tabs: vec![path], active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
+        PanelConfig { tabs: vec![path], locked_tabs: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
     }
 }
 
@@ -89,6 +90,7 @@ pub struct Config {
     /// Accept quick search text that matches nothing (TC's QuickSearchAllowNoMatch).
     pub quick_search_allow_no_match: bool,
     pub show_hidden: bool,
+    pub show_system: bool,
     pub dir_brackets: bool,
     pub use_recycle_bin: bool,
     pub confirm_delete: bool,
@@ -101,6 +103,7 @@ pub struct Config {
     pub popup_delay_ms: u32,
     pub editor: String,
     pub terminal: String,
+    pub font_family: String,
     pub font_size: f32,
     pub show_toolbar: bool,
     pub show_drive_buttons: bool,
@@ -127,6 +130,7 @@ pub struct Config {
     pub cmd_history: Vec<String>,
     pub select_history: Vec<String>,
     pub search_history: Vec<String>,
+    pub search_presets: Vec<crate::search::Preset>,
     pub imported_from: Option<String>,
     /// Saved FTP/SFTP connections.
     pub sites: Vec<crate::remote::sites::Site>,
@@ -148,16 +152,18 @@ impl Default for Config {
             quick_search_exact_end: false,
             quick_search_allow_no_match: false,
             show_hidden: false,
+            show_system: false,
             dir_brackets: true,
             use_recycle_bin: true,
             confirm_delete: true,
             space_calculates_dirs: true,
-            num_plus_selects_dirs: false,
+            num_plus_selects_dirs: true,
             right_button_select: true,
             popup_delay_ms: 500,
             editor: "notepad.exe".into(),
             terminal: "cmd.exe".into(),
-            font_size: 12.5,
+            font_family: crate::fonts::DEFAULT_UI_FONT.into(),
+            font_size: 12.0,
             show_toolbar: true,
             show_drive_buttons: true,
             show_middle_bar: true,
@@ -178,18 +184,12 @@ impl Default for Config {
             cmd_history: Vec::new(),
             select_history: vec!["*.*".into()],
             search_history: Vec::new(),
+            search_presets: Vec::new(),
             imported_from: None,
             sites: Vec::new(),
             ftp_history: Vec::new(),
         }
     }
-}
-
-/// Size of the virtual desktop, as Total Commander keys its window positions.
-fn screen_size() -> Option<(i64, i64)> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
-    let (w, h) = unsafe { (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)) };
-    (w > 0 && h > 0).then_some((w as i64, h as i64))
 }
 
 pub fn default_config_path() -> PathBuf {
@@ -230,11 +230,12 @@ impl Config {
         if let Ok(ini) = Ini::load(&file) {
             let mut c = Config::from_ini(&ini);
             c.file = file;
+            c.repair_tc_search_history(windows::Win32::Globalization::CP_ACP);
             return c;
         }
         let mut c = Config { file, ..Config::default() };
         if let Some(tc) = find_tc_ini() {
-            if let Ok(ini) = Ini::load(&tc) {
+            if let Ok(ini) = Ini::load_tc(&tc) {
                 c.import_tc(&ini);
                 c.imported_from = Some(tc.to_string_lossy().into_owned());
             }
@@ -267,6 +268,7 @@ impl Config {
             }
             let active_tab = (ini.get_i64(sec, "activetab").unwrap_or(0).max(0) as usize).min(tabs.len() - 1);
             PanelConfig {
+                locked_tabs: (0..tabs.len()).filter_map(|i| ini.get(sec, &format!("locked{i}")).map(|name| (i, name.to_owned()))).collect(),
                 tabs,
                 active_tab,
                 sort: ini.get(sec, "sort").map(sort_from_ini).unwrap_or_default(),
@@ -300,14 +302,22 @@ impl Config {
             })
             .unwrap_or(d.columns);
         let window = ini.get("Layout", "window").and_then(|v| {
-            let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            (n.len() == 4 && n[2] > 200.0 && n[3] > 150.0).then(|| [n[0], n[1], n[2], n[3]])
+            let mut fields = v.split(',');
+            let mut window = [0.0_f32; 4];
+            for value in &mut window {
+                *value = fields.next()?.trim().parse().ok()?;
+            }
+            let [_, _, width, height] = window;
+            (fields.next().is_none() && window.iter().all(|n| n.is_finite()) && width > 200.0 && height > 150.0)
+                .then_some(window)
         });
         Config {
             file: d.file.clone(),
             theme,
             quick_search: QuickSearchMode::from_i64(ini.get_i64("Configuration", "QuickSearch").unwrap_or(0)),
             show_hidden: b("ShowHidden", d.show_hidden),
+            // Older MCommander versions used ShowHidden for both attributes.
+            show_system: b("ShowSystem", b("ShowHidden", d.show_system)),
             dir_brackets: b("DirBrackets", d.dir_brackets),
             filter_while_searching: b("FilterWhileSearching", d.filter_while_searching),
             quick_search_beginning: b("QuickSearchMatchBeginning", d.quick_search_beginning),
@@ -321,6 +331,7 @@ impl Config {
             popup_delay_ms: ini.get_i64("Configuration", "PopupDelay").map_or(d.popup_delay_ms, |v| v.clamp(100, 3000) as u32),
             editor: s("Editor", &d.editor),
             terminal: s("Terminal", &d.terminal),
+            font_family: ini.get("Configuration", "FontFamily").filter(|name| !name.is_empty()).unwrap_or(&d.font_family).to_string(),
             font_size: ini
                 .get("Configuration", "FontSize")
                 .and_then(|v| v.parse().ok())
@@ -357,6 +368,7 @@ impl Config {
                 if l.is_empty() { d.select_history.clone() } else { l }
             },
             search_history: list("SearchHistory"),
+            search_presets: crate::search::Preset::read(ini),
             imported_from: ini.get("Configuration", "ImportedFrom").map(str::to_string),
             sites: crate::remote::sites::from_ini(ini),
             ftp_history: list("FtpHistory"),
@@ -374,6 +386,7 @@ impl Config {
         ini.set(c, "QuickSearch", self.quick_search as i32);
         let flags = [
             ("ShowHidden", self.show_hidden),
+            ("ShowSystem", self.show_system),
             ("DirBrackets", self.dir_brackets),
             ("FilterWhileSearching", self.filter_while_searching),
             ("QuickSearchMatchBeginning", self.quick_search_beginning),
@@ -398,6 +411,7 @@ impl Config {
         ini.set(c, "PopupDelay", self.popup_delay_ms);
         ini.set(c, "Editor", &self.editor);
         ini.set(c, "Terminal", &self.terminal);
+        ini.set(c, "FontFamily", &self.font_family);
         ini.set(c, "FontSize", self.font_size);
         if let Some(src) = &self.imported_from {
             ini.set(c, "ImportedFrom", src);
@@ -415,6 +429,9 @@ impl Config {
         for (sec, p) in [("Left", &self.left), ("Right", &self.right)] {
             for (i, t) in p.tabs.iter().enumerate() {
                 ini.set(sec, &format!("tab{i}"), t);
+                if let Some(name) = p.locked_tabs.get(&i) {
+                    ini.set(sec, &format!("locked{i}"), name);
+                }
             }
             ini.set(sec, "activetab", p.active_tab);
             ini.set(sec, "sort", sort_to_ini(p.sort));
@@ -438,6 +455,9 @@ impl Config {
                 ini.set(sec, &i.to_string(), v);
             }
         }
+        for (i, preset) in self.search_presets.iter().enumerate() {
+            preset.write(&mut ini, i);
+        }
         crate::remote::sites::to_ini(&mut ini, &self.sites);
         ini
     }
@@ -446,9 +466,36 @@ impl Config {
         self.to_ini().save(&self.file)
     }
 
+    /// Repairs only queries that match the old decoding of the original import.
+    fn repair_tc_search_history(&mut self, code_page: u32) {
+        let Some(source) = &self.imported_from else { return };
+        if self.search_history.iter().all(|query| query.is_ascii()) {
+            return;
+        }
+        let Ok(bytes) = std::fs::read(source) else { return };
+        let legacy = crate::ini::decode_text(&bytes);
+        let corrected = crate::ini::decode_tc_text(&bytes, code_page);
+        if legacy == corrected {
+            return;
+        }
+        let legacy = Ini::parse(&legacy);
+        let corrected = Ini::parse(&corrected);
+        let (Some(legacy), Some(corrected)) = (legacy.section("SearchName"), corrected.section("SearchName")) else { return };
+        for query in &mut self.search_history {
+            if corrected.entries.iter().any(|(_, value)| value == query) {
+                continue;
+            }
+            if let Some((key, _)) = legacy.entries.iter().find(|(_, value)| value == query)
+                && let Some(value) = corrected.get(key)
+                && value != query
+            {
+                *query = value.to_owned();
+            }
+        }
+    }
+
     /// Imports the parts of a `wincmd.ini` that map onto MCommander settings.
     pub fn import_tc(&mut self, ini: &Ini) {
-        self.import_tc_window(ini, screen_size());
         let cfg = "Configuration";
         if let Some(v) = ini.get_i64(cfg, "AltSearch") {
             self.quick_search = QuickSearchMode::from_i64(v);
@@ -474,10 +521,14 @@ impl Config {
             };
         }
         if let Some(v) = ini.get_i64(cfg, "ShowHiddenSystem") {
-            self.show_hidden = v != 0;
+            self.show_hidden = matches!(v, 1 | 2);
+            self.show_system = matches!(v, 1 | 3);
         }
         if let Some(v) = ini.get_i64(cfg, "DirBrackets") {
             self.dir_brackets = v & 1 == 1;
+        }
+        if let Some(v) = ini.get_i64(cfg, "MarkDirectories") {
+            self.num_plus_selects_dirs = v != 0;
         }
         // TC's default is the right button; the key is only written when changed.
         self.right_button_select = ini.get_i64(cfg, "UseRightButton").is_none_or(|v| v != 0);
@@ -513,6 +564,7 @@ impl Config {
             if !tabs.is_empty() {
                 target.active_tab = active.min(tabs.len() - 1);
                 target.tabs = tabs;
+                target.locked_tabs.clear();
             }
             let col = match ini.get_i64(sec, "sortorder").unwrap_or(0) {
                 1 => SortColumn::Ext,
@@ -547,35 +599,6 @@ impl Config {
                 self.search_history = list;
             }
         }
-    }
-
-    /// TC stores the window position per desktop resolution in sections named
-    /// like `[5120x1440 (8x16)]`; prefer the one matching the current screen.
-    fn import_tc_window(&mut self, ini: &Ini, screen: Option<(i64, i64)>) {
-        let parse = |name: &str| -> Option<(i64, i64)> {
-            let res = name.split_whitespace().next()?;
-            let (w, h) = res.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?))
-        };
-        let candidates: Vec<_> = ini
-            .sections
-            .iter()
-            .filter(|s| parse(&s.name).is_some() && s.get("dx").is_some() && s.get("dy").is_some())
-            .collect();
-        let Some(sec) = candidates
-            .iter()
-            .find(|s| screen.is_some() && parse(&s.name) == screen)
-            .or(candidates.first())
-        else {
-            return;
-        };
-        let num = |k: &str| sec.get(k).and_then(|v| v.trim().parse::<f32>().ok());
-        if let (Some(x), Some(y), Some(w), Some(h)) = (num("x"), num("y"), num("dx"), num("dy")) {
-            if w > 200.0 && h > 150.0 {
-                self.window = Some([x, y, w, h]);
-            }
-        }
-        self.maximized = sec.get("maximized").is_some_and(|v| v.trim() == "1");
     }
 
     pub fn push_history(list: &mut Vec<String>, value: &str) {
@@ -618,6 +641,18 @@ path=c:\Users\me\Downloads\
 ";
 
     #[test]
+    fn file_visibility_migrates_legacy_ini_and_round_trips_both_options() {
+        let legacy = Config::from_ini(&Ini::parse("[Configuration]\nShowHidden=1\n"));
+        assert!(legacy.show_hidden && legacy.show_system);
+        for (value, hidden, system) in [(0, false, false), (1, true, true), (2, true, false), (3, false, true)] {
+            let mut cfg = legacy.clone();
+            cfg.import_tc(&Ini::parse(&format!("[Configuration]\nShowHiddenSystem={value}\n")));
+            let saved = Config::from_ini(&cfg.to_ini());
+            assert_eq!((saved.show_hidden, saved.show_system), (hidden, system));
+        }
+    }
+
+    #[test]
     fn imports_total_commander_settings() {
         let mut c = Config::default();
         c.import_tc(&Ini::parse(TC_INI));
@@ -643,27 +678,74 @@ PopupDelay=800
     }
 
     #[test]
-    fn imports_window_position_for_matching_resolution() {
-        let ini = Ini::parse(
-            "[1920x1080 (8x16)]\nx=10\ny=20\ndx=900\ndy=700\nmaximized=1\n[5120x1440 (8x16)]\nx=2010\ny=66\ndx=1100\ndy=1201\nmaximized=0\n",
-        );
-        let mut c = Config::default();
-        c.import_tc_window(&ini, Some((5120, 1440)));
-        assert_eq!(c.window, Some([2010.0, 66.0, 1100.0, 1201.0]));
-        assert!(!c.maximized);
-        c.import_tc_window(&ini, Some((800, 600)));
-        assert_eq!(c.window, Some([10.0, 20.0, 900.0, 700.0]));
-        assert!(c.maximized);
+    fn imported_cyrillic_search_history_is_restored_without_replacing_local_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("wincmd.ini");
+        let (ansi, _, errors) = encoding_rs::WINDOWS_1251.encode("[SearchName]\r\n0=Passengers\r\n1=Пассажиры\r\n2=Я легенда\r\n");
+        assert!(!errors);
+        std::fs::write(&source, &ansi).unwrap();
+        let repaired = Ini::parse(&crate::ini::decode_tc_text(&ansi, 1251));
+        let mut fresh = Config::default();
+        fresh.import_tc(&repaired);
+        assert_eq!(fresh.search_history, ["Passengers", "Пассажиры", "Я легенда"]);
+
+        let legacy = Ini::parse(&crate::ini::decode_text(&ansi));
+        let mut existing = Config {
+            file: dir.path().join("mcommander.ini"),
+            imported_from: Some(source.to_string_lossy().into_owned()),
+            search_history: vec!["café".into(), legacy.get("SearchName", "1").unwrap().into(), "Локальный запрос".into(), "Passengers".into()],
+            ..Config::default()
+        };
+        existing.repair_tc_search_history(1251);
+        assert_eq!(existing.search_history, ["café", "Пассажиры", "Локальный запрос", "Passengers"]);
+        existing.save().unwrap();
+        assert_eq!(Config::load(existing.file).search_history, existing.search_history);
+    }
+
+    #[test]
+    fn numpad_directory_selection_defaults_on_and_respects_saved_and_imported_settings() {
+        assert!(Config::default().num_plus_selects_dirs);
+        let mut c = Config::from_ini(&Ini::parse("[Configuration]\nNumPlusSelectsDirs=0\n"));
+        assert!(!c.num_plus_selects_dirs);
+        c.import_tc(&Ini::parse("[Configuration]\n"));
+        assert!(!c.num_plus_selects_dirs);
+        c.import_tc(&Ini::parse("[Configuration]\nMarkDirectories=1\n"));
+        assert!(c.num_plus_selects_dirs);
+        c.import_tc(&Ini::parse("[Configuration]\nMarkDirectories=0\n"));
+        assert!(!c.num_plus_selects_dirs);
+    }
+
+    #[test]
+    fn total_commander_import_keeps_local_window_placement() {
+        let ini = Ini::parse("[5120x1440 (8x16)]\nx=2010\ny=66\ndx=4000\ndy=1201\nmaximized=1\n");
+        for (window, maximized) in [(None, false), (Some([-850.0, 20.0, 900.0, 700.0]), true)] {
+            let mut cfg = Config { window, maximized, ..Config::default() };
+            cfg.import_tc(&ini);
+            assert_eq!(cfg.window, window);
+            assert_eq!(cfg.maximized, maximized);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_saved_window_placement() {
+        for window in ["NaN,0,1100,820", "0,0,inf,820", "0,typo,0,1100,820", "0,0,1100,0"] {
+            let ini = Ini::parse(&format!("[Layout]\nwindow={window}\n"));
+            assert_eq!(Config::from_ini(&ini).window, None, "{window}");
+        }
     }
 
     #[test]
     fn config_round_trips_through_ini() {
         let mut c = Config::default();
         c.theme = ThemeMode::Dark;
+        c.font_family = "Yu Gothic UI".into();
+        c.font_size = 16.0;
         c.quick_search = QuickSearchMode::Alt;
         c.filter_while_searching = true;
         c.left.tabs = vec!["c:\\".into(), "d:\\x\\".into()];
         c.left.active_tab = 1;
+        c.left.locked_tabs.insert(0, String::new());
+        c.left.locked_tabs.insert(1, "Проекты".into());
         c.left.sort = SortSpec { column: SortColumn::Size, reverse: true };
         c.right.view = ViewMode::Brief;
         c.hotlist.push(HotlistEntry { name: "Src".into(), path: "d:\\src".into() });
@@ -674,9 +756,12 @@ PopupDelay=800
         c.popup_delay_ms = 700;
         let back = Config::from_ini(&Ini::parse(&c.to_ini().to_string()));
         assert_eq!(back.theme, ThemeMode::Dark);
+        assert_eq!(back.font_family, c.font_family);
+        assert_eq!(back.font_size, c.font_size);
         assert_eq!(back.quick_search, QuickSearchMode::Alt);
         assert!(back.filter_while_searching);
         assert_eq!(back.left.tabs, c.left.tabs);
+        assert_eq!(back.left.locked_tabs, c.left.locked_tabs);
         assert_eq!(back.left.active_tab, 1);
         assert_eq!(back.left.sort, c.left.sort);
         assert_eq!(back.right.view, ViewMode::Brief);
@@ -686,6 +771,13 @@ PopupDelay=800
         assert_eq!(back.window, c.window);
         assert!(!back.right_button_select);
         assert_eq!(back.popup_delay_ms, 700);
+    }
+
+    #[test]
+    fn legacy_settings_keep_the_default_font_family() {
+        let cfg = Config::from_ini(&Ini::parse("[Configuration]\nFontSize=14.5\n"));
+        assert_eq!(cfg.font_family, crate::fonts::DEFAULT_UI_FONT);
+        assert_eq!(cfg.font_size, 14.5);
     }
 
     #[test]

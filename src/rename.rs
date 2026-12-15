@@ -293,19 +293,20 @@ impl RenameTool {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, pal: &Palette) -> RenameResult {
+        let no_focus = ui.memory(|m| m.focused().is_none());
         let r = &mut self.rules;
         egui::Grid::new("mrt").num_columns(4).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Rename mask: file name");
             let id = egui::Id::unique("mrt-name-mask");
             crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut self.focus) > 0, 0, r.name_mask.chars().count());
-            ui.add(egui::TextEdit::singleline(&mut r.name_mask).id(id).desired_width(220.0));
+            ui.add(crate::text_edit::field(&mut r.name_mask, 220.0).id(id));
             ui.label("Extension");
-            ui.add(egui::TextEdit::singleline(&mut r.ext_mask).desired_width(120.0));
+            ui.add(crate::text_edit::field(&mut r.ext_mask, 120.0));
             ui.end_row();
             ui.label("Search for");
-            ui.add(egui::TextEdit::singleline(&mut r.search).desired_width(220.0));
+            ui.add(crate::text_edit::field(&mut r.search, 220.0));
             ui.label("Replace with");
-            ui.add(egui::TextEdit::singleline(&mut r.replace).desired_width(120.0));
+            ui.add(crate::text_edit::field(&mut r.replace, 120.0));
             ui.end_row();
             ui.label("");
             ui.horizontal(|ui| {
@@ -353,7 +354,8 @@ impl RenameTool {
         let preview = self.preview();
         let errors = preview.iter().filter(|p| p.is_err()).count();
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).inner_margin(4.0).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            let height = crate::dialogs::list_height(ui, 300.0, 44.0);
+            crate::dialogs::scroll_panel(ui, pal, "rename-preview", height, |ui| {
                 egui::Grid::new("mrt-preview").num_columns(2).striped(true).min_col_width(360.0).show(ui, |ui| {
                     ui.label(RichText::new("Old name").strong());
                     ui.label(RichText::new("New name").strong());
@@ -378,7 +380,8 @@ impl RenameTool {
                 ui.label(RichText::new(format!("{errors} problem(s)")).color(pal.error));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("Close").min_size(egui::vec2(84.0, 24.0))).clicked() {
+                let close = crate::dialogs::action_button(ui, "Close", 84.0, true);
+                if ui.add(close).clicked() {
                     result = RenameResult::Close;
                 }
                 let start = ui.add_enabled(errors == 0, egui::Button::new("Start!").min_size(egui::vec2(84.0, 24.0)));
@@ -387,7 +390,11 @@ impl RenameTool {
                 }
             });
         });
-        result
+        if matches!(result, RenameResult::Open) && no_focus && crate::dialogs::default_enter(ui) {
+            RenameResult::Close
+        } else {
+            result
+        }
     }
 
     /// Renames in two phases (via temporary names) so chains and swaps work.
@@ -450,6 +457,7 @@ mod tests {
             attrs: 0,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,

@@ -10,7 +10,7 @@ Total Commander's workflow and key layout, rebuilt from scratch, with light and 
 
 ![Rust](https://img.shields.io/badge/Rust-2024-B7410E?logo=rust&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?logo=windows&logoColor=white)
-![egui](https://img.shields.io/badge/UI-egui%200.37-2E7FD8)
+![egui](https://img.shields.io/badge/UI-egui%200.38-2E7FD8)
 ![License](https://img.shields.io/badge/license-MIT-466A4A)
 
 </div>
@@ -28,10 +28,16 @@ If your hands already know <kbd>F5</kbd> copy, <kbd>F6</kbd> move, <kbd>Tab</kbd
 - **The Total Commander keyboard layout**: F-keys, Num +/-/\*, Ctrl+Alt quick search (or letter-only, as in TC), Ctrl+Left/Right, Ctrl+U and the rest. Press <kbd>F1</kbd> in the app for the full list.
 - **The Total Commander mouse**: the right button selects files (they turn red), dragging with it selects several, and holding it for half a second opens the context menu. Explorer-style selection with the left button is an option.
 - **Background file operations**: copy, move, delete (recycle bin or permanent) and rename on the fly with masks such as `*.bak`. They show progress, speed, cancel and an overwrite dialog (overwrite / skip / older / auto-rename, each with an "all" variant).
+- **Protected local folders**. If Windows denies access when opening a folder, choose **As Administrator** to request a one-time listing through UAC. The reader returns names and metadata to the panel, then exits. Folder permissions stay unchanged. Cancelling or receiving another denial leaves the current folder open. A manual refresh can request permission again.
+- **Administrator retry** for local files and folders. If Windows denies a folder creation, copy, move, rename, delete, archive save or extraction, review the action and paths and choose **As Administrator** to retry through Windows Shell. MCommander keeps its original privileges. When packing or unpacking to a protected folder, allow enough temporary space for the finished archive or the extracted files that need elevation. Extraction groups all protected files and nested folders into one request per archive. F5 and clipboard paste also group denied copies in the destination folder. Pasting into the source folder creates a numbered copy, such as `report(1).zip`. **Esc** cancels the job. Items already processed are not rolled back. This retry does not grant access to unreadable input files, network shares or server operations.
 - **Archives open like folders**: ZIP, 7z, RAR and tar (plain, .gz, .xz, .bz2, .zst). Browse with Enter, copy files out, unpack (Alt+F9) and test. You can also pack (Alt+F5) to ZIP, 7z or tar.gz/xz/bz2. ZIP archives can additionally be edited in place: copy files in, delete inside. Everything runs in-process with exact Unicode names, without needing 7-Zip.
 - **FTP, FTPS and SFTP**: <kbd>Ctrl</kbd>+<kbd>F</kbd> opens your saved connections, <kbd>Ctrl</kbd>+<kbd>N</kbd> connects to a host or URL such as `sftp://me@nas/home/me`, and <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> disconnects. A server shows up in a panel like a folder: copy and move in both directions (whole folder trees, with progress and the overwrite dialog), rename, create folders, delete, view (F3) and edit (F4; the file is uploaded again when you save it). Transfers use their own connection, so you can keep browsing. Passwords are kept in the Windows Credential Manager. SFTP host keys are checked against `known_hosts` (MCommander's own and `~/.ssh/known_hosts`), and FTPS certificates against the Windows certificate store, and you are asked before an unknown key or a self-signed certificate is trusted. SFTP logs in with your `~/.ssh` keys, a key file or a password. FTP supports passive and active mode, MLSD and Unix/Windows listings, and servers with DOS-style paths such as `SD0:\logs`.
-- **Lister (F3)**: text with encoding detection, wrap and search, plus hex for any size and an image view. N/P step to the next or previous file.
-- **Find files (Alt+F7)**: name masks with exclusions, content search (UTF-8, UTF-16, ANSI, regex). Results can go to the file or be fed into a panel. Closing the window only hides it, so <kbd>Alt</kbd>+<kbd>F7</kbd> brings back the last search. With the **'Everything'** option, names are found instantly as you type through [Everything](https://www.voidtools.com/) and its command-line client `es.exe` (1.1.0.35 or newer, in PATH or next to `mcommander.exe`), using Everything's search syntax. An empty "Search in" means everywhere.
+- **Lister (F3)**: text with encoding detection, wrap and search, plus hex for any size and an image view. In Hex, drag in either column to select the same bytes in both. In Text and Hex, the context menu offers Ctrl+C to copy text and Ctrl+Shift+C to copy the original bytes as hexadecimal values. Each Hex copy accepts up to 32 MiB of selected bytes. N/P step to the next or previous file.
+- **Find files (Alt+F7)**. Jump to a result or send the list to a panel. Closing the window hides it, so <kbd>Alt</kbd>+<kbd>F7</kbd> brings back the last search.
+  - **General** supports masks with exclusions, filename regular expressions, multiple folders separated by semicolons and searches within marked files and folders. Choose the current folder, 1–10 subdirectory levels or all levels. Find text by literal or regular expression, match whole words or exclude files containing the text.
+  - **Advanced** filters by modification date, file size and read-only status. Bounds are inclusive and either end can be blank. The date buttons fill in fixed calendar dates. Text and size filters return files only.
+  - **Load/Save** stores named filters, including enabled search text, in plain text in the INI file. The starting folder and panel selection are excluded.
+  - **'Everything'** searches names as you type with [Everything](https://www.voidtools.com/) and its command-line client `es.exe` (1.1.0.35 or newer, in PATH or next to `mcommander.exe`). Use Everything's own search syntax. An empty "Search in" means everywhere.
 - **Multi-Rename Tool (Ctrl+M)**: `[N]`, `[E]`, `[C]`, `[P]` and date placeholders, search and replace with regex, case conversion and a live preview.
 - **Synchronize directories**: recursive compare by size and date, with a direction you can change per file and a one-click sync.
 - **Button bars you can change**: the bar under the menu and the vertical bar between the panels use Total Commander's `.bar` format, so your TC bars come along, sub-bars included. A button can run internal commands (`cm_Copy`, also several in a row), `cd` to a folder, start a program with TC's parameters (`%P%N`, `%S`, `%T`, list files with `%L`, `?` to edit them first), or open another bar as a menu. Right-click a button to change or delete it, drop files on a button to open them with its program, and drop a program on an empty spot to add it. MCommander draws its own pictures for TC's icon library and shows the real icons of programs.
@@ -90,25 +96,41 @@ The release build is a single self-contained `mcommander.exe`; copy it anywhere 
 | <kbd>F6</kbd> | Move / rename | <kbd>Ctrl</kbd>+<kbd>D</kbd> | Directory hotlist |
 | <kbd>Shift</kbd>+<kbd>F6</kbd> | Rename in place | <kbd>Alt</kbd>+<kbd>F7</kbd> | Find files |
 | <kbd>F7</kbd> | New folder | <kbd>Ctrl</kbd>+<kbd>M</kbd> | Multi-Rename Tool |
-| <kbd>F8</kbd> / <kbd>Del</kbd> | Delete (Shift: permanently) | <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> | New tab / close tab |
+| <kbd>F8</kbd> / <kbd>Del</kbd> | Delete. Use <kbd>Shift</kbd>+<kbd>Del</kbd>, <kbd>Shift</kbd>+<kbd>F8</kbd> or hold Shift when confirming **Yes** to bypass the recycle bin. | <kbd>Ctrl</kbd>+<kbd>T</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd> | New tab / close tab |
 | <kbd>Alt</kbd>+<kbd>F5</kbd> / <kbd>Alt</kbd>+<kbd>F9</kbd> | Pack / unpack | <kbd>Ctrl</kbd>+<kbd>Q</kbd> | Quick view panel |
 | <kbd>Ctrl</kbd>+<kbd>F1</kbd> / <kbd>F2</kbd> | Brief / full view | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F1</kbd> | Thumbnails view |
 | <kbd>Alt</kbd>+<kbd>F1</kbd> / <kbd>F2</kbd> | Choose drive | <kbd>Ctrl</kbd>+<kbd>U</kbd> | Swap panels |
 | <kbd>Alt</kbd>+<kbd>F10</kbd> | Directory tree | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Branch view (all subfolder files) |
 | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F8</kbd> | Separate tree: one, two, none | <kbd>Shift</kbd>+<kbd>Tab</kbd> | Between the file list and its separate tree |
-| <kbd>F9</kbd> / <kbd>F10</kbd> | Main menu (also <kbd>Alt</kbd>+underlined letter) | <kbd>Shift</kbd>+<kbd>F10</kbd> | Explorer context menu |
+| <kbd>Alt</kbd> / <kbd>F10</kbd> | Focus the menu bar. <kbd>F9</kbd> opens the Files menu. | <kbd>Shift</kbd>+<kbd>F10</kbd> | Explorer context menu |
 | <kbd>Alt</kbd>+<kbd>Left</kbd> / <kbd>Right</kbd> | Back / forward | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> | File clipboard (works with Explorer) |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Connect to a saved FTP/SFTP server | <kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | New connection by URL / disconnect |
 
 Typing goes to the command line at the bottom (`cd`, `md`, `rd` and drive changes run internally; anything else starts in the current folder; launchers of Windows programs such as VS Code's `code .` start without a console window), unless you choose a letter-only quick search mode in the options, as in Total Commander.
 
-**Quick filter (Ctrl+S)** works as in Total Commander: it opens the quick search box with its filter button on, so the panel shows only the names that match what you type (`..` stays). **Ctrl+S** in the box, or the funnel button, turns the filter off and on; the choice is remembered and also applies to the normal quick search keys (it is **Configuration > Options > Quick search > Hide non-matching files and folders**). Up/Down move through the matches, Insert selects, Backspace widens the filter and Ctrl+Y clears it. A character that would match nothing is refused. **Esc** closes the box and leaves the filter on, shown by a funnel in the status line; a second **Esc**, F2/Ctrl+R, Ctrl+F10 or another folder removes it, and **Ctrl+Shift+S** brings the last filter back. Selected files that the filter hides are left out of file operations.
+Use <kbd>Shift</kbd>+<kbd>Right</kbd> to focus the command line in any file view. <kbd>Up</kbd> or <kbd>Down</kbd> returns to the file list and preserves the draft.
 
-Names match from the beginning, or anywhere when the text starts with `*`; `*` and `?` work as wildcards, and a typed dot means `*.` so `win.i` also finds `wincmd.ini`. Both can be changed in the options, and are imported from TC (`QuickSearchMatchBeginning`, `QuickSearchExactMatch`, `QuickSearchAutoFilter`).
+Click the **left arrow** in a panel header to browse Explorer locations in that panel. Your name opens your Windows profile. Home, Gallery (where available), This PC, Libraries, Network, Control Panel and Recycle Bin all use the panel's own file list and history. Use **Alt+Left** to return. The **right arrow** (**Alt+Down**) shows the current tab's directory history. Double-click the empty space after the path and file mask, click the star, or press **Ctrl+D** to open the directory hotlist. Choose **Configure...** to edit the selected entry's title or folder path, add entries, or change their order.
+
+Right-click a row (hold the right button in right-button selection mode) or press **Menu** or **Shift+F10** for its Windows context menu. A click on a marked row targets the whole selection. When Windows has no common menu, MCommander offers actions that work for the whole selection. **Enter** or double-click opens folders in the panel and launches individual Control Panel applets such as **Region** in their own system dialogs.
+
+In **Recycle Bin**, hover over a name to check the original path. Select one or more files or folders and choose **Restore** to return them to their original locations or **Delete** to permanently remove them. Windows handles confirmations and name conflicts. Right-clicking empty space only offers **Refresh**.
+
+Click beside the path in a panel header and press **Enter** after typing a path or a mask. Use `~` for your Windows profile, `~\Downloads` for a subfolder, or `..\release\*.exe` to navigate and filter in one step. Click the mask itself to replace just that part. A mask such as `?a.*` or `*.txt;*.md | draft*` filters files in the current tab and keeps folders visible. Use `*.*` or **Ctrl+F10** to show all files again.
+
+Right-click a folder tab to duplicate, rename, lock, copy or close it. Use <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> to duplicate a tab in the background or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> to list all tabs in the current panel. Closing other tabs or duplicates keeps locked tabs open.
+
+**Ctrl+S** opens quick search with filtering on. The active panel shows matching files and folders along with `..`. A file mask set in the header or via **Show > Custom...** (**Ctrl+F12**) still applies. Selected files hidden by quick search keep their selection and are excluded from file operations until visible again.
+
+- Press **Ctrl+S** again or click the funnel to toggle filtering. MCommander remembers this choice for normal quick search under **Configuration > Options > Quick search > Hide non-matching files and folders**.
+- Use **Up/Down** to move through matches and **Insert** to select. **Backspace** widens the filter, **Ctrl+W** deletes the last word and **Ctrl+Y** or **Ctrl+Z** clears the text.
+- **Esc** closes the box and leaves a funnel in the status line. Press **Esc** again, **F2**, **Ctrl+R** or **Ctrl+F10**, or change folders to clear the filter. **Ctrl+Shift+S** restores the last filter.
+
+Names match from the beginning by default. Start with `*` to match anywhere. Both `*` and `?` work as wildcards. A dot acts like `*.`, so `win.i` also finds `wincmd.ini`. By default, a character that would leave no matches is ignored. MCommander imports `QuickSearchMatchBeginning`, `QuickSearchExactMatch`, `QuickSearchAutoFilter` and `QuickSearchAllowNoMatch` from Total Commander.
 
 ## Settings
 
-Settings live in `%APPDATA%\MCommander\mcommander.ini`. On the very first start MCommander looks for Total Commander's `wincmd.ini` (in `%COMMANDER_INI%`, `%APPDATA%\GHISLER` or the TC folder) and imports the parts that map one-to-one, plus the connections in `wcx_ftp.ini` (without passwords, which TC only scrambles). You can import again at any time with **Configuration > Import Total Commander Settings**, or **Import from TC** in the connection dialog. MCommander never writes to Total Commander's files.
+Settings live in `%APPDATA%\MCommander\mcommander.ini`. On the very first start MCommander looks for Total Commander's `wincmd.ini` (in `%COMMANDER_INI%`, `%APPDATA%\GHISLER` or the TC folder) and imports the parts that map one-to-one, plus the connections in `wcx_ftp.ini` (without passwords, which TC only scrambles). You can import again at any time with **Configuration > Import Total Commander Settings**, or **Import from TC** in the connection dialog. MCommander never writes to Total Commander's files. MCommander centers its main window in the monitor's work area on first start and fits its own saved window placement to the current monitor layout on later starts.
 
 Saved FTP/SFTP connections are part of `mcommander.ini`; their passwords are stored in the Windows Credential Manager (as `MCommander:ftp://user@host`). Trusted SSH host keys and accepted FTPS certificates are kept next to the settings in `known_hosts` and `trusted_certs`.
 
@@ -139,6 +161,8 @@ MCommander is about 21,000 lines of Rust (tests included) in one binary crate:
 The file lists are drawn row by row on egui's painter, so only visible rows cost anything. A directory with 5,000 files scrolls smoothly, and the app uses no CPU while idle.
 
 ## Testing
+
+Add or update an automated regression test for every bug fix or change to user-visible behavior. Run the file-panel UI tests with `cargo test --locked ui::tests::`.
 
 ```powershell
 cargo test                                         # unit and integration tests (real temp folders, archives and local FTP/FTPS/SFTP servers)

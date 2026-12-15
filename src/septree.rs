@@ -7,7 +7,7 @@
 use crate::app::{App, DragState};
 use crate::paint_icons::{self, Icon};
 use crate::panel::Side;
-use crate::vfs::Location;
+use crate::vfs::{ListOptions, Location};
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -77,7 +77,7 @@ pub enum TreeAction {
     MkDir,
     Properties,
     /// Explorer context menu at a position (`None`: at the cursor row).
-    ContextMenu(Option<Pos2>),
+    ContextMenu { at: Option<Pos2>, extended: bool },
     ClipCopy,
     ClipCut,
     ClipPaste,
@@ -97,7 +97,7 @@ pub struct DirTree {
     roots: Vec<Root>,
     rows: Vec<Row>,
     dirty: bool,
-    pub show_hidden: bool,
+    visibility: ListOptions,
     /// Row with the keyboard cursor.
     pub cursor: Option<PathBuf>,
     /// The panel's directory (drawn in red).
@@ -139,7 +139,7 @@ impl Default for DirTree {
             roots: Vec::new(),
             rows: Vec::new(),
             dirty: true,
-            show_hidden: false,
+            visibility: ListOptions::default(),
             cursor: None,
             current: None,
             synced: None,
@@ -184,15 +184,15 @@ fn is_hidden_attr(attrs: u32) -> bool {
 }
 
 /// Subfolders of `dir` (junctions and folder links included), sorted by name.
-pub fn read_subdirs(dir: &Path, show_hidden: bool) -> Vec<Node> {
+pub fn read_subdirs(dir: &Path, visibility: ListOptions) -> Vec<Node> {
     use std::os::windows::fs::MetadataExt;
     let mut out: Vec<Node> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
                 .filter_map(|e| {
                     let a = e.metadata().ok()?.file_attributes();
-                    let hidden = is_hidden_attr(a);
-                    (a & crate::format::ATTR_DIRECTORY != 0 && (show_hidden || !hidden)).then(|| Node { path: e.path(), hidden })
+                    (a & crate::format::ATTR_DIRECTORY != 0 && visibility.shows(a))
+                        .then(|| Node { path: e.path(), hidden: is_hidden_attr(a) })
                 })
                 .collect()
         })
@@ -207,13 +207,13 @@ fn sort_nodes(nodes: &mut [Node]) {
 }
 
 /// True when `dir` has at least one (shown) subfolder; stops at the first.
-fn has_subdirs(dir: &Path, show_hidden: bool) -> bool {
+fn has_subdirs(dir: &Path, visibility: ListOptions) -> bool {
     use std::os::windows::fs::MetadataExt;
     std::fs::read_dir(dir).is_ok_and(|rd| {
         rd.flatten().any(|e| {
             e.metadata().is_ok_and(|m| {
                 let a = m.file_attributes();
-                a & crate::format::ATTR_DIRECTORY != 0 && (show_hidden || !is_hidden_attr(a))
+                a & crate::format::ATTR_DIRECTORY != 0 && visibility.shows(a)
             })
         })
     })
@@ -224,9 +224,12 @@ fn name_of(p: &Path) -> String {
 }
 
 impl DirTree {
-    pub fn set_show_hidden(&mut self, show: bool) {
-        if show != self.show_hidden {
-            self.show_hidden = show;
+    pub fn set_visibility(&mut self, visibility: ListOptions) {
+        if visibility != self.visibility {
+            self.visibility = visibility;
+            // Drop results already queued under the previous settings.
+            (self.tx, self.rx) = channel();
+            self.loading.clear();
             self.kids.clear();
             self.has_kids.clear();
             self.dirty = true;
@@ -267,7 +270,7 @@ impl DirTree {
     /// worker thread, keeping what is known meanwhile.
     fn load(&mut self, dir: &Path) {
         if !self.is_slow(dir) {
-            let list = read_subdirs(dir, self.show_hidden);
+            let list = read_subdirs(dir, self.visibility);
             self.store_kids(dir, list);
             return;
         }
@@ -275,9 +278,9 @@ impl DirTree {
             return;
         }
         self.kids.entry(dir.to_path_buf()).or_insert(None);
-        let (tx, path, hidden, ctx) = (self.tx.clone(), dir.to_path_buf(), self.show_hidden, self.ctx.clone());
+        let (tx, path, visibility, ctx) = (self.tx.clone(), dir.to_path_buf(), self.visibility, self.ctx.clone());
         std::thread::spawn(move || {
-            let list = read_subdirs(&path, hidden);
+            let list = read_subdirs(&path, visibility);
             let _ = tx.send((path, list));
             if let Some(c) = ctx {
                 c.request_repaint();
@@ -425,7 +428,7 @@ impl DirTree {
         if self.is_slow(dir) {
             return true;
         }
-        let b = has_subdirs(dir, self.show_hidden);
+        let b = has_subdirs(dir, self.visibility);
         self.has_kids.insert(dir.to_path_buf(), b);
         b
     }
@@ -520,11 +523,11 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
     let roots = app.tree_roots();
     let focused = app.focused_tree() == Some((t, side));
     let dir = app.tab(side).loc.host_dir().filter(|_| !matches!(app.tab(side).loc, Location::Results { .. }));
-    let (show_hidden, brackets) = (app.cfg.show_hidden, app.cfg.dir_brackets);
+    let (visibility, brackets) = (app.list_opts(), app.cfg.dir_brackets);
     let dragging = app.drag.as_ref().is_some_and(|d| d.active);
 
     let tree = &mut app.trees[t];
-    tree.set_show_hidden(show_hidden);
+    tree.set_visibility(visibility);
     tree.set_roots(&roots);
     if tree.synced != dir {
         tree.synced = dir.clone();
@@ -636,7 +639,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
             }
             if resp.secondary_clicked() {
                 tree.cursor = Some(row.path.clone());
-                actions.push(TreeAction::ContextMenu(Some(p)));
+                actions.push(TreeAction::ContextMenu { at: Some(p), extended: crate::ui::secondary_shift(ui, false) });
             }
         }
         if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -730,7 +733,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
 
     if focus {
         app.active = side;
-        app.tree_focus = true;
+        app.focus = crate::app::MainFocus::Tree;
         app.quick = None;
         if app.rename.is_some() {
             app.finish_rename(true);
@@ -837,8 +840,9 @@ mod tests {
         std::fs::create_dir_all(d.path().join("plain")).unwrap();
         let ok = std::process::Command::new("attrib").arg("+h").arg(&hid).status().is_ok_and(|s| s.success());
         assert!(ok, "attrib +h failed");
-        assert_eq!(read_subdirs(d.path(), false).len(), 1);
-        assert_eq!(read_subdirs(d.path(), true).len(), 2);
+        let all_hidden = ListOptions { show_hidden: true, ..Default::default() };
+        assert_eq!(read_subdirs(d.path(), ListOptions::default()).len(), 1);
+        assert_eq!(read_subdirs(d.path(), all_hidden).len(), 2);
         let mut t = tree_at(d.path(), false);
         t.reveal(&hid.join("inner"));
         assert_eq!(labels(&mut t), ["root", " hid", "  inner", " plain"]);
@@ -846,7 +850,7 @@ mod tests {
         // Still there after the folder is read again.
         t.reload();
         assert_eq!(labels(&mut t), ["root", " hid", "  inner", " plain"]);
-        t.set_show_hidden(true);
+        t.set_visibility(all_hidden);
         assert_eq!(labels(&mut t), ["root", " hid", "  inner", " plain"]);
     }
 

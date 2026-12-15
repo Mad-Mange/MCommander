@@ -4,9 +4,9 @@
 //! files that were edited after downloading them.
 
 use crate::app::{App, BgMsg};
-use crate::dialogs::{ConfirmAction, Dialog, buttons, enter, modal};
+use crate::dialogs::{ConfirmAction, Dialog, action_button, buttons, default_enter, enter, modal};
 use crate::ops::{Dest, OpKind, OpRequest, Source};
-use crate::panel::{Panel, Side};
+use crate::panel::{FileFilter, Panel, Side};
 use crate::remote::sites::{self, Site};
 use crate::remote::{self, CertInfo, ConnParams, ConnectError, Connection, HostKeyInfo, Protocol, RemoteFs, Secret, Trust, TrustStore};
 use crate::vfs::Location;
@@ -29,6 +29,7 @@ pub struct ConnectRequest {
     pub accepted: Vec<String>,
     /// Made with Ctrl+N (offer to save it when disconnecting).
     pub adhoc: bool,
+    pub filter: Option<FileFilter>,
 }
 
 /// What to do once a server file has been downloaded to a temporary folder.
@@ -179,7 +180,7 @@ impl App {
                     self.adhoc_conns.insert(conn.id);
                 }
                 self.active = req.side;
-                self.go(req.side, Location::Remote { conn, path: home }, None);
+                self.go_filtered(req.side, Location::Remote { conn, path: home }, None, req.filter);
             }
             Err(ConnectError::HostKey(info)) => self.dialog = Some(Dialog::HostKey { req: Box::new(req), info }),
             Err(ConnectError::Certificate(info)) => self.dialog = Some(Dialog::Certificate { req: Box::new(req), info }),
@@ -201,14 +202,15 @@ impl App {
             store_password: false,
             accepted: Vec::new(),
             adhoc: false,
+            filter: None,
         };
         self.start_connect(req);
     }
 
-    pub fn connect_url(&mut self, text: &str) -> Result<(), String> {
+    pub fn connect_url(&mut self, text: &str, filter: Option<FileFilter>) -> Result<(), String> {
         let params = remote::parse_url(text)?;
         crate::config::Config::push_history(&mut self.cfg.ftp_history, text.trim());
-        let req = ConnectRequest { side: self.active, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true };
+        let req = ConnectRequest { side: self.active, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true, filter };
         self.start_connect(req);
         Ok(())
     }
@@ -282,7 +284,7 @@ impl App {
         let path = remote::join(&dir, &e.name);
         let source = Source::Remote { conn, path, is_dir: false, is_link: e.is_link(), size: e.size, modified: e.modified };
         let id = self.start_job(OpRequest { kind: OpKind::CopyReplace, sources: vec![source], dest: Some(Dest::Dir(tmp)), mask: "*.*".into() });
-        self.job_after.insert(id, after);
+        self.job_after.insert(id, crate::app::JobAfter::Download(after));
     }
 
     pub fn run_after(&mut self, after: After) {
@@ -376,12 +378,13 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
             }
             let mut action = None;
             let (r, esc) = modal(ctx, "dlg-sites", "Connect to server", &pal, 620.0, |ui| {
+                let height = crate::dialogs::list_height(ui, 260.0, 88.0);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(440.0);
                         egui::Frame::NONE.fill(pal.input_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(436.0, 260.0));
-                            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                            ui.set_min_height(height);
+                            crate::dialogs::scroll_panel_with(ui, &pal, "sites", height, |area, ui| area.auto_shrink([false, false]).show(ui, |ui| {
                                 if n == 0 {
                                     ui.label(RichText::new("No saved connections yet. Click \"New connection...\".").weak());
                                 }
@@ -392,16 +395,16 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                                         if r.clicked() {
                                             *sel = i;
                                         }
-                                        if r.double_clicked() {
+                                        if r.double_clicked() || (r.has_focus() && enter(ui)) {
+                                            *sel = i;
                                             action = Some("connect");
                                         }
                                     }
                                 });
-                            });
+                            }));
                         });
                     });
                     ui.vertical(|ui| {
-                        let wide = egui::vec2(140.0, 24.0);
                         for (label, act, enabled) in [
                             ("Connect", "connect", n > 0),
                             ("New connection...", "new", true),
@@ -410,17 +413,19 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                             ("Delete", "delete", n > 0),
                             ("Import from TC", "import", true),
                         ] {
-                            if ui.add_enabled(enabled, egui::Button::new(label).min_size(wide)).clicked() {
+                            let button = action_button(ui, label, 140.0, enabled && act == "connect");
+                            if ui.add_enabled(enabled, button).clicked() {
                                 action = Some(act);
                             }
                         }
                     });
                 });
                 ui.label(RichText::new("Passwords are kept in the Windows Credential Manager. Ctrl+N connects to a URL directly.").weak().small());
-                if enter(ui) && n > 0 {
+                let close = buttons(ui, &["Close"], (n == 0).then_some(0));
+                if close.is_none() && action.is_none() && n > 0 && default_enter(ui) {
                     action = Some("connect");
                 }
-                buttons(ui, &["Close"])
+                close
             });
             let sel = (*sel).min(n.saturating_sub(1));
             match action {
@@ -492,7 +497,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 ui.label("Server name or URL:");
                 let id = egui::Id::unique("dlg-quick-url");
                 crate::dialogs::focus_select_modal(ui, id, first, 0, text.chars().count());
-                ui.add(egui::TextEdit::singleline(text).id(id).desired_width(f32::INFINITY));
+                ui.add(crate::text_edit::field(text, f32::INFINITY).id(id));
                 ui.label(RichText::new("Examples: ftp.example.com   sftp://me@nas:22/home/me   ftps://user@host   ftpis://host:990").weak().small());
                 if !history.is_empty() {
                     ui.horizontal_wrapped(|ui| {
@@ -507,13 +512,12 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 if let Some(e) = error.as_ref() {
                     ui.colored_label(pal.error, e);
                 }
-                let b = buttons(ui, &["Connect", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["Connect", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
                     let t = text.clone();
-                    match app.connect_url(&t) {
+                    match app.connect_url(&t, None) {
                         Ok(()) => false,
                         Err(e) => {
                             *error = Some(e);
@@ -537,12 +541,11 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                 ui.label(format!("Password for {who}:"));
                 let id = egui::Id::unique("dlg-password-text");
                 crate::dialogs::focus_select_modal(ui, id, first, 0, 0);
-                ui.add(egui::TextEdit::singleline(&mut st.text).id(id).password(true).desired_width(f32::INFINITY));
+                ui.add(crate::text_edit::field(&mut st.text, f32::INFINITY).id(id).password());
                 if can_save {
                     ui.checkbox(&mut st.save, "Save password (Windows Credential Manager)");
                 }
-                let b = buttons(ui, &["OK", "Cancel"]);
-                if enter(ui) { Some(0) } else { b }
+                buttons(ui, &["OK", "Cancel"], Some(0))
             });
             match (r, esc) {
                 (Some(0), _) => {
@@ -619,7 +622,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
                     ui.spinner();
                     ui.label(label.as_str());
                 });
-                buttons(ui, &["Cancel"])
+                buttons(ui, &["Cancel"], Some(0))
             });
             ctx.request_repaint_after(Duration::from_millis(100));
             if r.is_some() || esc {
@@ -633,12 +636,11 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
 }
 
 fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize> {
-    let mut clicked = None;
     egui::Grid::new("site-form").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("Session name:");
         let id = egui::Id::unique("site-name");
         crate::dialogs::focus_select_modal(ui, id, first, 0, st.name.chars().count());
-        ui.add(egui::TextEdit::singleline(&mut st.name).id(id).hint_text("e.g. Home NAS").desired_width(360.0));
+        ui.add(crate::text_edit::field(&mut st.name, 360.0).id(id).hint_text("e.g. Home NAS"));
         ui.end_row();
         ui.label("Protocol:");
         let before = st.protocol;
@@ -653,9 +655,9 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
         ui.end_row();
         ui.label("Host name:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut st.host).hint_text("server or IP address").desired_width(270.0));
+            ui.add(crate::text_edit::field(&mut st.host, 270.0).hint_text("server or IP address"));
             ui.label("Port:");
-            ui.add(egui::TextEdit::singleline(&mut st.port).desired_width(50.0));
+            ui.add(crate::text_edit::field(&mut st.port, 50.0));
         });
         ui.end_row();
         let ftp = st.protocol.is_ftp();
@@ -666,16 +668,16 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
         }
         let named = !(ftp && st.anonymous);
         ui.label("User name:");
-        ui.add_enabled(named, egui::TextEdit::singleline(&mut st.user).desired_width(360.0));
+        ui.add_enabled(named, crate::text_edit::field(&mut st.user, 360.0));
         ui.end_row();
         ui.label("Password:");
         ui.vertical(|ui| {
-            ui.add_enabled(named, egui::TextEdit::singleline(&mut st.password).password(true).hint_text(if st.old_target.is_some() { "(saved - leave empty to keep)" } else { "" }).desired_width(360.0));
+            ui.add_enabled(named, crate::text_edit::field(&mut st.password, 360.0).password().hint_text(if st.old_target.is_some() { "(saved - leave empty to keep)" } else { "" }));
             ui.add_enabled(named, egui::Checkbox::new(&mut st.save_password, "Save password (Windows Credential Manager)"));
         });
         ui.end_row();
         ui.label("Remote dir:");
-        ui.add(egui::TextEdit::singleline(&mut st.dir).hint_text("/ (optional)").desired_width(360.0));
+        ui.add(crate::text_edit::field(&mut st.dir, 360.0).hint_text("/ (optional)"));
         ui.end_row();
         if ftp {
             ui.label("");
@@ -683,20 +685,14 @@ fn site_form(ui: &mut egui::Ui, st: &mut SiteEdit, first: bool) -> Option<usize>
             ui.end_row();
         } else {
             ui.label("Private key:");
-            ui.add(egui::TextEdit::singleline(&mut st.key_file).hint_text("optional; default: keys in %USERPROFILE%\\.ssh").desired_width(360.0));
+            ui.add(crate::text_edit::field(&mut st.key_file, 360.0).hint_text("optional; default: keys in %USERPROFILE%\\.ssh"));
             ui.end_row();
         }
     });
     if let Some(e) = &st.error {
         ui.colored_label(egui::Color32::from_rgb(200, 40, 40), e);
     }
-    if let Some(b) = buttons(ui, &["OK", "Cancel"]) {
-        clicked = Some(b);
-    }
-    if enter(ui) {
-        clicked = Some(0);
-    }
-    clicked
+    buttons(ui, &["OK", "Cancel"], Some(0))
 }
 
 fn save_site(app: &mut App, st: &SiteEdit, site: Site) {
@@ -754,7 +750,7 @@ fn host_key_text(ui: &mut egui::Ui, pal: &crate::theme::Palette, info: &HostKeyI
         ui.end_row();
     });
     let labels: [&str; 3] = if info.changed { ["Replace saved key", "Connect once", "Cancel"] } else { ["Trust and save", "Connect once", "Cancel"] };
-    buttons(ui, &labels)
+    buttons(ui, &labels, Some(2))
 }
 
 fn cert_text(ui: &mut egui::Ui, pal: &crate::theme::Palette, info: &CertInfo) -> Option<usize> {
@@ -772,5 +768,5 @@ fn cert_text(ui: &mut egui::Ui, pal: &crate::theme::Palette, info: &CertInfo) ->
         ui.label(RichText::new(fp).monospace());
         ui.end_row();
     });
-    buttons(ui, &["Always trust", "Connect once", "Cancel"])
+    buttons(ui, &["Always trust", "Connect once", "Cancel"], Some(2))
 }

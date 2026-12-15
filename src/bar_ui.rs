@@ -143,14 +143,25 @@ impl App {
                     self.active = side.other();
                 }
             }
-            Action::Program { program, args, admin } => {
+            Action::Program { mut program, mut args, admin } => {
                 let show = match b.iconic {
                     1 => 7,  // SW_SHOWMINNOACTIVE
                     -1 => 3, // SW_SHOWMAXIMIZED
                     _ => 1,  // SW_SHOWNORMAL
                 };
-                let start = crate::vfs::expand_env(b.path.trim());
+                let start = crate::vfs::expand_env(b.path.trim().trim_matches('"'));
                 let dir = if start.is_empty() { self.atab().loc.host_dir() } else { Some(PathBuf::from(start)) };
+                // A toolbar can store the entire file name in Command and all arguments in Parameters.
+                let command = b.cmd.trim().trim_start_matches('*').trim_start();
+                if !args.is_empty() && !command.contains('"') {
+                    let name = crate::vfs::expand_env(command);
+                    let path = Path::new(&name);
+                    let exists = if path.is_absolute() { path.is_file() } else { dir.as_ref().is_some_and(|d| d.join(path).is_file()) };
+                    if exists {
+                        program = name;
+                        args.clear();
+                    }
+                }
                 let (extra, list_file, ask) = if dropped.is_empty() {
                     let e = crate::params::expand(&b.params, &self.param_context());
                     (e.args, e.list_file, e.ask)
@@ -185,6 +196,10 @@ impl App {
         let result = if (ext == "cmd" || ext == "bat") && !r.admin && crate::win::batch_starts_gui_only(&resolved) {
             // A launcher such as VS Code's code.cmd: no console window.
             crate::win::spawn_hidden("cmd.exe", &format!("/S /C \"\"{prog}\" {}\"", r.args), r.dir.as_deref()).map(|_| None).map_err(|e| e.to_string())
+        } else if ext == "exe" && !r.admin && resolved.is_absolute()
+            && (prog.starts_with(r"\\?\") || crate::win::is_long_path(&resolved) || r.dir.as_deref().is_some_and(crate::win::is_long_path))
+        {
+            crate::win::spawn_executable(&resolved, &r.args, r.dir.as_deref(), r.show as u16).map(Some).map_err(|e| e.to_string())
         } else {
             crate::win::shell_execute_ex(self.hwnd, if r.admin { "runas" } else { "open" }, &prog, &r.args, r.dir.as_deref(), r.show)
         };
@@ -221,9 +236,9 @@ impl App {
             .filter(|b| !b.is_break())
             .map(|b| {
                 if b.is_separator() {
-                    PopupItem { label: String::new(), detail: String::new(), cmd: None }
+                    PopupItem::separator()
                 } else {
-                    PopupItem { label: b.label(), detail: String::new(), cmd: Some(Cmd::RunButton { button: Box::new(b), dropped: Vec::new() }) }
+                    PopupItem::new(b.label(), "", Cmd::RunButton { button: Box::new(b), dropped: Vec::new() })
                 }
             })
             .collect();
@@ -270,13 +285,22 @@ impl App {
     fn bar_menu(&mut self, kind: BarKind, index: Option<usize>, at: Pos2) {
         let mut items = Vec::new();
         if let Some(i) = index {
-            items.push(PopupItem { label: "Change...".into(), detail: String::new(), cmd: Some(Cmd::EditBarButton(kind, i)) });
-            items.push(PopupItem { label: "Delete".into(), detail: String::new(), cmd: Some(Cmd::DeleteBarButton(kind, i)) });
-            items.push(PopupItem { label: String::new(), detail: String::new(), cmd: None });
+            items.push(PopupItem::new("Change...", "", Cmd::EditBarButton(kind, i)));
+            items.push(PopupItem::new("Delete", "", Cmd::DeleteBarButton(kind, i)));
+            items.push(PopupItem::separator());
+        } else if kind == BarKind::Vertical {
+            items.extend((20..=80).step_by(10).map(|left| {
+                PopupItem::new(format!("{left}/{}", 100 - left), "", Cmd::SetPanelSplit(left))
+            }));
+            items.push(PopupItem::separator());
         }
-        let what = if kind == BarKind::Main { "button bar" } else { "vertical button bar" };
-        items.push(PopupItem { label: format!("Change {what}..."), detail: String::new(), cmd: Some(Cmd::ConfigureBar(kind)) });
-        items.push(PopupItem { label: format!("Hide {what}"), detail: String::new(), cmd: Some(Cmd::ToggleBar(kind)) });
+        let (what, visible) = match kind {
+            BarKind::Main => ("button bar", self.cfg.show_toolbar),
+            BarKind::Vertical => ("vertical button bar", self.cfg.show_middle_bar),
+        };
+        let action = if visible { "Hide" } else { "Show" };
+        items.push(PopupItem::new(format!("Change {what}..."), "", Cmd::ConfigureBar(kind)));
+        items.push(PopupItem::new(format!("{action} {what}"), "", Cmd::ToggleBar(kind)));
         self.open_popup_at(items, at);
     }
 }
@@ -427,7 +451,7 @@ pub fn draw_vertical(app: &mut App, ui: &mut Ui, rect: Rect, top: f32) {
     }
 }
 
-/// Right-click on the panel divider: the vertical bar's menu.
+/// Right-click on the panel divider: split presets and vertical bar actions.
 pub fn vertical_bar_menu(app: &mut App, at: Pos2) {
     app.bar_menu(BarKind::Vertical, None, at);
 }
@@ -548,7 +572,7 @@ pub fn draw_editor(app: &mut App, ctx: &egui::Context, ed: &mut BarEditor) -> bo
             }
             Some(s) => button_fields(app, ui, ed, s),
         }
-        crate::dialogs::buttons(ui, &["OK", "Cancel"])
+        crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     });
     match (r, esc) {
         (Some(0), _) => {
@@ -568,7 +592,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         let b = &mut ed.bar.buttons[s];
         ui.label("Command:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut b.cmd).desired_width(field_w).hint_text("cm_Copy, a program, cd c:\\dir or a .bar file"));
+            ui.add(crate::text_edit::field(&mut b.cmd, field_w).hint_text("cm_Copy, a program, cd c:\\dir or a .bar file"));
             if ui.button("Choose...").on_hover_text("Internal commands").clicked() {
                 ed.choose = if ed.choose.is_some() { None } else { Some(String::new()) };
                 ed.focus_choose = 2;
@@ -576,21 +600,21 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         });
         ui.end_row();
         ui.label("Parameters:");
-        ui.add(egui::TextEdit::singleline(&mut b.params).desired_width(field_w).hint_text("%P%N = file under the cursor, %S = selected files, ? = ask first"));
+        ui.add(crate::text_edit::field(&mut b.params, field_w).hint_text("%P%N = file under the cursor, %S = selected files, ? = ask first"));
         ui.end_row();
         ui.label("Start path:");
-        ui.add(egui::TextEdit::singleline(&mut b.path).desired_width(field_w).hint_text("Empty: the current directory"));
+        ui.add(crate::text_edit::field(&mut b.path, field_w).hint_text("Empty: the current directory"));
         ui.end_row();
         ui.label("Icon file:");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut b.icon).desired_width(field_w).hint_text("Empty: from the command (an .exe, .dll or .ico, with ,index)"));
+            ui.add(crate::text_edit::field(&mut b.icon, field_w).hint_text("Empty: from the command (an .exe, .dll or .ico, with ,index)"));
             if ui.button("Icons...").clicked() {
                 ed.pick_icon = !ed.pick_icon;
             }
         });
         ui.end_row();
         ui.label("Tooltip:");
-        ui.add(egui::TextEdit::singleline(&mut b.tip).desired_width(field_w).hint_text("Empty: describes the command; | starts a new line"));
+        ui.add(crate::text_edit::field(&mut b.tip, field_w).hint_text("Empty: describes the command; | starts a new line"));
         ui.end_row();
         ui.label("Run:");
         ui.horizontal(|ui| {
@@ -610,15 +634,15 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         let entered = ui
             .horizontal(|ui| {
                 ui.label("Find command:");
-                let r = ui.add(egui::TextEdit::singleline(filter).id(id).desired_width(300.0).hint_text("Name or description; Enter takes the first"));
-                r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                let r = ui.add(crate::text_edit::field(filter, 300.0).id(id).hint_text("Name or description; Enter takes the first"));
+                r.lost_focus() && crate::dialogs::default_enter(ui)
             })
             .inner;
         let f = filter.to_lowercase();
         let matches: Vec<&crate::commands::TcCommand> =
             crate::commands::tc_commands().iter().filter(|c| f.is_empty() || c.name.to_lowercase().contains(&f) || c.help.to_lowercase().contains(&f)).collect();
         let mut picked = if entered { matches.first().map(|c| c.name) } else { None };
-        egui::ScrollArea::vertical().max_height(180.0).id_salt("bar-cmds").show(ui, |ui| {
+        crate::dialogs::scroll_panel(ui, &pal, "bar-cmds", 180.0, |ui| {
             egui::Grid::new("bar-cmd-grid").num_columns(2).spacing([16.0, 2.0]).show(ui, |ui| {
                 for c in &matches {
                     if ui.selectable_label(false, c.name).clicked() {
@@ -643,7 +667,7 @@ fn button_fields(app: &mut App, ui: &mut Ui, ed: &mut BarEditor, s: usize) {
         let file = spec.rsplit_once(',').filter(|(_, i)| i.trim().parse::<i32>().is_ok()).map_or(spec.as_str(), |(f, _)| f).trim().to_string();
         let is_wcm = Path::new(&file).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("wcmicons.dll"));
         let mut picked: Option<String> = None;
-        egui::ScrollArea::vertical().max_height(150.0).id_salt("bar-icons").show(ui, |ui| {
+        crate::dialogs::scroll_panel(ui, &pal, "bar-icons", 150.0, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if file.is_empty() || is_wcm {
                     // MCommander's own pictures, stored under TC's icon numbers.
@@ -694,9 +718,8 @@ pub fn draw_run_params(app: &mut App, ctx: &egui::Context, run: &mut PendingRun)
         let id = egui::Id::unique("dlg-run-params-text");
         let len = run.args.chars().count();
         crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut run.focus), len, len);
-        ui.add(egui::TextEdit::singleline(&mut run.args).id(id).desired_width(f32::INFINITY));
-        let b = crate::dialogs::buttons(ui, &["OK", "Cancel"]);
-        if crate::dialogs::enter(ui) { Some(0) } else { b }
+        ui.add(crate::text_edit::field(&mut run.args, f32::INFINITY).id(id));
+        crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0))
     });
     match (r, esc) {
         (Some(0), _) => {

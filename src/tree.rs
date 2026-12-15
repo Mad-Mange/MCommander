@@ -1,6 +1,7 @@
 //! Directory tree dialog (Alt+F10): pick a folder of the current drive.
 
 use crate::theme::Palette;
+use crate::vfs::ListOptions;
 use egui::{Key, Sense, Ui, pos2, vec2};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -19,13 +20,13 @@ pub struct TreeDialog {
     /// The directory the dialog was opened from; its ancestors are always
     /// listed, even when hidden (e.g. AppData).
     current: PathBuf,
-    show_hidden: bool,
+    visibility: ListOptions,
     /// Frames left in which to scroll the selection into view (the first
     /// frame of a modal is an invisible sizing pass).
     scroll_to_selected: u8,
 }
 
-fn subdirs(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
+fn subdirs(dir: &Path, visibility: ListOptions) -> Vec<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -33,7 +34,7 @@ fn subdirs(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
                 .filter(|e| {
                     e.metadata().is_ok_and(|m| {
                         let a = m.file_attributes();
-                        m.is_dir() && (show_hidden || a & (crate::format::ATTR_HIDDEN | crate::format::ATTR_SYSTEM) == 0)
+                        m.is_dir() && visibility.shows(a)
                     })
                 })
                 .map(|e| e.path())
@@ -45,7 +46,7 @@ fn subdirs(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
 }
 
 impl TreeDialog {
-    pub fn new(current: &Path, show_hidden: bool) -> TreeDialog {
+    pub fn new(current: &Path, visibility: ListOptions) -> TreeDialog {
         let root = crate::vfs::root_of(current);
         let mut d = TreeDialog {
             root: root.clone(),
@@ -53,7 +54,7 @@ impl TreeDialog {
             expanded: HashSet::new(),
             selected: current.to_path_buf(),
             current: current.to_path_buf(),
-            show_hidden,
+            visibility,
             scroll_to_selected: 3,
         };
         // Expand the path down to the current directory.
@@ -66,7 +67,7 @@ impl TreeDialog {
 
     fn kids(&mut self, p: &Path) -> Vec<PathBuf> {
         if !self.children.contains_key(p) {
-            let mut k = subdirs(p, self.show_hidden);
+            let mut k = subdirs(p, self.visibility);
             if let Some(next) = self.current.ancestors().find(|a| a.parent() == Some(p)) {
                 if !k.iter().any(|c| c == next) {
                     k.push(next.to_path_buf());
@@ -97,13 +98,12 @@ impl TreeDialog {
         let rows = self.rows();
         let sel = rows.iter().position(|(p, _)| *p == self.selected).unwrap_or(0);
         let mut result = TreeResult::Open;
-        let (up, down, left, right, enter) = ui.input(|i| {
+        let (up, down, left, right) = ui.input(|i| {
             (
                 i.key_pressed(Key::ArrowUp),
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::ArrowLeft),
                 i.key_pressed(Key::ArrowRight),
-                i.key_pressed(Key::Enter),
             )
         });
         if up && sel > 0 {
@@ -124,12 +124,17 @@ impl TreeDialog {
                 self.scroll_to_selected = 2;
             }
         }
-        if enter {
-            result = TreeResult::Go(self.selected.clone());
+        // The tree handles arrows before any dialog button has keyboard focus.
+        if (left || right) && ui.memory(|m| m.focused().is_none()) {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowRight);
+            });
         }
         let row_h = 18.0;
         egui::Frame::new().fill(pal.list_bg).stroke(egui::Stroke::new(1.0, pal.border)).show(ui, |ui| {
-            egui::ScrollArea::vertical().max_height(420.0).auto_shrink([false, false]).show(ui, |ui| {
+            let height = crate::dialogs::list_height(ui, 420.0, 72.0);
+            crate::dialogs::scroll_panel_with(ui, pal, "directory-tree", height, |area, ui| area.auto_shrink([false, false]).show(ui, |ui| {
                 for (p, depth) in &rows {
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                     if *p == self.selected {
@@ -166,25 +171,19 @@ impl TreeDialog {
                         }
                         self.selected = p.clone();
                     }
-                    if resp.double_clicked() {
+                    if resp.double_clicked() || (resp.has_focus() && crate::dialogs::enter(ui)) {
                         result = TreeResult::Go(p.clone());
                     }
                 }
-            });
+            }));
         });
         ui.add_space(6.0);
         ui.add(egui::Label::new(egui::RichText::new(self.selected.to_string_lossy()).weak()).truncate());
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(egui::Button::new("Cancel").min_size(egui::vec2(84.0, 24.0))).clicked() {
-                    result = TreeResult::Close;
-                }
-                if ui.add(egui::Button::new("OK").min_size(egui::vec2(84.0, 24.0))).clicked() {
-                    result = TreeResult::Go(self.selected.clone());
-                }
-            });
-        });
-        result
+        match crate::dialogs::buttons(ui, &["OK", "Cancel"], Some(0)) {
+            Some(0) => TreeResult::Go(self.selected.clone()),
+            Some(_) => TreeResult::Close,
+            None => result,
+        }
     }
 }
 
@@ -197,7 +196,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("a").join("deep")).unwrap();
         std::fs::create_dir_all(d.path().join("b")).unwrap();
-        let mut t = TreeDialog::new(&d.path().join("a"), true);
+        let mut t = TreeDialog::new(&d.path().join("a"), ListOptions { show_hidden: true, show_system: true, ..Default::default() });
         t.root = d.path().to_path_buf();
         let rows = t.rows();
         let names: Vec<String> = rows.iter().skip(1).map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();

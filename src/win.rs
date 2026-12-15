@@ -1,39 +1,54 @@
 //! Win32 integration: drives, shell execution, recycle bin, file clipboard,
 //! shell icons, property sheets and a keyboard hook on the main window.
 
-use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
+pub mod admin_listing;
+pub mod file_operation;
+mod menu_site;
+pub mod places;
+
+use std::ffi::{OsString, c_void};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
     HGDIOBJ, ReleaseDC,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES, GetDiskFreeSpaceExW, GetDriveTypeW,
-    GetLogicalDrives, GetVolumeInformationW,
+    GetLogicalDrives, GetShortPathNameW, GetVolumeInformationW,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_HDROP;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_ADD, VK_CONTROL, VK_DIVIDE, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT};
+use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::System::SystemServices::{APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_ADD, VK_APPS, VK_BROWSER_BACK, VK_BROWSER_FORWARD, VK_CONTROL, VK_DELETE, VK_DIVIDE, VK_F10, VK_MENU, VK_MULTIPLY, VK_SHIFT, VK_SUBTRACT,
+};
 use windows::Win32::UI::Shell::{
-    DROPFILES, DefSubclassProc, DragQueryFileW, FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-    FOF_SILENT, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW,
-    SHFILEOPSTRUCTW, SHFileOperationW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
+    DROPFILES, DefSubclassProc, DragQueryFileW, HDROP, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    SHDefExtractIconW, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES,
     SHGetFileInfoW, SHOP_FILEPATH, SHObjectProperties, SetWindowSubclass, ShellExecuteExW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN,
-    WM_KEYUP, WM_MEASUREITEM, WM_MENUCHAR, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    DestroyIcon, FAPPCOMMAND_MASK, GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS,
+    WM_APPCOMMAND, WM_CHAR, WM_DRAWITEM, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MEASUREITEM, WM_MENUCHAR, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 use windows::core::PCWSTR;
+
+const WINDOWS_EPOCH_OFFSET: std::time::Duration = std::time::Duration::from_secs(11_644_473_600);
+
+fn time_from_ticks(ticks: u64) -> Option<std::time::SystemTime> {
+    (std::time::UNIX_EPOCH - WINDOWS_EPOCH_OFFSET)
+        .checked_add(std::time::Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100))
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -84,6 +99,63 @@ pub fn drives() -> Vec<DriveInfo> {
             DriveInfo { letter, kind }
         })
         .collect()
+}
+
+/// Returns the UNC path of an existing Windows drive mapping.
+pub fn mapped_drive_path(letter: char) -> Option<String> {
+    use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
+    use windows::core::PWSTR;
+
+    let local = wide(&format!("{letter}:"));
+    let mut buffer = vec![0u16; 260];
+    let mut len = buffer.len() as u32;
+    let mut status = unsafe { WNetGetConnectionW(pcwstr(&local), Some(PWSTR(buffer.as_mut_ptr())), &mut len) };
+    if status == ERROR_MORE_DATA {
+        buffer.resize(len as usize, 0);
+        status = unsafe { WNetGetConnectionW(pcwstr(&local), Some(PWSTR(buffer.as_mut_ptr())), &mut len) };
+    }
+    (status == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buffer[..buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len())]))
+}
+
+/// Lists network folders exposed by Windows Shell. Call on a listing thread.
+pub fn shell_network_folders(host: Option<&str>) -> Result<Vec<(String, Option<places::ShellId>)>, String> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN};
+    use windows::Win32::UI::Shell::{
+        BHID_EnumItems, FOLDERID_NetworkFolder, IEnumShellItems, IShellItem, KF_FLAG_DEFAULT, SHCreateItemFromParsingName,
+        SHGetKnownFolderItem, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.message())?;
+        let result = (|| -> windows::core::Result<_> {
+            let folder: IShellItem = match host {
+                Some(host) => SHCreateItemFromParsingName(pcwstr(&wide(&format!(r"\\{host}"))), None)?,
+                None => SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?,
+            };
+            let children: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+            let mut paths = Vec::new();
+            loop {
+                let mut next = [None];
+                children.Next(&mut next, None)?;
+                let [Some(item)] = next else { break };
+                if item.GetAttributes(SFGAO_FOLDER | SFGAO_HIDDEN).ok() != Some(SFGAO_FOLDER) {
+                    continue;
+                }
+                if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH).or_else(|_| item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)) {
+                    let path = name.to_string();
+                    CoTaskMemFree(Some(name.0.cast()));
+                    if let Ok(path) = path {
+                        paths.push((path, places::ShellId::from_item(&item).ok()));
+                    }
+                }
+            }
+            Ok(paths)
+        })();
+        CoUninitialize();
+        result.map_err(|e| e.message())
+    }
 }
 
 /// Volume label; may block on slow or disconnected drives, so call it off the UI thread.
@@ -146,31 +218,14 @@ pub fn show_properties(hwnd: Option<HWND>, path: &Path) {
     }
 }
 
-/// Moves files to the recycle bin. Returns Err with a message on failure.
-pub fn recycle(paths: &[PathBuf]) -> Result<(), String> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    // pFrom is a double-NUL-terminated list of NUL-separated paths.
-    let mut from: Vec<u16> = Vec::new();
-    for p in paths {
-        from.extend(p.as_os_str().encode_wide());
-        from.push(0);
-    }
-    from.push(0);
-    let mut op = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMATION.0 | FOF_SILENT.0 | FOF_NOERRORUI.0) as u16,
-        ..Default::default()
-    };
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc != 0 {
-        Err(format!("Could not move to recycle bin (error 0x{rc:X})"))
-    } else if op.fAnyOperationsAborted.as_bool() {
-        Err("Operation aborted".into())
-    } else {
-        Ok(())
+pub fn shield_icon() -> Option<IconImage> {
+    use windows::Win32::UI::Shell::{SHGetStockIconInfo, SHSTOCKICONINFO, SHGSI_ICON, SHGSI_SMALLICON, SIID_SHIELD};
+    let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+    unsafe {
+        SHGetStockIconInfo(SIID_SHIELD, SHGSI_ICON | SHGSI_SMALLICON, &mut info).ok()?;
+        let image = icon_to_rgba(info.hIcon);
+        let _ = DestroyIcon(info.hIcon);
+        image
     }
 }
 
@@ -256,6 +311,10 @@ pub fn icon_count(path: &str) -> u32 {
 /// or "runas" for administrator rights). `show` is a SW_ value. Returns the
 /// process handle when there is one; pass it to [`delete_when_done`].
 pub fn shell_execute_ex(hwnd: Option<HWND>, verb: &str, file: &str, params: &str, dir: Option<&Path>, show: i32) -> Result<Option<isize>, String> {
+    try_shell_execute_ex(hwnd, verb, file, params, dir, show).map_err(|e| e.message())
+}
+
+fn try_shell_execute_ex(hwnd: Option<HWND>, verb: &str, file: &str, params: &str, dir: Option<&Path>, show: i32) -> windows::core::Result<Option<isize>> {
     let (verb_w, file_w, params_w) = (wide(verb), wide(file), wide(params));
     let dir_w = dir.map(wide_path);
     let mut info = SHELLEXECUTEINFOW {
@@ -272,7 +331,7 @@ pub fn shell_execute_ex(hwnd: Option<HWND>, verb: &str, file: &str, params: &str
         nShow: show,
         ..Default::default()
     };
-    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.message())?;
+    unsafe { ShellExecuteExW(&mut info) }?;
     Ok((!info.hProcess.is_invalid()).then_some(info.hProcess.0 as isize))
 }
 
@@ -388,7 +447,7 @@ fn icon_to_rgba(icon: HICON) -> Option<IconImage> {
 }
 
 // ---------------------------------------------------------------------------
-// File clipboard (CF_HDROP + "Preferred DropEffect", compatible with Explorer)
+// Text and file clipboard (CF_HDROP + "Preferred DropEffect", compatible with Explorer)
 
 const DROPEFFECT_COPY: u32 = 1;
 const DROPEFFECT_MOVE: u32 = 2;
@@ -397,6 +456,30 @@ const DROPEFFECT_LINK: u32 = 4;
 fn drop_effect_format() -> u32 {
     let name = wide("Preferred DropEffect");
     unsafe { RegisterClipboardFormatW(pcwstr(&name)) }
+}
+
+pub fn clipboard_has_text() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32).is_ok() }
+}
+
+pub fn clipboard_text() -> Option<String> {
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let result = (|| {
+            let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT.0 as u32).ok()?.0);
+            let units = GlobalSize(handle) / size_of::<u16>();
+            let ptr = GlobalLock(handle).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let data = std::slice::from_raw_parts(ptr, units);
+            let text = data.iter().position(|&unit| unit == 0).map(|end| String::from_utf16_lossy(&data[..end]));
+            let _ = GlobalUnlock(handle);
+            text
+        })();
+        let _ = CloseClipboard();
+        result
+    }
 }
 
 unsafe fn global_from_bytes(bytes: &[u8]) -> Option<HGLOBAL> {
@@ -480,8 +563,8 @@ pub fn get_clipboard_files() -> Option<(Vec<PathBuf>, bool)> {
 // Keyboard hook on the main window.
 //
 // egui-winit maps NumpadAdd/NumpadSubtract to the same keys as the main
-// keyboard and turns Ctrl+C/X/V into text clipboard events (with no event at
-// all when the clipboard holds files). Total Commander gives these keys
+// keyboard and turns Ctrl+C/X/V and Shift+Delete into clipboard events
+// (with no paste event when the clipboard holds files). Total Commander gives these keys
 // file-panel meanings, so we intercept them natively while the file panel
 // has the keyboard.
 
@@ -493,6 +576,26 @@ pub struct RawKey {
     pub alt: bool,
 }
 
+impl RawKey {
+    pub(crate) const MENU_TOGGLE: Self = Self { vk: VK_MENU.0, ctrl: false, shift: false, alt: false };
+    pub(crate) const BROWSER_BACK: Self = Self { vk: VK_BROWSER_BACK.0, ctrl: false, shift: false, alt: false };
+    pub(crate) const BROWSER_FORWARD: Self = Self { vk: VK_BROWSER_FORWARD.0, ctrl: false, shift: false, alt: false };
+
+    pub fn is_shift_delete(self) -> bool {
+        self.vk == VK_DELETE.0 && self.shift && !self.ctrl && !self.alt
+    }
+
+    pub fn numpad_symbol(self) -> Option<&'static str> {
+        match self.vk {
+            VK_NUM_PLUS => Some("+"),
+            VK_NUM_MINUS => Some("-"),
+            VK_NUM_STAR => Some("*"),
+            VK_NUM_SLASH => Some("/"),
+            _ => None,
+        }
+    }
+}
+
 pub const VK_NUM_PLUS: u16 = VK_ADD.0;
 pub const VK_NUM_MINUS: u16 = VK_SUBTRACT.0;
 pub const VK_NUM_STAR: u16 = VK_MULTIPLY.0;
@@ -501,6 +604,7 @@ pub const VK_NUM_SLASH: u16 = VK_DIVIDE.0;
 /// Set by the app every frame: true while keys belong to the file panel.
 pub static PANEL_KEYS: AtomicBool = AtomicBool::new(false);
 static SWALLOW_CHAR: AtomicBool = AtomicBool::new(false);
+static BARE_ALT: AtomicBool = AtomicBool::new(false);
 static RAW_KEYS: Mutex<Vec<RawKey>> = Mutex::new(Vec::new());
 static EGUI_CTX: OnceLock<egui::Context> = OnceLock::new();
 
@@ -521,6 +625,17 @@ pub fn shift_down() -> bool {
     down(VK_SHIFT.0)
 }
 
+fn browser_app_command(lparam: LPARAM) -> Option<RawKey> {
+    let command = (lparam.0 as u32 >> 16) & !FAPPCOMMAND_MASK;
+    if command == APPCOMMAND_BROWSER_BACKWARD.0 {
+        Some(RawKey::BROWSER_BACK)
+    } else if command == APPCOMMAND_BROWSER_FORWARD.0 {
+        Some(RawKey::BROWSER_FORWARD)
+    } else {
+        None
+    }
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -536,16 +651,39 @@ unsafe extern "system" fn subclass_proc(
         }
     }
     match msg {
+        WM_APPCOMMAND => {
+            // Some mouse drivers send this directly instead of an XBUTTON event.
+            if let Some(key) = browser_app_command(lparam) {
+                push_raw_key(key);
+                if let Some(ctx) = EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+                return LRESULT(1);
+            }
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             SWALLOW_CHAR.store(false, Ordering::Relaxed);
+            let vk = wparam.0 as u16;
+            let repeat = lparam.0 & (1 << 30) != 0;
+            // Only Windows can distinguish a held key after the shell menu takes key-up.
+            if repeat && (vk == VK_APPS.0 || vk == VK_F10.0) {
+                return LRESULT(0);
+            }
+            if vk != VK_MENU.0 || !repeat {
+                BARE_ALT.store(vk == VK_MENU.0 && !down(VK_CONTROL.0) && !down(VK_SHIFT.0), Ordering::Relaxed);
+            }
             if PANEL_KEYS.load(Ordering::Relaxed) {
-                let vk = wparam.0 as u16;
                 let key = RawKey { vk, ctrl: down(VK_CONTROL.0), shift: down(VK_SHIFT.0), alt: down(VK_MENU.0) };
-                let numpad = matches!(vk, v if v == VK_ADD.0 || v == VK_SUBTRACT.0 || v == VK_MULTIPLY.0 || v == VK_DIVIDE.0);
+                let numpad = key.numpad_symbol().is_some();
                 let clip = key.ctrl && !key.alt && matches!(vk, 0x43 | 0x58 | 0x56); // C X V
-                if numpad || clip {
-                    RAW_KEYS.lock().unwrap().push(key);
-                    SWALLOW_CHAR.store(true, Ordering::Relaxed);
+                let shift_delete = key.is_shift_delete();
+                // A held Delete key must not reopen the confirmation after it is dismissed.
+                if shift_delete && repeat {
+                    return LRESULT(0);
+                }
+                if numpad || clip || shift_delete {
+                    push_raw_key(key);
+                    SWALLOW_CHAR.store(numpad || clip, Ordering::Relaxed);
                     if let Some(ctx) = EGUI_CTX.get() {
                         ctx.request_repaint();
                     }
@@ -556,11 +694,22 @@ unsafe extern "system" fn subclass_proc(
         WM_CHAR | WM_SYSCHAR if SWALLOW_CHAR.swap(false, Ordering::Relaxed) => return LRESULT(0),
         WM_KEYUP | WM_SYSKEYUP => {
             let vk = wparam.0 as u16;
+            // egui exposes Alt as a modifier, so a press and release between frames
+            // would otherwise be invisible to the menu bar.
+            if vk == VK_MENU.0 && BARE_ALT.swap(false, Ordering::Relaxed) {
+                push_raw_key(RawKey::MENU_TOGGLE);
+                if let Some(ctx) = EGUI_CTX.get() {
+                    ctx.request_repaint();
+                }
+            }
             if PANEL_KEYS.load(Ordering::Relaxed)
                 && (vk == VK_ADD.0 || vk == VK_SUBTRACT.0 || vk == VK_MULTIPLY.0 || vk == VK_DIVIDE.0)
             {
                 return LRESULT(0);
             }
+        }
+        WM_KILLFOCUS | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            BARE_ALT.store(false, Ordering::Relaxed);
         }
         // Alt or F10 alone would enter the (invisible) system menu loop and
         // freeze rendering; keep Alt+Space working.
@@ -585,6 +734,44 @@ pub fn hwnd_of(handle: &impl raw_window_handle::HasWindowHandle) -> Option<HWND>
     }
 }
 
+/// Fits the hidden main window, including decorations, in its monitor's work area.
+pub fn fit_startup_window(hwnd: HWND, center: bool) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromRect};
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+
+    let mut bounds = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut bounds) }.is_err() {
+        return;
+    }
+    // Both rectangles are in screen pixels, independent of egui's scale factor.
+    let monitor = unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTONULL) };
+    let detached = monitor.is_invalid();
+    let monitor = if detached { unsafe { MonitorFromRect(&bounds, MONITOR_DEFAULTTOPRIMARY) } } else { monitor };
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return;
+    }
+    if let Some(fit) = fit_window_to_work_area(bounds, info.rcWork, center || detached).filter(|fit| *fit != bounds) {
+        let _ = unsafe {
+            SetWindowPos(hwnd, None, fit.left, fit.top, fit.right - fit.left, fit.bottom - fit.top, SWP_NOACTIVATE | SWP_NOZORDER)
+        };
+    }
+}
+
+fn fit_window_to_work_area(bounds: RECT, work: RECT, center: bool) -> Option<RECT> {
+    let width = (bounds.right - bounds.left).min(work.right - work.left);
+    let height = (bounds.bottom - bounds.top).min(work.bottom - work.top);
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let place = |start: i32, min: i32, max: i32, size: i32| {
+        if center { min + (max - min - size) / 2 } else { start.clamp(min, max - size) }
+    };
+    let left = place(bounds.left, work.left, work.right, width);
+    let top = place(bounds.top, work.top, work.bottom, height);
+    Some(RECT { left, top, right: left + width, bottom: top + height })
+}
+
 /// Dark or light title bar (Windows 10 1809+).
 pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -599,10 +786,28 @@ pub fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     }
 }
 
-/// Sets the title bar of this process's top-level window with the given title
-/// (child viewports don't expose their handle). Other programs, Total
-/// Commander among them, can have windows with the same title.
 pub fn set_dark_title_bar_by_title(title: &str, dark: bool) {
+    for_each_owned_window(title, |hwnd| set_dark_title_bar(hwnd, dark));
+}
+
+/// Overrides the caption background and text together, or restores Windows colors.
+pub fn set_title_bar_by_title(title: &str, dark: bool, colors: Option<(egui::Color32, egui::Color32)>) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_TEXT_COLOR, DwmSetWindowAttribute};
+
+    let color_ref = |color: egui::Color32| u32::from_le_bytes([color.r(), color.g(), color.b(), 0]);
+    let (background, text) = colors.map_or((DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT), |(bg, fg)| (color_ref(bg), color_ref(fg)));
+    for_each_owned_window(title, |hwnd| {
+        set_dark_title_bar(hwnd, dark);
+        for (attr, color) in [(DWMWA_CAPTION_COLOR, background), (DWMWA_TEXT_COLOR, text)] {
+            unsafe {
+                let _ = DwmSetWindowAttribute(hwnd, attr, (&raw const color).cast(), size_of::<u32>() as u32);
+            }
+        }
+    });
+}
+
+/// Child viewports lack a native handle. Limit title matches to this process.
+fn for_each_owned_window(title: &str, mut apply: impl FnMut(HWND)) {
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
     let title = wide(title);
     let mut after = None;
@@ -611,8 +816,7 @@ pub fn set_dark_title_bar_by_title(title: &str, dark: bool) {
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             if pid == std::process::id() {
-                set_dark_title_bar(hwnd, dark);
-                return;
+                apply(hwnd);
             }
             after = Some(hwnd);
         }
@@ -633,6 +837,42 @@ pub fn spawn_hidden(program: &str, args_raw: &str, dir: Option<&Path>) -> std::i
 
 fn spawn_with_flags(program: &str, args_raw: &str, dir: Option<&Path>, flags: u32) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
+    command_with_raw_args(Path::new(program), args_raw, dir).creation_flags(flags).spawn().map(|_| ())
+}
+
+pub fn is_long_path(path: &Path) -> bool {
+    path.as_os_str().encode_wide().count() >= MAX_PATH as usize
+}
+
+/// Starts a fully qualified executable without the shell's path parsing.
+/// The returned process handle can be used to clean up temporary arguments.
+pub fn spawn_executable(program: &Path, args_raw: &str, dir: Option<&Path>, show: u16) -> std::io::Result<isize> {
+    use std::os::windows::io::IntoRawHandle;
+    use std::os::windows::process::CommandExt;
+    use windows::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let short_dir = dir.filter(|p| is_long_path(p)).map(short_working_directory).transpose()?;
+    let dir = short_dir.as_deref().or(dir);
+    let child = command_with_raw_args(program, args_raw, dir).creation_flags(CREATE_NEW_CONSOLE.0).show_window(show).spawn()?;
+    Ok(child.into_raw_handle() as isize)
+}
+
+fn short_working_directory(path: &Path) -> std::io::Result<PathBuf> {
+    // CreateProcessW limits the working directory to MAX_PATH.
+    let full = wide_path(&path.canonicalize()?);
+    let mut buffer = [0; MAX_PATH as usize + 8]; // Allow for a verbatim path prefix.
+    let len = unsafe { GetShortPathNameW(pcwstr(&full), Some(&mut buffer)) } as usize;
+    if (1..buffer.len()).contains(&len) {
+        let short = crate::vfs::normalize_dir(Path::new(&OsString::from_wide(&buffer[..len])));
+        if short.is_absolute() && !is_long_path(&short) {
+            return Ok(short);
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("Windows cannot start a process with this Start path. Select a shorter working directory: {}", path.display())))
+}
+
+fn command_with_raw_args(program: &Path, args_raw: &str, dir: Option<&Path>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new(program);
     if !args_raw.is_empty() {
         cmd.raw_arg(args_raw);
@@ -640,7 +880,7 @@ fn spawn_with_flags(program: &str, args_raw: &str, dir: Option<&Path>, flags: u3
     if let Some(d) = dir {
         cmd.current_dir(d);
     }
-    cmd.creation_flags(flags).spawn().map(|_| ())
+    cmd
 }
 
 /// Whether an executable is a Windows (GUI) program rather than a console
@@ -790,6 +1030,7 @@ fn forward_menu_msg(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT>
 pub enum MenuOutcome {
     Cancelled,
     Invoked,
+    OpenInPanel,
     /// The user picked "Rename"; the file manager renames inline itself.
     Rename,
 }
@@ -862,57 +1103,87 @@ pub fn drag_files_out(hwnd: HWND, paths: &[PathBuf]) -> Result<u32, String> {
 /// `client_pt` is in physical pixels relative to the window's client area;
 /// `None` uses the mouse position.
 pub fn shell_context_menu(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
-    use windows::Win32::UI::Shell::IContextMenu;
+    use windows::Win32::UI::Shell::{CMF_CANRENAME, IContextMenu};
     if paths.is_empty() {
         return Ok(MenuOutcome::Cancelled);
     }
     with_shell_items(paths, |folder, children| unsafe {
         let cm: IContextMenu = folder.GetUIObjectOf(hwnd, children, None)?;
-        track_shell_menu(hwnd, &cm, client_pt, extended)
+        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false)
     })
 }
 
 /// Shows Explorer's menu for the empty area of a folder (View, Paste,
 /// New > Folder / Text Document / ..., Properties and what other programs add).
 pub fn shell_background_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
-    let cm = folder_background_menu(hwnd, dir)?;
-    unsafe { track_shell_menu(hwnd, &cm, client_pt, extended) }.map_err(|e| e.message())
+    use windows::Win32::UI::Shell::CMF_CANRENAME;
+    let (cm, _site) = folder_background_menu(hwnd, dir)?;
+    unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false) }.map_err(|e| e.message())
+}
+
+/// Shows the Windows Recycle Bin menu above the Delete button.
+pub fn shell_recycle_bin_menu(hwnd: HWND, client_pt: (i32, i32), extended: bool) -> Result<(), String> {
+    let cm = recycle_bin_menu(hwnd).map_err(|e| e.message())?;
+    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN, false) }.map(|_| ()).map_err(|e| e.message())
+}
+
+fn recycle_bin_menu(hwnd: HWND) -> windows::core::Result<windows::Win32::UI::Shell::IContextMenu> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_RecycleBinFolder, IShellFolder, SHBindToParent, SHGetKnownFolderIDList};
+    unsafe {
+        let pidl = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None)?;
+        let mut child = std::ptr::null_mut();
+        let result = SHBindToParent::<IShellFolder>(pidl, Some(&mut child))
+            .and_then(|parent| parent.GetUIObjectOf(hwnd, &[child.cast_const()], None));
+        CoTaskMemFree(Some(pidl.cast()));
+        result
+    }
 }
 
 /// The background context menu of `dir`, from the folder's own view object.
-fn folder_background_menu(hwnd: HWND, dir: &Path) -> Result<windows::Win32::UI::Shell::IContextMenu, String> {
+fn folder_background_menu(hwnd: HWND, dir: &Path) -> Result<(windows::Win32::UI::Shell::IContextMenu, Option<menu_site::MenuSiteRegistration>), String> {
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-    use windows::Win32::UI::Shell::{ILFree, IShellFolder, SHBindToObject, SHParseDisplayName};
+    use windows::Win32::UI::Shell::{IContextMenu, ILFree, IShellFolder, SHBindToObject, SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
     unsafe {
         let w = wide_path(dir);
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         SHParseDisplayName(pcwstr(&w), None, &mut pidl, 0, None).map_err(|e| format!("{}: {}", dir.display(), e.message()))?;
-        let result = (|| {
+        let result = (|| -> windows::core::Result<_> {
             let folder: IShellFolder = SHBindToObject(None, pidl, None)?;
-            folder.CreateViewObject(hwnd)
+            let menu: IContextMenu = folder.CreateViewObject(hwnd)?;
+            let site = SHCreateShellItemArrayFromIDLists(&[pidl.cast_const()]).ok()
+                .and_then(|items| menu_site::MenuSiteRegistration::attach(&menu, hwnd, folder, items));
+            Ok((menu, site))
         })();
         ILFree(Some(pidl));
         result.map_err(|e| e.message())
     }
 }
 
+fn shell_menu_flags(extended: bool) -> u32 {
+    use windows::Win32::UI::Shell::{CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL};
+    CMF_NORMAL | CMF_EXPLORE | if extended { CMF_EXTENDEDVERBS } else { 0 }
+}
+
 /// Fills a popup menu from `cm`, tracks it at `client_pt` (or the mouse) and
 /// runs the chosen command.
-unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextMenu, client_pt: Option<(i32, i32)>, extended: bool) -> windows::core::Result<MenuOutcome> {
+unsafe fn track_shell_menu(
+    hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextMenu, client_pt: Option<(i32, i32)>, flags: u32, alignment: TRACK_POPUP_MENU_FLAGS,
+    open_in_panel: bool,
+) -> windows::core::Result<MenuOutcome> {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::Shell::{
-        CMF_CANRENAME, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+        CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
         GCS_VERBW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreatePopupMenu, DestroyMenu, GetCursorPos, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+        CreatePopupMenu, GetCursorPos, SetForegroundWindow, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
     };
-    use windows::core::{PCSTR, PSTR};
+    use windows::core::{Owned, PCSTR, PSTR};
     const CMIC_MASK_UNICODE: u32 = 0x4000;
     unsafe {
-        let menu = CreatePopupMenu()?;
-        let flags = CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME | if extended { CMF_EXTENDEDVERBS } else { 0 };
-        cm.QueryContextMenu(menu, 0, 1, 0x7FFF, flags).ok()?;
+        let menu = Owned::new(CreatePopupMenu()?);
+        cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, flags).ok()?;
         let mut pt = POINT::default();
         match client_pt {
             Some((x, y)) => {
@@ -925,16 +1196,19 @@ unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextM
         // the window procedure forwards while this menu is open.
         ACTIVE_MENU.with(|m| *m.borrow_mut() = Some(cm.clone()));
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenuEx(menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, pt.x, pt.y, hwnd, None).0;
+        let cmd = TrackPopupMenuEx(*menu, (TPM_RETURNCMD | TPM_RIGHTBUTTON | alignment).0, pt.x, pt.y, hwnd, None).0;
         ACTIVE_MENU.with(|m| *m.borrow_mut() = None);
         let outcome = if cmd > 0 {
             let id = (cmd - 1) as usize;
             let mut verb = [0u16; 64];
-            let is_rename = cm.GetCommandString(id, GCS_VERBW, None, PSTR(verb.as_mut_ptr() as *mut u8), verb.len() as u32).is_ok() && {
-                let len = verb.iter().position(|&c| c == 0).unwrap_or(0);
-                String::from_utf16_lossy(&verb[..len]).eq_ignore_ascii_case("rename")
+            let verb = if cm.GetCommandString(id, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok() {
+                String::from_utf16_lossy(&verb).trim_end_matches('\0').to_ascii_lowercase()
+            } else {
+                String::new()
             };
-            if is_rename {
+            if open_in_panel && matches!(verb.as_str(), "open" | "explore") {
+                MenuOutcome::OpenInPanel
+            } else if verb == "rename" {
                 MenuOutcome::Rename
             } else {
                 let info = CMINVOKECOMMANDINFOEX {
@@ -953,7 +1227,6 @@ unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextM
         } else {
             MenuOutcome::Cancelled
         };
-        let _ = DestroyMenu(menu);
         Ok(outcome)
     }
 }
@@ -961,6 +1234,66 @@ unsafe fn track_shell_menu(hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextM
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_window_fits_the_work_area_with_its_frame() {
+        let rect = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let primary = rect(0, 40, 1920, 1080);
+        assert_eq!(fit_window_to_work_area(rect(800, 400, 4600, 2200), primary, false), Some(primary));
+        assert_eq!(fit_window_to_work_area(rect(2020, 200, 3120, 1020), primary, true), Some(rect(410, 150, 1510, 970)));
+        assert_eq!(fit_window_to_work_area(rect(1000, -25, 2000, 795), primary, false), Some(rect(920, 40, 1920, 860)));
+
+        let secondary = rect(-2560, -200, 0, 1190);
+        let saved = rect(-2200, -90, -1000, 850);
+        assert_eq!(fit_window_to_work_area(saved, secondary, false), Some(saved));
+        assert_eq!(fit_window_to_work_area(saved, RECT::default(), true), None);
+    }
+
+    #[test]
+    fn starts_an_executable_from_a_long_windows_path() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut dir = temp.path().to_path_buf();
+        while dir.as_os_str().encode_wide().count() < MAX_PATH as usize + 20 {
+            dir.push("nested folder with spaces");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Test application.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &target).unwrap();
+
+        let args = "--list --exact win::tests::finds_exe_names_on_batch_lines";
+        let cwd = match short_working_directory(&dir) {
+            Ok(short) => {
+                assert_eq!(short.canonicalize().unwrap(), dir.canonicalize().unwrap());
+                dir.as_path()
+            }
+            Err(_) => {
+                let err = spawn_executable(&target, args, Some(&dir), 0).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+                temp.path()
+            }
+        };
+        let raw = spawn_executable(&target, args, Some(cwd), 0).unwrap();
+        // The helper transfers ownership of a valid process handle.
+        let process = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+        let handle = HANDLE(process.as_raw_handle());
+        assert_eq!(unsafe { WaitForSingleObject(handle, 15_000) }, WAIT_OBJECT_0);
+        let mut exit_code = 0;
+        unsafe { GetExitCodeProcess(handle, &mut exit_code) }.unwrap();
+        assert_eq!(exit_code, 0);
+    }
+
+    #[test]
+    fn browser_app_command_decodes_both_directions_and_ignores_other_commands() {
+        use windows::Win32::UI::WindowsAndMessaging::FAPPCOMMAND_MOUSE;
+        let message = |command: u32| LPARAM(((command | FAPPCOMMAND_MOUSE) << 16 | 0x0008) as isize);
+        assert_eq!(browser_app_command(message(APPCOMMAND_BROWSER_BACKWARD.0)), Some(RawKey::BROWSER_BACK));
+        assert_eq!(browser_app_command(message(APPCOMMAND_BROWSER_FORWARD.0)), Some(RawKey::BROWSER_FORWARD));
+        assert_eq!(browser_app_command(message(3)), None);
+    }
 
     #[test]
     fn finds_exe_names_on_batch_lines() {
@@ -1027,6 +1360,82 @@ mod tests {
     }
 
     #[test]
+    fn windows_recycle_bin_menu_offers_properties() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        use windows::Win32::UI::Shell::GCS_VERBW;
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, GetMenuItemCount, GetMenuItemID};
+        use windows::core::{Owned, PSTR};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let cm = recycle_bin_menu(HWND::default()).unwrap();
+            let menu = Owned::new(CreatePopupMenu().unwrap());
+            cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, shell_menu_flags(false)).ok().unwrap();
+            let has_properties = (0..GetMenuItemCount(Some(*menu))).any(|index| {
+                let id = GetMenuItemID(*menu, index);
+                let mut verb = [0u16; 64];
+                id != 0 && id != u32::MAX
+                    && cm.GetCommandString(id as usize - 1, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok()
+                    && String::from_utf16_lossy(&verb).trim_end_matches('\0').eq_ignore_ascii_case("properties")
+            });
+            assert!(has_properties, "The Windows Recycle Bin menu should expose the Properties command");
+        }
+    }
+
+    #[test]
+    fn folder_background_sharing_submenu() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize, IServiceProvider};
+        use windows::Win32::System::Ole::IObjectWithSite;
+        use windows::Win32::UI::Shell::{IFolderView, IShellItem, IShellItemArray, SHCreateItemFromParsingName, SICHINT_CANONICAL, SVGIO_SELECTION};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreatePopupMenu, CreateWindowExW, DestroyWindow, GetMenuItemCount, GetMenuStringW, GetSubMenu,
+            MF_BYPOSITION, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::{Interface, Owned, w};
+
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let hwnd = CreateWindowExW(Default::default(), w!("STATIC"), w!("Shell menu test"), WS_OVERLAPPEDWINDOW,
+                0, 0, 180, 90, None, None, None, None).unwrap();
+            let (cm, site) = folder_background_menu(hwnd, dir.path()).unwrap();
+            {
+                let provider: IServiceProvider = cm.cast::<IObjectWithSite>().unwrap().GetSite().unwrap();
+                let view: IFolderView = provider.QueryService(&IFolderView::IID).unwrap();
+                let items: IShellItemArray = view.Items(SVGIO_SELECTION).unwrap();
+                let expected: IShellItem = SHCreateItemFromParsingName(pcwstr(&wide_path(dir.path())), None).unwrap();
+                assert_eq!(items.GetCount().unwrap(), 1);
+                assert_eq!(items.GetItemAt(0).unwrap().Compare(&expected, SICHINT_CANONICAL.0 as u32).unwrap(), 0);
+            }
+            let menu = Owned::new(CreatePopupMenu().unwrap());
+            cm.QueryContextMenu(*menu, 0, 1, 0x7FFF, shell_menu_flags(false)).ok().unwrap();
+            let label = |menu, index| {
+                let mut buf = [0u16; 128];
+                let len = GetMenuStringW(menu, index, Some(&mut buf), MF_BYPOSITION).max(0) as usize;
+                String::from_utf16_lossy(&buf[..len]).replace('&', "")
+            };
+            // Some installations hide this command or use a localized title.
+            let observed = (0..GetMenuItemCount(Some(*menu))).find(|&i| label(*menu, i as u32) == "Give access to").map(|i| {
+                let sub = GetSubMenu(*menu, i);
+                ACTIVE_MENU.with(|active| *active.borrow_mut() = Some(cm.clone()));
+                let handled = forward_menu_msg(WM_INITMENUPOPUP, WPARAM(sub.0 as usize), LPARAM(i as isize));
+                ACTIVE_MENU.with(|active| *active.borrow_mut() = None);
+                let children: Vec<_> = (0..GetMenuItemCount(Some(sub))).map(|j| label(sub, j as u32)).collect();
+                (handled, children)
+            });
+            drop(menu);
+            drop(site);
+            drop(cm);
+            let _ = DestroyWindow(hwnd);
+            CoUninitialize();
+            if let Some((handled, children)) = observed {
+                assert!(handled.is_some() && children.iter().any(|title| !title.is_empty()), "{children:?}");
+                println!("Give access to submenu: {children:?}");
+            }
+        }
+    }
+
+    #[test]
     fn folder_background_menu_creates_new_items() {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
         use windows::Win32::UI::Shell::{CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, GCS_VERBW, IContextMenu3};
@@ -1036,7 +1445,7 @@ mod tests {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
-        let cm = folder_background_menu(HWND::default(), dir.path()).unwrap();
+        let (cm, _site) = folder_background_menu(HWND::default(), dir.path()).unwrap();
         unsafe {
             let menu = CreatePopupMenu().unwrap();
             cm.QueryContextMenu(menu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE).ok().unwrap();

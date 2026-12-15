@@ -29,11 +29,31 @@ impl Side {
 }
 
 /// Which files the panel shows (Ctrl+F10/F11/F12).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileFilter {
     All,
     Programs,
     Custom(String),
+}
+
+impl FileFilter {
+    const PROGRAMS: &'static str = "*.exe;*.com;*.bat;*.cmd;*.ps1;*.msi;*.lnk";
+
+    pub fn from_mask(mask: &str) -> Self {
+        match mask.trim() {
+            "" | "*" | "*.*" => Self::All,
+            Self::PROGRAMS => Self::Programs,
+            mask => Self::Custom(mask.to_owned()),
+        }
+    }
+
+    pub fn mask(&self) -> &str {
+        match self {
+            Self::All => "*.*",
+            Self::Programs => Self::PROGRAMS,
+            Self::Custom(mask) => mask,
+        }
+    }
 }
 
 /// Caches opened ZIP indexes by path and modification time.
@@ -67,7 +87,28 @@ pub struct Stats {
 }
 
 /// Result of reading a location: entries plus the archive index, if any.
-pub type Listing = Result<(Vec<FileEntry>, Option<Arc<ArchiveIndex>>), String>;
+pub type Listing = Result<(Vec<FileEntry>, Option<Arc<ArchiveIndex>>), ListingError>;
+
+#[derive(Debug)]
+pub struct ListingError {
+    pub message: String,
+    pub denied: Option<PathBuf>,
+}
+
+impl From<String> for ListingError {
+    fn from(message: String) -> Self {
+        Self { message, denied: None }
+    }
+}
+
+impl ListingError {
+    pub fn filesystem(path: &std::path::Path, error: std::io::Error) -> Self {
+        Self {
+            message: format!("{}: {error}", path.display()),
+            denied: (error.kind() == std::io::ErrorKind::PermissionDenied).then(|| path.to_owned()),
+        }
+    }
+}
 
 static NEXT_TAB_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -76,7 +117,7 @@ pub fn read_fs(path: &std::path::Path, branch: bool, opts: ListOptions) -> Listi
     if branch {
         Ok((vfs::list_branch(path, opts, 200_000), None))
     } else {
-        vfs::list_fs(path, opts).map(|v| (v, None)).map_err(|e| format!("{}: {}", path.display(), e))
+        vfs::list_fs(path, opts).map(|v| (v, None)).map_err(|e| ListingError::filesystem(path, e))
     }
 }
 
@@ -91,14 +132,98 @@ pub fn read_remote(conn: &crate::remote::Connection, path: &str, opts: ListOptio
     Ok((out, None))
 }
 
+pub fn read_shell(loc: &Location, opts: ListOptions) -> Listing {
+    use crate::format::ATTR_DIRECTORY;
+    use std::os::windows::fs::MetadataExt;
+    let Location::Shell { name, title, .. } = loc else { unreachable!() };
+    let parent = Arc::new(loc.clone());
+    let mut entries = vec![FileEntry::parent_entry(None, ATTR_DIRECTORY)];
+    crate::win::places::enumerate(name, opts.show_hidden, |item| {
+        let mut path = item.path;
+        // A drive root is a navigation link, never a candidate for Delete or Move.
+        let navigation = if path.as_ref().is_some_and(|p| p.parent().is_none()) {
+            path.take().map(Location::fs)
+        } else {
+            item.parsing_name.filter(|id| id != name).map(|id| Location::Shell {
+                title: item.label.clone(), name: id, parent: Some(parent.clone()),
+            })
+        };
+        let meta = path.as_ref().and_then(|p| std::fs::symlink_metadata(p).ok());
+        let is_dir = navigation.is_some() || meta.as_ref().map_or(item.directory, |m| m.is_dir());
+        let attrs = meta.as_ref().map_or(if is_dir { ATTR_DIRECTORY } else { 0 }, |m| m.file_attributes());
+        if !opts.shows(attrs) {
+            return;
+        }
+        let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or(item.label);
+        let shell = Some(Arc::new(vfs::ShellTarget { navigation, id: item.id, original_path: item.original_path }));
+        entries.push(FileEntry {
+            name, is_dir, is_parent: false, attrs,
+            size: if is_dir { 0 } else { meta.as_ref().map_or(item.size, |m| m.file_size()) },
+            modified: meta.and_then(|m| m.modified().ok()).or(item.modified),
+            selected: false, dir_size: None, full_path: path, shell, display: None, mode: None,
+        });
+    }).map_err(|e| format!("{title}: {e}"))?;
+    Ok((entries, None))
+}
+
+pub fn read_network(host: Option<&str>, mapped: &[String]) -> Listing {
+    let shell = crate::win::shell_network_folders(host);
+    let paths = shell.iter().flatten().map(|(path, id)| (path.as_str(), id.clone()))
+        .chain(mapped.iter().map(|path| (path.as_str(), None)));
+    let entries = network_rows(host, paths);
+    if entries.len() == 1 && host.is_some() {
+        shell.map_err(|e| format!("{}: {e}", Location::Network(host.map(str::to_owned)).display()))?;
+    }
+    Ok((entries, None))
+}
+
+pub fn network_entries<'a>(host: Option<&str>, paths: impl IntoIterator<Item = &'a str>) -> Vec<FileEntry> {
+    network_rows(host, paths.into_iter().map(|path| (path, None)))
+}
+
+fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str, Option<crate::win::places::ShellId>)>) -> Vec<FileEntry> {
+    let mut names = HashSet::new();
+    let mut entries = vec![FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY)];
+    for (path, id) in paths {
+        let Some((computer, child)) = vfs::unc_parts(path) else { continue };
+        let name = match host {
+            None => computer,
+            Some(host) if computer.eq_ignore_ascii_case(host) => child.split('\\').next().unwrap_or_default(),
+            _ => continue,
+        };
+        if name.is_empty() || matches!(name, "." | "..") || !names.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        // A mapped share can also supply a computer name. Its menu would target the wrong row.
+        let exact = if host.is_some() { child == name } else { child.is_empty() };
+        let shell = id.filter(|_| exact).map(|id| Arc::new(vfs::ShellTarget {
+            id: Some(id), navigation: None, original_path: None,
+        }));
+        entries.push(FileEntry {
+            name: name.to_owned(),
+            is_dir: true,
+            is_parent: false,
+            size: 0,
+            modified: None,
+            attrs: crate::format::ATTR_DIRECTORY,
+            selected: false,
+            dir_size: None,
+            shell,
+            full_path: None,
+            display: None,
+            mode: None,
+        });
+    }
+    entries
+}
+
 pub struct Tab {
     /// Stable identity, used to route results of background listings.
     pub id: u64,
     /// Location being read in the background (slow drives, servers); the
     /// old entries stay visible meanwhile.
     pub loading: Option<Location>,
-    /// History to restore once a background history jump has finished.
-    pub pending_history: Option<(Vec<Location>, usize)>,
+    pub listing_generation: u64,
     pub loc: Location,
     pub entries: Vec<FileEntry>,
     pub cursor: usize,
@@ -116,7 +241,7 @@ pub struct Tab {
     pub history: Vec<Location>,
     pub hist_pos: usize,
     pub error: Option<String>,
-    pub saved_selection: Vec<String>,
+    saved_selection: Vec<EntryKey>,
     pub zip: Option<Arc<ArchiveIndex>>,
     /// Anchor for Shift+click range selection.
     pub anchor: Option<usize>,
@@ -124,10 +249,11 @@ pub struct Tab {
     pub follow_cursor: bool,
     /// Rows that fit in the list area (updated while drawing).
     pub page_rows: usize,
-    /// Columns of the thumbnails grid (1 in the other views).
+    /// Visible columns in brief and thumbnails view (1 in full view).
     pub grid_cols: usize,
     pub loaded_at: Instant,
-    pub locked: bool,
+    /// A locked tab uses the folder caption when the stored name is empty.
+    pub locked_name: Option<String>,
 }
 
 impl Tab {
@@ -135,7 +261,7 @@ impl Tab {
         Tab {
             id: NEXT_TAB_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             loading: None,
-            pending_history: None,
+            listing_generation: 0,
             history: vec![loc.clone()],
             loc,
             entries: Vec::new(),
@@ -157,8 +283,27 @@ impl Tab {
             page_rows: 20,
             grid_cols: 1,
             loaded_at: Instant::now(),
-            locked: false,
+            locked_name: None,
         }
+    }
+
+    /// Duplicate the filtered tab without another network request or shared selection.
+    pub fn duplicate(&self) -> Tab {
+        let mut copy = Tab::new(self.loc.clone(), self.sort, self.view);
+        copy.entries = self.entries.clone();
+        copy.search_hidden = self.search_hidden.clone();
+        for entry in copy.entries.iter_mut().chain(copy.search_hidden.iter_mut().map(|(_, e)| e)) {
+            entry.selected = false;
+        }
+        copy.cursor = self.cursor;
+        copy.top = self.top;
+        copy.filter = self.filter.clone();
+        copy.search_text = self.search_text.clone();
+        copy.search_match = self.search_match;
+        copy.branch = self.branch;
+        copy.zip = self.zip.clone();
+        copy.error = self.error.clone();
+        copy
     }
 
     fn read(&self, loc: &Location, branch: bool, opts: ListOptions, zips: &mut ArchiveCache) -> Listing {
@@ -169,18 +314,16 @@ impl Tab {
                 Ok((vfs::list_archive(&idx, inner), Some(idx)))
             }
             Location::Results { items, .. } => Ok((vfs::list_results(items), None)),
+            Location::Shell { .. } => read_shell(loc, opts),
+            Location::Network(host) => read_network(host.as_deref(), &[]),
             Location::Remote { conn, path } => read_remote(conn, path, opts),
         }
     }
 
     fn apply(&mut self, mut entries: Vec<FileEntry>) {
-        let filter = match &self.filter {
-            FileFilter::All => None,
-            FileFilter::Programs => Some(MaskSet::parse("*.exe;*.com;*.bat;*.cmd;*.ps1;*.msi;*.lnk")),
-            FileFilter::Custom(m) => Some(MaskSet::parse(m)),
-        };
-        if let Some(f) = &filter {
-            entries.retain(|e| e.is_parent || e.is_dir || f.matches(&e.name, false));
+        if self.filter != FileFilter::All {
+            let filter = MaskSet::parse(self.filter.mask());
+            entries.retain(|e| e.is_parent || e.is_dir || filter.matches(&e.name, false));
         }
         vfs::sort_entries(&mut entries, self.sort);
         self.entries = entries;
@@ -255,22 +398,26 @@ impl Tab {
         self.search_match = m;
         self.partition_search();
         let first = self.entries.iter().position(|e| !e.is_parent).unwrap_or(0);
-        self.cursor = focus.and_then(|k| self.entries.iter().position(|e| key_of(e) == k)).unwrap_or(first);
+        self.cursor = focus.and_then(|k| self.index_of_key(&k)).unwrap_or(first);
         self.top = 0;
         self.anchor = None;
         self.follow_cursor = true;
     }
 
     /// Changes to a new location. On failure the tab stays where it was.
-    pub fn go(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), String> {
+    pub fn go(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), ListingError> {
+        self.go_filtered(loc, focus, opts, zips, None)
+    }
+
+    pub fn go_filtered(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache, filter: Option<&FileFilter>) -> Result<(), ListingError> {
         let branch = self.branch && loc == self.loc;
         let listing = self.read(&loc, branch, opts, zips);
         self.loading = None;
-        self.finish_go(loc, listing, focus)
+        self.finish_go(loc, listing, focus, filter)
     }
 
     /// Applies the result of reading `loc` for a navigation.
-    pub fn finish_go(&mut self, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), String> {
+    pub fn finish_go(&mut self, loc: Location, listing: Listing, focus: Option<&str>, filter: Option<&FileFilter>) -> Result<(), ListingError> {
         match listing {
             Ok((entries, zip)) => {
                 if loc != self.loc {
@@ -290,6 +437,10 @@ impl Tab {
                     self.hist_pos = self.history.len() - 1;
                 }
                 self.loc = loc;
+                // Commit the path and its mask together, only after a successful read.
+                if let Some(filter) = filter {
+                    self.filter.clone_from(filter);
+                }
                 self.apply(entries);
                 self.cursor = focus.and_then(|f| self.index_of(f)).unwrap_or(0);
                 self.top = 0;
@@ -303,17 +454,21 @@ impl Tab {
     }
 
     /// Re-reads the current location, keeping cursor, selection and computed sizes.
-    pub fn refresh(&mut self, opts: ListOptions, zips: &mut ArchiveCache) {
+    pub fn refresh(&mut self, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
         let listing = self.read(&self.loc.clone(), self.branch, opts, zips);
-        self.finish_refresh(listing, opts, zips);
+        self.finish_refresh(listing, opts, zips)
     }
 
     /// Applies a re-read of the current location.
-    pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) {
-        let cursor_name = self.cursor_entry().map(|e| e.name.clone());
+    pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
+        // A protected directory still exists. Keep the last listing on automatic refresh.
+        if matches!(&listing, Err(e) if e.denied.is_some() && (!self.entries.is_empty() || !self.search_hidden.is_empty())) {
+            return listing.err();
+        }
+        let cursor_key = self.cursor_entry().map(key_of);
         let all = self.entries.iter().chain(self.search_hidden.iter().map(|(_, e)| e));
-        let selected: HashSet<String> = all.clone().filter(|e| e.selected).map(key_of).collect();
-        let sizes: HashMap<String, u64> =
+        let selected: HashSet<_> = all.clone().filter(|e| e.selected).map(key_of).collect();
+        let sizes: HashMap<_, u64> =
             all.filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();
         let old_cursor = self.cursor;
         match listing {
@@ -328,8 +483,8 @@ impl Tab {
                 self.zip = zip;
                 self.error = None;
                 self.apply(entries);
-                self.cursor = cursor_name
-                    .and_then(|n| self.index_of(&n))
+                self.cursor = cursor_key
+                    .and_then(|key| self.index_of_key(&key))
                     .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
                 self.loaded_at = Instant::now();
             }
@@ -340,23 +495,48 @@ impl Tab {
                     while up.pop() {
                         if up.is_dir() {
                             let _ = self.go(Location::fs(up.clone()), None, opts, zips);
-                            return;
+                            return None;
                         }
                     }
                 }
-                self.error = Some(e);
+                self.error = Some(e.message);
             }
         }
+        None
+    }
+
+    /// Applies visibility to a cached list while a new enumeration is unavailable.
+    pub fn hide_excluded(&mut self, opts: ListOptions) {
+        let keep = |entry: &FileEntry| entry.is_parent || opts.shows(entry.attrs);
+        let cursor = self.entries.iter().take(self.cursor).filter(|e| keep(e)).count();
+        // Rebuild hidden indices as well, so clearing the filter cannot reveal excluded files.
+        self.restore_search_rows();
+        let previous_len = self.entries.len();
+        self.entries.retain(keep);
+        if self.entries.len() != previous_len {
+            self.anchor = None;
+            self.loaded_at = Instant::now();
+        }
+        self.partition_search();
+        self.set_cursor(cursor);
     }
 
     /// Re-sorts / re-filters without touching the disk.
     pub fn resort(&mut self) {
-        let cursor_name = self.cursor_entry().map(|e| e.name.clone());
+        let cursor_key = self.cursor_entry().map(key_of);
         self.restore_search_rows();
         vfs::sort_entries(&mut self.entries, self.sort);
         self.partition_search();
-        self.cursor = cursor_name.and_then(|n| self.index_of(&n)).unwrap_or(0);
+        self.cursor = cursor_key.and_then(|key| self.index_of_key(&key)).unwrap_or(0);
         self.follow_cursor = true;
+    }
+
+    fn index_of_key(&self, key: &EntryKey) -> Option<usize> {
+        match key {
+            EntryKey::Name(name) => self.index_of(name),
+            EntryKey::Path(path) => self.entries.iter().position(|e| e.full_path.as_ref() == Some(path)),
+            EntryKey::Shell(id) => self.entries.iter().position(|e| e.shell_id() == Some(id)),
+        }
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
@@ -398,6 +578,16 @@ impl Tab {
         match self.cursor_entry() {
             Some(e) if !e.is_parent => vec![self.cursor],
             _ => Vec::new(),
+        }
+    }
+
+    pub fn context_targets(&self, pointer: bool, background: bool) -> Vec<usize> {
+        if background {
+            Vec::new()
+        } else if pointer && self.cursor_entry().is_some_and(|e| !e.is_parent && !e.selected) {
+            vec![self.cursor]
+        } else {
+            self.targets()
         }
     }
 
@@ -467,13 +657,13 @@ impl Tab {
     }
 
     pub fn save_selection(&mut self) {
-        self.saved_selection = self.entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect();
+        self.saved_selection = self.entries.iter().filter(|e| e.selected).map(key_of).collect();
     }
 
     pub fn restore_selection(&mut self) {
-        let set: HashSet<&String> = self.saved_selection.iter().collect();
+        let set: HashSet<_> = self.saved_selection.iter().collect();
         for e in self.entries.iter_mut() {
-            e.selected = set.contains(&e.name);
+            e.selected = set.contains(&key_of(e));
         }
     }
 
@@ -517,19 +707,26 @@ impl Tab {
     }
 
     /// Moves through history without adding entries.
-    pub fn history_jump(&mut self, pos: usize, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), String> {
+    pub fn history_jump(&mut self, pos: usize, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), ListingError> {
         let Some(loc) = self.history.get(pos).cloned() else { return Ok(()) };
-        let hist = self.history.clone();
         // Focus the directory we came from when it is a child of the target.
         let focus = self.loc.parent().filter(|(p, _)| *p == loc).map(|(_, n)| n);
-        self.go(loc, focus.as_deref(), opts, zips)?;
+        let listing = self.read(&loc, self.branch && loc == self.loc, opts, zips);
+        self.loading = None;
+        self.finish_history(pos, loc, listing, focus.as_deref())
+    }
+
+    pub fn finish_history(&mut self, pos: usize, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), ListingError> {
+        let hist = std::mem::take(&mut self.history);
+        let result = self.finish_go(loc, listing, focus, None);
         self.history = hist;
+        result?;
         self.hist_pos = pos;
         Ok(())
     }
 
     pub fn caption(&self) -> String {
-        self.loc.caption()
+        self.locked_name.as_ref().filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| self.loc.caption())
     }
 }
 
@@ -566,10 +763,20 @@ pub fn quick_matcher(text: &str, m: QuickMatch) -> impl Fn(&str) -> bool + use<>
     move |name| crate::mask::wildcard(&pattern, name)
 }
 
-fn key_of(e: &FileEntry) -> String {
-    match &e.full_path {
-        Some(p) => p.to_string_lossy().into_owned(),
-        None => e.name.clone(),
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum EntryKey {
+    Name(String),
+    Path(PathBuf),
+    Shell(crate::win::places::ShellId),
+}
+
+fn key_of(e: &FileEntry) -> EntryKey {
+    if let Some(id) = e.shell_id() {
+        EntryKey::Shell(id.clone())
+    } else if let Some(p) = &e.full_path {
+        EntryKey::Path(p.clone())
+    } else {
+        EntryKey::Name(e.name.clone())
     }
 }
 
@@ -593,6 +800,56 @@ impl Panel {
         &mut self.tabs[self.active]
     }
 
+    pub fn insert_tab_after(&mut self, source: usize, tab: Tab, activate: bool) {
+        self.tabs.insert(source + 1, tab);
+        // A slow listing may finish after the user has switched to another tab.
+        if self.active > source || (activate && self.active == source) {
+            self.active += 1;
+        }
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if self.tabs.len() > 1 {
+            self.tabs.remove(index);
+            if self.active > index || self.active == self.tabs.len() {
+                self.active -= 1;
+            }
+        }
+    }
+
+    pub fn tabs_to_close(&self, keep: usize, duplicates_only: bool) -> HashSet<u64> {
+        let keep_id = self.tabs[keep].id;
+        let protected = |t: &Tab| t.id == keep_id || t.locked_name.is_some();
+        let candidates = self.tabs.iter().filter(|t| !protected(t));
+        if !duplicates_only {
+            return candidates.map(|t| t.id).collect();
+        }
+
+        // Prefer protected tabs, then the active tab, then the first remaining copy.
+        let mut seen: Vec<_> = self.tabs.iter().filter(|t| protected(t)).map(|t| &t.loc).collect();
+        let mut close = HashSet::new();
+        let active = self.tab();
+        for tab in std::iter::once(active).filter(|t| !protected(t))
+            .chain(candidates.filter(|t| t.id != active.id))
+        {
+            if seen.contains(&&tab.loc) {
+                close.insert(tab.id);
+            } else {
+                seen.push(&tab.loc);
+            }
+        }
+        close
+    }
+
+    pub fn close_other_tabs(&mut self, keep: usize, duplicates_only: bool) {
+        let close = self.tabs_to_close(keep, duplicates_only);
+        let keep_id = self.tabs[keep].id;
+        let active_id = self.tab().id;
+        self.tabs.retain(|t| !close.contains(&t.id));
+        self.active = self.tabs.iter().position(|t| t.id == active_id)
+            .unwrap_or_else(|| self.tabs.iter().position(|t| t.id == keep_id).unwrap());
+    }
+
     /// The last local directory this tab showed (to return to after a
     /// server is disconnected).
     pub fn last_local(tab: &Tab) -> Option<Location> {
@@ -611,6 +868,34 @@ impl Panel {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shell_listing_preserves_real_targets_and_unicode_names() {
+        let dir = tempfile::tempdir().unwrap();
+        // The shell expands the short profile alias often present in %TEMP%.
+        let root = vfs::normalize_dir(&dir.path().canonicalize().unwrap());
+        let child = root.join("Новая папка");
+        let file = root.join("Мой файл.txt");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(&file, b"abc").unwrap();
+        let loc = Location::Shell { title: "Test".into(), name: dir.path().to_string_lossy().into_owned(), parent: None };
+        let (entries, _) = read_shell(&loc, ListOptions::default()).unwrap();
+        assert!(entries[0].is_parent);
+        let folder = entries.iter().find(|e| e.name == "Новая папка").unwrap();
+        assert_eq!(loc.entry_dir(folder), Some(Location::fs(child)));
+        let entry = entries.iter().find(|e| e.name == "Мой файл.txt").unwrap();
+        assert_eq!(entry.size, 3);
+        assert_eq!(loc.child_path(entry), Some(file));
+        assert!(loc.entry_dir(entry).is_none());
+    }
+
+    #[test]
+    fn network_entries_include_mapped_computers_and_only_the_selected_computers_shares() {
+        let paths = [r"\\Office", r"\\office\Documents\subdir", r"\\Office\Documents", r"\\Office\Images", r"\\Backup\Data", "::{shell-folder}"];
+        let names = |host| network_entries(host, paths).into_iter().map(|e| e.name).collect::<Vec<_>>();
+        assert_eq!(names(None), ["..", "Office", "Backup"]);
+        assert_eq!(names(Some("Office")), ["..", "Documents", "Images"]);
+    }
+
     fn tab_with_files() -> (tempfile::TempDir, Tab, ArchiveCache) {
         let dir = tempfile::tempdir().unwrap();
         for n in ["b.txt", "a.rs", "c.TXT", "d.md"] {
@@ -621,6 +906,23 @@ mod tests {
         let mut tab = Tab::new(Location::fs(dir.path()), SortSpec::default(), ViewMode::Full);
         tab.go(Location::fs(dir.path()), None, ListOptions::default(), &mut zips).unwrap();
         (dir, tab, zips)
+    }
+
+    #[test]
+    fn context_menu_targets_clicked_row_or_marked_group() {
+        let (_d, mut tab, _) = tab_with_files();
+        tab.toggle(1);
+        tab.toggle(3);
+        tab.set_cursor(1);
+        assert_eq!(tab.context_targets(true, false), [1, 3]);
+        tab.set_cursor(2);
+        assert_eq!(tab.context_targets(true, false), [2]);
+        assert_eq!(tab.context_targets(false, false), [1, 3]);
+        assert!(tab.context_targets(true, true).is_empty());
+        tab.select_all(false, true);
+        assert_eq!(tab.context_targets(false, false), [2]);
+        tab.set_cursor(0);
+        assert!(tab.context_targets(false, false).is_empty());
     }
 
     #[test]
@@ -668,6 +970,25 @@ mod tests {
     }
 
     #[test]
+    fn denied_refresh_and_history_jump_keep_the_current_listing() {
+        let (dir, mut tab, mut zips) = tab_with_files();
+        let opts = ListOptions::default();
+        let original = tab.loc.clone();
+        let sub = original.child_dir("zdir");
+        tab.go(sub.clone(), None, opts, &mut zips).unwrap();
+        tab.history_jump(0, opts, &mut zips).unwrap();
+        tab.toggle(tab.index_of("b.txt").unwrap());
+        let denied = || ListingError::filesystem(dir.path(), std::io::Error::from_raw_os_error(5));
+        let err = tab.finish_refresh(Err(denied()), opts, &mut zips).unwrap();
+        assert_eq!(err.denied.as_deref(), Some(dir.path()));
+        assert!(tab.finish_history(1, sub, Err(denied()), None).is_err());
+        assert_eq!(tab.loc, original);
+        assert!(tab.can_go_forward());
+        assert_eq!(tab.cursor_entry().unwrap().name, "zdir");
+        assert!(tab.entries[tab.index_of("b.txt").unwrap()].selected);
+    }
+
+    #[test]
     fn live_search_narrows_and_restores_the_current_listing() {
         let (_d, mut tab, mut zips) = tab_with_files();
         let m = QuickMatch::default();
@@ -692,6 +1013,45 @@ mod tests {
         assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
         assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
         assert_eq!(tab.entries[tab.index_of("zdir").unwrap()].dir_size, Some(7));
+    }
+
+    #[test]
+    fn quick_filter_duplicate_preserves_mask_and_order_without_sharing_selection() {
+        let (_d, mut tab, mut zips) = tab_with_files();
+        tab.filter = FileFilter::Custom("*.txt".into());
+        tab.refresh(ListOptions::default(), &mut zips);
+        tab.select_all(true, true);
+        let m = QuickMatch { beginning: false, exact_end: false };
+        tab.set_search_text("txt".into(), m);
+        tab.sort.reverse = true;
+        tab.resort();
+        assert_eq!(tab.cursor_entry().unwrap().name, "b.txt");
+        assert_eq!(tab.context_targets(false, false), [1, 2]);
+
+        let mut copy = tab.duplicate();
+        copy.resort();
+        assert_eq!(copy.search_text, "txt");
+        assert_eq!(copy.entries.len(), 3);
+        assert_eq!(copy.filter, tab.filter);
+        copy.set_search_text(String::new(), m);
+        assert_eq!(copy.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["..", "zdir", "c.TXT", "b.txt"]);
+        assert!(!copy.has_selection());
+        assert_eq!(tab.targets().len(), 2);
+        tab.set_search_text(String::new(), m);
+        assert_eq!(tab.targets().len(), 3);
+    }
+
+    #[test]
+    fn clearing_quick_filter_respects_cached_visibility_changes() {
+        let (_d, mut tab, _) = tab_with_files();
+        tab.entry_named_mut("a.rs").unwrap().attrs |= crate::format::ATTR_SYSTEM;
+        tab.entry_named_mut("b.txt").unwrap().attrs |= crate::format::ATTR_HIDDEN;
+        tab.set_cursor(tab.index_of("c.TXT").unwrap());
+        tab.set_search_text("*txt".into(), QuickMatch::default());
+        tab.hide_excluded(ListOptions::default());
+        assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
+        tab.set_search_text(String::new(), QuickMatch::default());
+        assert_eq!(tab.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["..", "zdir", "c.TXT", "d.md"]);
     }
 
     #[test]

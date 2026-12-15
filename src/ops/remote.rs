@@ -678,7 +678,7 @@ mod tests {
     }
 
     fn run(req: OpRequest) -> Progress {
-        let job = Job::start(1, req, egui::Context::default());
+        let job = Job::start(1, req, egui::Context::default(), None);
         let t0 = Instant::now();
         loop {
             let p = job.progress();

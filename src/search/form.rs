@@ -1,0 +1,278 @@
+use super::{
+    Page, Preset, SearchAction, SearchWindow,
+    criteria::{Advanced, UNITS},
+};
+use crate::text_edit::field;
+use egui::{ComboBox, Ui};
+
+impl SearchWindow {
+    pub(super) fn tabs(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.page, Page::General, "General");
+            let advanced = if self.criteria.advanced.active() { "Advanced *" } else { "Advanced" };
+            ui.selectable_value(&mut self.page, Page::Advanced, advanced);
+            ui.selectable_value(&mut self.page, Page::Presets, "Load/Save");
+        });
+        ui.separator();
+    }
+
+    pub(super) fn form(&mut self, ui: &mut Ui) -> bool {
+        match self.page {
+            Page::General => return self.general(ui),
+            Page::Advanced => advanced(ui, &mut self.criteria.advanced),
+            Page::Presets => self.presets(ui),
+        }
+        false
+    }
+
+    fn general(&mut self, ui: &mut Ui) -> bool {
+        let ctx = ui.ctx().clone();
+        let c = &mut self.criteria;
+        let mut enter = false;
+        let mut changed = false;
+        let mut toggle = false;
+        let label_width = ui
+            .fonts_mut(|f| f.layout_no_wrap("Search for:".into(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color()))
+            .size()
+            .x
+            + 24.0;
+        let label = |ui: &mut Ui, title| {
+            ui.allocate_ui_with_layout(egui::vec2(label_width, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_min_width(label_width);
+                ui.label(title);
+            });
+        };
+        ui.horizontal(|ui| {
+            label(ui, "Search for:");
+            let history_width = if self.history.is_empty() { 0.0 } else { 38.0 };
+            let hint = if c.use_everything {
+                "Everything syntax: ext:rs, case:Foo"
+            } else if c.name_regex {
+                r"File name expression, e.g. ^report-\d+\.txt$"
+            } else {
+                "*.txt *.md | *.bak   (no wildcards = part of name)"
+            };
+            let resp = ui.add(field(&mut c.pattern, (ui.available_width() - history_width).max(64.0)).hint_text(hint));
+            changed |= resp.changed();
+            if self.focus_pattern {
+                resp.request_focus();
+                self.focus_pattern = false;
+            }
+            enter = resp.lost_focus() && crate::dialogs::default_enter(ui);
+            if !self.history.is_empty() {
+                ComboBox::from_id_salt("recent-masks")
+                    .width(24.0)
+                    .selected_text("")
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(180.0);
+                        for mask in &self.history {
+                            if ui.selectable_label(mask == &c.pattern, mask).clicked() {
+                                c.pattern.clone_from(mask);
+                                changed = true;
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Recent searches");
+            }
+        });
+        ui.horizontal(|ui| {
+            label(ui, "Search in:");
+            let hint = if c.use_everything { "(empty = everywhere)" } else { "Separate folders with ;" };
+            ui.add_enabled(!self.only_selected, field(&mut self.start, f32::INFINITY).hint_text(hint))
+                .on_hover_text("Separate multiple folders with a semicolon.");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled(!c.use_everything, egui::Checkbox::new(&mut c.name_regex, "RegEx (name)"));
+            toggle = ui
+                .checkbox(&mut c.use_everything, "'Everything'")
+                .on_hover_text("Instant name search using Everything's es.exe and search syntax.")
+                .changed();
+            let selected = format!("Only selected files and folders ({})", self.selected_paths.len());
+            ui.add_enabled(!c.use_everything && !self.selected_paths.is_empty(), egui::Checkbox::new(&mut self.only_selected, selected));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Subdirectories:");
+            let before = c.depth;
+            let label = match c.depth {
+                None => "All levels".to_owned(),
+                Some(0) => "Current folder only".to_owned(),
+                Some(1) => "1 level".to_owned(),
+                Some(n) => format!("{n} levels"),
+            };
+            ComboBox::from_id_salt("find-depth").width(152.0).selected_text(label).show_ui(ui, |ui| {
+                ui.selectable_value(&mut c.depth, None, "All levels");
+                ui.selectable_value(&mut c.depth, Some(0), "Current folder only");
+                if !c.use_everything {
+                    for n in 1..=10 {
+                        let label = if n == 1 { "1 level".into() } else { format!("{n} levels") };
+                        ui.selectable_value(&mut c.depth, Some(n), label);
+                    }
+                }
+            });
+            changed |= before != c.depth;
+            let files_only = c.files_only();
+            let mut dirs = c.include_dirs && !files_only;
+            if ui
+                .add_enabled(!files_only, egui::Checkbox::new(&mut dirs, "Find directories too"))
+                .on_disabled_hover_text("Text and size filters apply to files only.")
+                .changed()
+            {
+                c.include_dirs = dirs;
+                changed = true;
+            }
+            ui.add_enabled(!c.use_everything, egui::Checkbox::new(&mut c.include_hidden, "Include hidden/system"));
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            changed |= ui.add_sized([label_width, 20.0], egui::Checkbox::new(&mut c.use_text, "Find text:")).changed();
+            ui.add_enabled(c.use_text, field(&mut c.text, f32::INFINITY));
+        });
+        ui.add_enabled_ui(c.use_text, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut c.case_sensitive, "Case sensitive");
+                ui.checkbox(&mut c.regex, "RegEx (text)");
+                if c.regex {
+                    c.whole_words = false;
+                }
+                ui.add_enabled(!c.regex, egui::Checkbox::new(&mut c.whole_words, "Whole words only"));
+                ui.checkbox(&mut c.exclude_text, "Not containing text");
+            });
+        });
+        if toggle {
+            self.switch_scope(false);
+            self.focus_pattern = true;
+        }
+        if enter && self.running.is_none() {
+            self.start_search(&ctx);
+        } else if self.criteria.use_everything && (toggle || changed) {
+            self.launch_search(&ctx);
+        } else if enter && self.criteria.use_everything {
+            crate::config::Config::push_history(&mut self.history, &self.criteria.pattern);
+        }
+        enter
+    }
+
+    fn switch_scope(&mut self, keep_folder: bool) {
+        self.cancel();
+        self.only_selected = false;
+        if self.criteria.use_everything {
+            self.saved_start.clone_from(&self.start);
+            if !keep_folder {
+                self.start.clear();
+            }
+            self.saved_depth = self.criteria.depth.take();
+        } else {
+            if !keep_folder || self.start.is_empty() {
+                self.start = std::mem::take(&mut self.saved_start);
+            }
+            self.criteria.depth = self.saved_depth.take();
+        }
+    }
+
+    pub(super) fn preset_index(&self) -> Option<usize> {
+        self.presets.iter().position(|p| p.name == self.preset_name.trim())
+    }
+
+    pub(super) fn load_preset(&mut self, i: usize) {
+        let everything = self.presets[i].criteria.use_everything;
+        if everything != self.criteria.use_everything {
+            self.criteria.use_everything = everything;
+            self.switch_scope(true);
+        }
+        self.criteria.clone_from(&self.presets[i].criteria);
+        self.page = Page::General;
+        self.focus_pattern = true;
+    }
+
+    fn presets(&mut self, ui: &mut Ui) {
+        ui.weak("Filters and search text are saved in plain text. The folder and panel selection are excluded.");
+        ui.horizontal(|ui| {
+            ui.label("Name:");
+            ui.add(field(&mut self.preset_name, f32::INFINITY).hint_text("Name this search"));
+        });
+        let name = self.preset_name.trim().to_owned();
+        let index = self.preset_index();
+        let mut changed = false;
+        let mut load = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(index.is_some(), egui::Button::new("Load")).clicked() {
+                load = index;
+            }
+            let save = if index.is_some() { "Replace" } else { "Save" };
+            if ui.add_enabled(!name.is_empty() && !name.contains(['\r', '\n']), egui::Button::new(save)).clicked() {
+                if let Err(message) = self.criteria.query().and_then(|q| q.text_matcher()) {
+                    self.status = message;
+                    return;
+                }
+                let mut criteria = self.criteria.clone();
+                if !criteria.use_text {
+                    criteria.text.clear();
+                }
+                let preset = Preset { name: name.clone(), criteria };
+                if let Some(i) = index {
+                    self.presets[i] = preset;
+                } else {
+                    self.presets.push(preset);
+                }
+                changed = true;
+            }
+            if ui.add_enabled(index.is_some(), egui::Button::new("Delete")).clicked()
+                && let Some(i) = index
+            {
+                self.presets.remove(i);
+                self.preset_name.clear();
+                changed = true;
+            }
+        });
+        ui.separator();
+        for (i, preset) in self.presets.iter().enumerate() {
+            let response = ui.selectable_label(preset.name == name, &preset.name).on_hover_text(&preset.criteria.pattern);
+            if response.clicked() {
+                self.preset_name.clone_from(&preset.name);
+            }
+            if response.double_clicked() {
+                load = Some(i);
+            }
+        }
+        if changed {
+            self.act(ui.ctx(), SearchAction::PresetsChanged(self.presets.clone()));
+        }
+        if let Some(i) = load {
+            self.load_preset(i);
+        }
+    }
+}
+
+fn advanced(ui: &mut Ui, a: &mut Advanced) {
+    ui.label("Modified date (inclusive)");
+    ui.horizontal_wrapped(|ui| {
+        ui.label("From");
+        ui.add(field(&mut a.from, 104.0).hint_text("YYYY-MM-DD"));
+        ui.label("to");
+        ui.add(field(&mut a.to, 104.0).hint_text("YYYY-MM-DD"));
+        for (label, days) in [("Today", 0), ("Last 7 days", 6), ("Last 30 days", 29)] {
+            if ui.button(label).clicked() {
+                let today = chrono::Local::now().date_naive();
+                a.from = (today - chrono::Days::new(days)).to_string();
+                a.to = today.to_string();
+            }
+        }
+    });
+    ui.separator();
+    ui.label("File size (inclusive)");
+    ui.horizontal_wrapped(|ui| {
+        ui.label("From");
+        ui.add(field(&mut a.min_size, 104.0).hint_text("Minimum"));
+        ui.label("to");
+        ui.add(field(&mut a.max_size, 104.0).hint_text("Maximum"));
+        ComboBox::from_id_salt("size-unit").width(84.0).show_index(ui, &mut a.unit, UNITS.len(), |i| UNITS[i]);
+    });
+    ui.weak("Leave either end blank for an open range.");
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut a.read_only, "Read-only items");
+        if ui.button("Clear advanced filters").clicked() {
+            *a = Advanced::default();
+        }
+    });
+}

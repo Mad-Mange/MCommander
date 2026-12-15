@@ -2,8 +2,8 @@
 //!
 //! Section and key lookups are case-insensitive (like Windows' profile API) but
 //! the original spelling and order are preserved on write. Reading detects
-//! UTF-16 LE/BE and UTF-8 byte-order marks and falls back to Windows-1252 for
-//! legacy ANSI files such as older `wincmd.ini` versions.
+//! UTF-16 LE/BE and UTF-8 byte-order marks. Legacy Total Commander settings
+//! use the Windows ANSI code page.
 
 use std::path::Path;
 
@@ -46,6 +46,11 @@ impl Ini {
     pub fn load(path: &Path) -> std::io::Result<Ini> {
         let bytes = std::fs::read(path)?;
         Ok(Ini::parse(&decode_text(&bytes)))
+    }
+
+    pub fn load_tc(path: &Path) -> std::io::Result<Ini> {
+        let bytes = std::fs::read(path)?;
+        Ok(Ini::parse(&decode_tc_text(&bytes, windows::Win32::Globalization::CP_ACP)))
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -128,17 +133,43 @@ impl Section {
 
 /// Decodes a text file of unknown encoding (BOM sniffing, then UTF-8, then ANSI).
 pub fn decode_text(bytes: &[u8]) -> String {
+    decode_unicode(bytes).unwrap_or_else(|| {
+        let ansi = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        encoding_rs::WINDOWS_1252.decode(ansi).0.into_owned()
+    })
+}
+
+fn decode_unicode(bytes: &[u8]) -> Option<String> {
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        return encoding_rs::UTF_16LE.decode_with_bom_removal(bytes).0.into_owned();
+        return Some(encoding_rs::UTF_16LE.decode_with_bom_removal(bytes).0.into_owned());
     }
     if bytes.starts_with(&[0xFE, 0xFF]) {
-        return encoding_rs::UTF_16BE.decode_with_bom_removal(bytes).0.into_owned();
+        return Some(encoding_rs::UTF_16BE.decode_with_bom_removal(bytes).0.into_owned());
     }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+pub(crate) fn decode_tc_text(bytes: &[u8], code_page: u32) -> String {
+    use windows::Win32::Globalization::{MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+
+    if let Some(text) = decode_unicode(bytes) {
+        return text;
     }
+    if let Some(utf8) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(utf8).into_owned();
+    }
+    if i32::try_from(bytes.len()).is_ok() {
+        let size = unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, None) };
+        if size > 0 {
+            let mut utf16 = vec![0; size as usize];
+            let written = unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, Some(&mut utf16)) };
+            if written == size {
+                return String::from_utf16_lossy(&utf16);
+            }
+        }
+    }
+    encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned()
 }
 
 #[cfg(test)]
@@ -175,5 +206,23 @@ mod tests {
         assert_eq!(decode_text(&utf16), "[S]\nk=v\u{e5}");
         assert_eq!(decode_text(b"k=v\xe5"), "k=v\u{e5}");
         assert_eq!(decode_text("k=\u{e5}".as_bytes()), "k=\u{e5}");
+    }
+
+    #[test]
+    fn total_commander_reads_unicode_and_the_supplied_ansi_code_page() {
+        let text = "[SearchName]\r\n0=Passengers\r\n1=Пассажиры\r\n";
+        let (ansi, _, errors) = encoding_rs::WINDOWS_1251.encode(text);
+        assert!(!errors);
+        assert_eq!(decode_tc_text(&ansi, 1251), text);
+        assert_ne!(decode_text(&ansi), text);
+        assert_eq!(decode_tc_text(text.as_bytes(), 1252), text);
+
+        let mut utf8 = vec![0xEF, 0xBB, 0xBF];
+        utf8.extend_from_slice(text.as_bytes());
+        let mut utf16 = vec![0xFF, 0xFE];
+        utf16.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        assert_eq!(decode_tc_text(&utf8, 1252), text);
+        assert_eq!(decode_tc_text(&utf16, 1252), text);
+        assert_eq!(decode_tc_text(b"0=caf\xe9", 1252), "0=café");
     }
 }

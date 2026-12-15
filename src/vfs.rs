@@ -1,5 +1,5 @@
 //! Virtual file system: local directories, the inside of archives, search
-//! result lists ("feed to listbox") and directories on FTP/SFTP servers,
+//! result lists ("feed to listbox"), Windows Network and directories on FTP/SFTP servers,
 //! presented as one kind of listing.
 
 use crate::archive::ArchiveIndex;
@@ -16,6 +16,10 @@ pub enum Location {
     Archive { archive: PathBuf, inner: String },
     /// A flat list of search results.
     Results { title: String, items: Arc<Vec<PathBuf>> },
+    /// A Windows namespace folder. Its parsing name is not a filesystem path.
+    Shell { title: String, name: String, parent: Option<Arc<Location>> },
+    /// Windows Network, or the shared folders on a selected computer.
+    Network(Option<String>),
     /// A directory on an FTP/SFTP server; `path` is absolute and uses `/`.
     Remote { conn: Arc<crate::remote::Connection>, path: String },
 }
@@ -39,6 +43,12 @@ impl Location {
                 s
             }
             Location::Results { title, .. } => format!("{title}\\"),
+            Location::Shell { title, parent, .. } => match parent {
+                Some(up) => format!("{}{title}\\", up.display()),
+                None => format!("{title}\\"),
+            },
+            Location::Network(None) => r"\\Network\".into(),
+            Location::Network(Some(host)) => format!("\\\\{host}\\"),
             Location::Remote { conn, path } => format!("{}{}", conn.url_prefix(), if path.ends_with('/') { path.clone() } else { format!("{path}/") }),
         }
     }
@@ -57,7 +67,8 @@ impl Location {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             },
-            Location::Results { title, .. } => title.clone(),
+            Location::Results { title, .. } | Location::Shell { title, .. } => title.clone(),
+            Location::Network(host) => host.clone().unwrap_or_else(|| "Network".into()),
             Location::Remote { conn, path } => match crate::remote::split(path) {
                 Some((_, name)) => name,
                 None => conn.params.host.clone(),
@@ -72,13 +83,17 @@ impl Location {
         }
     }
 
+    pub fn is_windows_network(&self) -> bool {
+        matches!(self, Location::Network(_)) || self.fs_path().is_some_and(|p| p.to_string_lossy().starts_with(r"\\"))
+    }
+
     /// The real directory backing this location (for archives: the folder
     /// containing the archive), used for the command line and free space.
     pub fn host_dir(&self) -> Option<PathBuf> {
         match self {
             Location::Fs(p) => Some(p.clone()),
             Location::Archive { archive, .. } => archive.parent().map(Path::to_path_buf),
-            Location::Results { .. } | Location::Remote { .. } => None,
+            Location::Results { .. } | Location::Shell { .. } | Location::Network(_) | Location::Remote { .. } => None,
         }
     }
 
@@ -95,7 +110,7 @@ impl Location {
         let p = match self {
             Location::Fs(p) => p.as_path(),
             Location::Archive { archive, .. } => archive.as_path(),
-            Location::Results { .. } | Location::Remote { .. } => return None,
+            Location::Results { .. } | Location::Shell { .. } | Location::Network(_) | Location::Remote { .. } => return None,
         };
         let s = p.to_string_lossy();
         let mut chars = s.chars();
@@ -110,6 +125,11 @@ impl Location {
     pub fn parent(&self) -> Option<(Location, String)> {
         match self {
             Location::Fs(p) => {
+                if let Some((host, share)) = unc_parts(&p.to_string_lossy())
+                    && !share.is_empty() && !share.contains('\\')
+                {
+                    return Some((Location::Network(Some(host.to_owned())), share.to_owned()));
+                }
                 let parent = p.parent()?;
                 let name = p.file_name()?.to_string_lossy().into_owned();
                 Some((Location::Fs(normalize_dir(parent)), name))
@@ -127,7 +147,9 @@ impl Location {
                     Some((Location::Archive { archive: archive.clone(), inner: up }, name))
                 }
             }
-            Location::Results { .. } => None,
+            Location::Results { .. } | Location::Network(None) => None,
+            Location::Shell { title, parent, .. } => Some((parent.as_deref()?.clone(), title.clone())),
+            Location::Network(Some(host)) => Some((Location::Network(None), host.clone())),
             Location::Remote { conn, path } => {
                 let (up, name) = crate::remote::split(path)?;
                 Some((Location::Remote { conn: conn.clone(), path: up }, name))
@@ -140,8 +162,23 @@ impl Location {
             Location::Fs(p) => Location::Fs(root_of(p)),
             Location::Archive { archive, .. } => Location::Fs(root_of(archive)),
             Location::Results { .. } => self.clone(),
+            Location::Shell { parent, .. } => parent.as_ref().map_or_else(|| self.clone(), |p| p.root()),
+            Location::Network(_) => Location::Network(None),
             Location::Remote { conn, .. } => Location::Remote { conn: conn.clone(), path: "/".into() },
         }
+    }
+
+    pub fn entry_dir(&self, entry: &FileEntry) -> Option<Location> {
+        if !entry.is_dir || entry.is_parent {
+            return None;
+        }
+        if let Some(target) = entry.navigation() {
+            return Some(target.clone());
+        }
+        if let Some(path) = &entry.full_path {
+            return Some(Location::fs(path));
+        }
+        (!matches!(self, Location::Shell { .. })).then(|| self.child_dir(&entry.name))
     }
 
     pub fn child_dir(&self, name: &str) -> Location {
@@ -151,9 +188,40 @@ impl Location {
                 archive: archive.clone(),
                 inner: if inner.is_empty() { name.to_string() } else { format!("{inner}/{name}") },
             },
-            Location::Results { .. } => self.clone(),
+            Location::Results { .. } | Location::Shell { .. } => self.clone(),
+            Location::Network(None) => Location::Network(Some(name.to_owned())),
+            Location::Network(Some(host)) => Location::fs(format!(r"\\{host}\{name}\")),
             Location::Remote { conn, path } => Location::Remote { conn: conn.clone(), path: crate::remote::join(path, name) },
         }
+    }
+
+    /// Resolves UNC computer names and paths typed from the Windows Network view.
+    pub fn network_target(&self, input: &str) -> Option<Location> {
+        let path = expand_env(input.trim_matches('"')).replace('/', "\\");
+        if let Some((host, child)) = unc_parts(&path) {
+            if child.is_empty() {
+                return Some(Location::Network(Some(host.to_owned())));
+            }
+            if matches!(self, Location::Network(_)) {
+                return Some(Location::fs(clean_path(Path::new(&path))));
+            }
+        }
+        if !matches!(self, Location::Network(Some(_))) || path.starts_with(r"\\") {
+            return None;
+        }
+        let relative = Path::new(path.trim_start_matches('\\'));
+        if matches!(relative.components().next(), Some(std::path::Component::Prefix(_))) {
+            return None;
+        }
+        if relative == Path::new("..") {
+            return Some(Location::Network(None));
+        }
+        // The share need not appear in the server listing to be opened by name.
+        let relative = clean_path(relative);
+        if relative.as_os_str().is_empty() {
+            return Some(self.clone());
+        }
+        Some(self.child_dir(&relative.to_string_lossy()))
     }
 
     /// Full path of a child entry on disk (not valid inside archives).
@@ -175,6 +243,13 @@ impl Location {
             _ => None,
         }
     }
+}
+
+/// Splits a UNC path into a computer name and the part below that computer.
+pub fn unc_parts(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix(r"\\")?.trim_matches('\\');
+    let (host, child) = rest.split_once('\\').unwrap_or((rest, ""));
+    (!host.is_empty() && !matches!(host, "?" | "." | "..")).then_some((host, child))
 }
 
 fn with_trailing_sep(s: &str) -> String {
@@ -212,6 +287,14 @@ pub fn root_of(p: &Path) -> PathBuf {
 }
 
 #[derive(Clone, Debug)]
+pub struct ShellTarget {
+    pub navigation: Option<Location>,
+    pub id: Option<crate::win::places::ShellId>,
+    /// For display only. Never use an original path as the target of a Recycle Bin operation.
+    pub original_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
     pub is_dir: bool,
@@ -224,6 +307,8 @@ pub struct FileEntry {
     pub dir_size: Option<u64>,
     /// Set for entries that live elsewhere (search results, branch view).
     pub full_path: Option<PathBuf>,
+    /// Shell targets are never filesystem operation sources.
+    pub shell: Option<Arc<ShellTarget>>,
     /// Name shown in branch view (relative path); defaults to `name`.
     pub display: Option<String>,
     /// Unix permission bits of entries on SFTP/FTP servers.
@@ -231,6 +316,14 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    pub fn navigation(&self) -> Option<&Location> {
+        self.shell.as_ref()?.navigation.as_ref()
+    }
+
+    pub fn shell_id(&self) -> Option<&crate::win::places::ShellId> {
+        self.shell.as_ref()?.id.as_ref()
+    }
+
     pub fn parent_entry(modified: Option<SystemTime>, attrs: u32) -> FileEntry {
         FileEntry {
             name: "..".into(),
@@ -241,6 +334,7 @@ impl FileEntry {
             attrs,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,
@@ -355,10 +449,22 @@ pub fn sort_entries(entries: &mut [FileEntry], spec: SortSpec) {
     });
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ListOptions {
     pub show_hidden: bool,
+    pub show_system: bool,
     pub show_parent_in_root: bool,
+}
+
+impl ListOptions {
+    pub fn shows(self, attrs: u32) -> bool {
+        // Windows often sets both bits on system files. System controls that group.
+        if attrs & ATTR_SYSTEM != 0 {
+            self.show_system
+        } else {
+            attrs & ATTR_HIDDEN == 0 || self.show_hidden
+        }
+    }
 }
 
 /// Reads a local directory. Metadata comes from the directory enumeration
@@ -366,7 +472,8 @@ pub struct ListOptions {
 pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>> {
     use std::os::windows::fs::MetadataExt;
     let mut out = Vec::new();
-    let is_root = dir.parent().is_none();
+    let is_unc_share = unc_parts(&dir.to_string_lossy()).is_some_and(|(_, share)| !share.is_empty() && !share.contains('\\'));
+    let is_root = dir.parent().is_none() && !is_unc_share;
     if !is_root || opts.show_parent_in_root {
         let meta = std::fs::metadata(dir).ok();
         out.push(FileEntry::parent_entry(
@@ -378,7 +485,7 @@ pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>>
         let Ok(entry) = entry else { continue };
         let Ok(meta) = entry.metadata() else { continue };
         let attrs = meta.file_attributes();
-        if !opts.show_hidden && attrs & (ATTR_HIDDEN | ATTR_SYSTEM) != 0 {
+        if !opts.shows(attrs) {
             continue;
         }
         let is_dir = attrs & ATTR_DIRECTORY != 0;
@@ -391,6 +498,7 @@ pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>>
             attrs,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,
@@ -424,6 +532,7 @@ pub fn list_results(items: &[PathBuf]) -> Vec<FileEntry> {
                 attrs,
                 selected: false,
                 dir_size: None,
+                shell: None,
                 full_path: Some(p.clone()),
                 display: Some(p.to_string_lossy().into_owned()),
                 mode: None,
@@ -505,12 +614,29 @@ pub fn resolve_input_path(base: &Path, input: &str) -> PathBuf {
     clean_path(&p)
 }
 
-/// Cleans up a path pasted into the path line: drops the quotes of
-/// Explorer's "Copy as path" and a trailing file mask such as `*.*`.
-pub fn strip_path_mask(input: &str) -> &str {
-    let s = input.trim().trim_matches('"').trim();
+/// A wildcard in the last component is a file filter. An empty path
+/// means the current tab, including virtual folders and search results.
+pub fn split_path_mask(input: &str) -> (&str, Option<&str>) {
+    let s = input.trim();
+    let s = s.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(s).trim();
     let last = s.rfind(['\\', '/']).map_or(0, |i| i + 1);
-    if s[last..].contains(['*', '?']) { &s[..last] } else { s }
+    let tail = s[last..].trim();
+    if tail.contains(['*', '?', '|']) {
+        (&s[..last], Some(tail))
+    } else {
+        (s, None)
+    }
+}
+
+/// Only a standalone first component is shorthand for the Windows profile.
+pub fn profile_path(input: &str) -> Option<Result<PathBuf, &'static str>> {
+    let tail = input.trim().trim_matches('"').strip_prefix('~')?;
+    if !tail.is_empty() && !tail.starts_with(['\\', '/']) {
+        return None;
+    }
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_absolute());
+    Some(home.map(|p| resolve_input_path(&p, tail.trim_start_matches(['\\', '/'])))
+        .ok_or("Could not locate the Windows user profile."))
 }
 
 /// Splits a path that leads into an archive (`d:\x\a.zip\sub`) into the
@@ -576,6 +702,19 @@ pub fn expand_env(s: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn network_navigation_connects_computers_and_unc_share_roots() {
+        let network = Location::Network(None);
+        let computer = network.child_dir("Office");
+        let share = computer.child_dir("Documents");
+        assert_eq!(computer, Location::Network(Some("Office".into())));
+        assert_eq!(computer.parent(), Some((network, "Office".into())));
+        assert_eq!(share, Location::fs(r"\\Office\Documents\"));
+        assert_eq!(share.parent(), Some((computer, "Documents".into())));
+        assert_eq!(unc_parts(r"\\Office"), Some(("Office", "")));
+        assert_eq!(unc_parts(r"\\Office\"), Some(("Office", "")));
+    }
+
     fn e(name: &str, is_dir: bool, size: u64) -> FileEntry {
         FileEntry {
             name: name.into(),
@@ -586,6 +725,7 @@ mod tests {
             attrs: 0,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,
@@ -651,10 +791,20 @@ mod tests {
 
     #[test]
     fn pasted_paths() {
-        assert_eq!(strip_path_mask(r#"  "c:\Users\me\Downloads"  "#), r"c:\Users\me\Downloads");
-        assert_eq!(strip_path_mask(r"c:\Users\me\Downloads\*.*"), r"c:\Users\me\Downloads\");
-        assert_eq!(strip_path_mask(r"d:\src\*.rs"), r"d:\src\");
-        assert_eq!(strip_path_mask("sftp://me@nas/home/me/"), "sftp://me@nas/home/me/");
+        assert_eq!(split_path_mask(r#"  "c:\Users\me\Downloads"  "#), (r"c:\Users\me\Downloads", None));
+        assert_eq!(split_path_mask(r"c:\Users\me\Downloads\*.*"), (r"c:\Users\me\Downloads\", Some("*.*")));
+        assert_eq!(split_path_mask(r#""d:\my src\*.rs""#), (r"d:\my src\", Some("*.rs")));
+        assert_eq!(split_path_mask("?a.*"), ("", Some("?a.*")));
+        assert_eq!(split_path_mask(r"..\*.txt;*.md | old*"), (r"..\", Some("*.txt;*.md | old*")));
+        assert_eq!(split_path_mask(r"\\server\share\*.exe"), (r"\\server\share\", Some("*.exe")));
+        assert_eq!(split_path_mask(r"\\?\D:\src\file.txt"), (r"\\?\D:\src\file.txt", None));
+        assert_eq!(split_path_mask("sftp://me@nas/home/me/"), ("sftp://me@nas/home/me/", None));
+        assert_eq!(split_path_mask("sftp://me@nas/home/me/*.rs"), ("sftp://me@nas/home/me/", Some("*.rs")));
+        assert!(profile_path("~file.txt").is_none());
+        assert!(profile_path(r".\~").is_none());
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert_eq!(profile_path(r"~\Документы").unwrap().unwrap(), home.join("Документы"));
+        assert_eq!(profile_path("~/src/..").unwrap().unwrap(), home);
 
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("a.zip");
@@ -672,6 +822,22 @@ mod tests {
         assert_eq!(expand_env("%MC_TEST_VAR%\\x"), "hello\\x");
         assert_eq!(expand_env("100%"), "100%");
         assert_eq!(expand_env("%NOPE_NOT_SET%"), "%NOPE_NOT_SET%");
+    }
+
+    #[test]
+    fn resolves_quoted_share_names_in_the_server_view_without_discovery() {
+        let server = Location::Network(Some("aserver-store".into()));
+        for (input, expected) in [
+            (r#""Ящик Обмена""#, r"\\aserver-store\Ящик Обмена"),
+            (r#""./Ящик Обмена/Входящие""#, r"\\aserver-store\Ящик Обмена\Входящие"),
+            (r#""\\aserver-store\Ящик Обмена""#, r"\\aserver-store\Ящик Обмена"),
+        ] {
+            assert_eq!(server.network_target(input), Some(Location::fs(expected)), "{input}");
+        }
+        assert_eq!(server.network_target(".."), Some(Location::Network(None)));
+        assert_eq!(server.network_target("."), Some(server.clone()));
+        assert_eq!(server.network_target(r"C:\Users"), None);
+        assert_eq!(Location::fs(r"C:\").network_target("Ящик Обмена"), None);
     }
 
     #[test]

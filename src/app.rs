@@ -1,11 +1,13 @@
 //! Application state, input routing and command execution.
 
-use crate::commands::{Cmd, KeyCtx, map_key};
+use crate::commands::{Cmd, KeyCtx, TabAction, map_key};
+use crate::checksum::Algorithm;
 use crate::config::{Config, QuickSearchMode, ThemeMode, ViewMode};
 use crate::dialogs::{ConfirmAction, Dialog, InputKind};
+use crate::fonts;
 use crate::icons::IconCache;
-use crate::ops::{Dest, Job, OpKind, OpRequest, Source};
-use crate::panel::{ArchiveCache, FileFilter, Panel, QuickMatch, Side, Tab};
+use crate::ops::{Dest, Job, OpKind, OpRequest, Source, compare_files};
+use crate::panel::{ArchiveCache, FileFilter, ListingError, Panel, QuickMatch, Side, Tab};
 use crate::septree::{self, TreeAction};
 use crate::theme::Palette;
 use crate::vfs::{self, FileEntry, ListOptions, Location, SortColumn, SortSpec};
@@ -18,6 +20,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+
+/// The main keyboard target when no dialog, popup or inline editor owns input.
+/// The active side and any draft command survive a focus change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainFocus {
+    Panel,
+    Tree,
+    CommandLine,
+}
 
 pub struct QuickSearch {
     pub text: String,
@@ -49,6 +60,8 @@ pub struct InlineRename {
 pub struct PathEdit {
     pub side: Side,
     pub text: String,
+    /// Clicks on the mask select just that suffix in the full path.
+    pub edit_mask: bool,
     /// Focus the field and select its text on the next frame.
     pub init: bool,
 }
@@ -77,18 +90,45 @@ pub struct RightSelect {
     pub pos: Pos2,
     /// The pointer reached another entry: no context menu any more.
     pub moved: bool,
+    pub extended: bool,
 }
 
 pub struct PopupItem {
     pub label: String,
     pub detail: String,
     pub cmd: Option<Cmd>,
+    pub checked: bool,
+}
+
+impl PopupItem {
+    pub fn new(label: impl Into<String>, detail: impl Into<String>, cmd: Cmd) -> Self {
+        Self { label: label.into(), detail: detail.into(), cmd: Some(cmd), checked: false }
+    }
+
+    pub fn separator() -> Self {
+        Self { label: String::new(), detail: String::new(), cmd: None, checked: false }
+    }
+
+    fn drive(side: Side, letter: char, extra: Option<&DriveExtra>) -> Self {
+        let label = extra.and_then(|e| e.label.as_deref()).unwrap_or_default();
+        let detail = extra.and_then(|e| e.space).map(|(free, _)| format!("{} free", crate::format::kilo(free))).unwrap_or_default();
+        Self::new(format!("{}:  {label}", letter.to_ascii_lowercase()), detail, Cmd::GotoDrive(side, letter))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PopupPlacement {
+    Point(Pos2),
+    Drive(Side),
+    Places(Side),
+    CommandHistory,
 }
 
 pub struct PopupMenu {
-    pub pos: Pos2,
+    pub(crate) placement: PopupPlacement,
     pub items: Vec<PopupItem>,
     pub sel: usize,
+    pub(crate) reveal_selection: bool,
     pub opened: Instant,
     /// Set when the popup shows a main menu (Left/Right switch menus).
     pub menu: Option<usize>,
@@ -106,14 +146,35 @@ pub struct DriveExtra {
     pub space: Option<(u64, u64)>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum ListingTarget {
+    Navigate(Option<FileFilter>),
+    NewTab { activate: bool, filter: Option<FileFilter> },
+    History(usize),
+    Refresh,
+    Reread,
+}
+
+pub struct FolderRetry {
+    side: Side,
+    tab_id: u64,
+    generation: u64,
+    target: ListingTarget,
+    focus: Option<String>,
+    pub path: PathBuf,
+}
+
 pub enum BgMsg {
+    ProfileName(String),
     DirSize { side: Side, loc: Location, name: String, size: u64 },
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { bytes: u64, files: u64, dirs: u64 },
     Message { title: String, text: String, error: bool },
     Refresh,
     /// A background directory listing finished (slow drives, servers).
-    Listed { tab_id: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool },
+    Listed { tab_id: u64, generation: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions },
+    /// Mapped resources found while Windows is still discovering the network.
+    NetworkSeed { tab_id: u64, generation: u64, entries: Vec<vfs::FileEntry> },
     /// A connection attempt finished (session and login directory).
     Connected {
         attempt: u64,
@@ -147,6 +208,13 @@ pub enum Step {
     Exit,
 }
 
+pub enum JobAfter {
+    Download(crate::remote_ui::After),
+    Focus(Side, PathBuf),
+    TreeCreated(PathBuf, PathBuf),
+    TreeRenamed(PathBuf, PathBuf),
+}
+
 pub struct App {
     pub cfg: Config,
     pub pal: Palette,
@@ -156,8 +224,9 @@ pub struct App {
     pub icons: IconCache,
     pub thumbs: crate::thumbs::ThumbCache,
     pub cmdline: String,
-    /// The command line has the keyboard (letter quick-search modes).
-    pub cmd_active: bool,
+    pub(crate) focus: MainFocus,
+    /// History index and the draft to restore when stepping back past the newest entry.
+    pub(crate) cmd_recall: Option<(usize, String)>,
     pub pending: Vec<Cmd>,
     pub dialog: Option<Dialog>,
     pub popup: Option<PopupMenu>,
@@ -170,6 +239,8 @@ pub struct App {
     /// The last quick search filter that was removed (Ctrl+Shift+S brings it back).
     pub last_filter: String,
     pub rename: Option<InlineRename>,
+    pub(crate) mouse_rename: Option<crate::ui::MouseRename>,
+    pub(crate) path_click: Option<crate::ui::PathClick>,
     pub path_edit: Option<PathEdit>,
     pub drag: Option<DragState>,
     pub right_sel: Option<RightSelect>,
@@ -187,6 +258,7 @@ pub struct App {
     pub drives: Vec<win::DriveInfo>,
     drives_at: Instant,
     pub drive_extra: HashMap<char, DriveExtra>,
+    profile_name: Option<String>,
     drive_requested: HashMap<char, Instant>,
     pub bg_tx: Sender<BgMsg>,
     bg_rx: Receiver<BgMsg>,
@@ -197,6 +269,7 @@ pub struct App {
     pub preview: Option<(PathBuf, Preview)>,
     pub panel_rects: [egui::Rect; 2],
     pub list_rects: [egui::Rect; 2],
+    pub cursor_rects: [Option<egui::Rect>; 2],
     pub dark: bool,
     applied_dark: Option<bool>,
     pub steps: VecDeque<Step>,
@@ -204,15 +277,10 @@ pub struct App {
     pub size_cancel: Arc<AtomicBool>,
     pub window_rect: Option<egui::Rect>,
     pub maximized: bool,
-    pub cmd_history_popup: bool,
     pub frame_no: u64,
-    /// Where a pending context menu should open (pointer position, points).
-    pub context_at: Option<Pos2>,
-    /// The pending context menu is for the folder itself (a click on the
-    /// empty area or on ".."): Explorer's background menu with "New".
-    pub context_background: bool,
     /// Screen rectangles of the main menu titles (for keyboard menus).
     pub menu_rects: Vec<egui::Rect>,
+    pub(crate) menu_focus: Option<usize>,
     /// A modal loop (OLE drag, shell context menu) swallowed this button's
     /// mouse-up: synthesize it next frame.
     pub release_pointer: Option<egui::PointerButton>,
@@ -226,13 +294,11 @@ pub struct App {
     pub remote_edits: Vec<crate::remote_ui::RemoteEdit>,
     pub edits_checked: Instant,
     /// What to do when a job finishes (open a downloaded file, ...).
-    pub job_after: HashMap<u64, crate::remote_ui::After>,
+    pub job_after: HashMap<u64, JobAfter>,
     /// Entry to put the cursor on after the next re-read of a panel.
     pub refresh_focus: Option<(Side, String)>,
     /// Separate folder trees (the first one is also the single tree).
     pub trees: [crate::septree::DirTree; 2],
-    /// The keyboard is in the separate tree of the active panel.
-    pub tree_focus: bool,
     pub tree_rects: [egui::Rect; 2],
     pub tree_actions: Vec<TreeAction>,
     /// The folder a tree dialog (rename, new folder) works on.
@@ -247,9 +313,13 @@ pub struct Options {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, opts: Options) -> App {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, opts: Options) -> App {
         let ctx = cc.egui_ctx.clone();
-        setup_fonts(&ctx, cfg.font_size);
+        if !fonts::set_ui_family(&ctx, &cfg.font_family) {
+            cfg.font_family = fonts::DEFAULT_UI_FONT.into();
+            fonts::set_ui_family(&ctx, fonts::DEFAULT_UI_FONT);
+        }
+        setup_font_style(&ctx, cfg.font_size);
         let hwnd = win::hwnd_of(cc);
         if let Some(h) = hwnd {
             win::install_key_hook(h, &ctx);
@@ -259,7 +329,12 @@ impl App {
             let mut tabs: Vec<Tab> = pc
                 .tabs
                 .iter()
-                .map(|p| Tab::new(Location::fs(p), pc.sort, pc.view))
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut tab = Tab::new(Location::fs(p), pc.sort, pc.view);
+                    tab.locked_name = pc.locked_tabs.get(&i).cloned();
+                    tab
+                })
                 .collect();
             if let Some(p) = override_path {
                 let i = pc.active_tab.min(tabs.len() - 1);
@@ -279,7 +354,8 @@ impl App {
             icons: IconCache::new(ctx.clone()),
             thumbs: crate::thumbs::ThumbCache::new(ctx.clone()),
             cmdline: String::new(),
-            cmd_active: false,
+            focus: MainFocus::Panel,
+            cmd_recall: None,
             pending: Vec::new(),
             dialog: None,
             popup: None,
@@ -291,6 +367,8 @@ impl App {
             quick: None,
             last_filter: String::new(),
             rename: None,
+            mouse_rename: None,
+            path_click: None,
             path_edit: None,
             drag: None,
             right_sel: None,
@@ -303,6 +381,7 @@ impl App {
             drives: win::drives(),
             drives_at: Instant::now(),
             drive_extra: HashMap::new(),
+            profile_name: None,
             drive_requested: HashMap::new(),
             bg_tx,
             bg_rx,
@@ -313,6 +392,7 @@ impl App {
             preview: None,
             panel_rects: [egui::Rect::NOTHING; 2],
             list_rects: [egui::Rect::NOTHING; 2],
+            cursor_rects: [None; 2],
             dark: false,
             applied_dark: None,
             steps: opts.steps,
@@ -320,11 +400,9 @@ impl App {
             size_cancel: Arc::new(AtomicBool::new(false)),
             window_rect: None,
             maximized: cfg.maximized,
-            cmd_history_popup: false,
             frame_no: 0,
-            context_at: None,
-            context_background: false,
             menu_rects: Vec::new(),
+            menu_focus: None,
             release_pointer: None,
             ppp: 1.0,
             connecting: None,
@@ -335,7 +413,6 @@ impl App {
             job_after: HashMap::new(),
             refresh_focus: None,
             trees: Default::default(),
-            tree_focus: false,
             tree_rects: [egui::Rect::NOTHING; 2],
             tree_actions: Vec::new(),
             tree_target: None,
@@ -347,18 +424,19 @@ impl App {
                 let loc = app.panels[side.index()].tabs[i].loc.clone();
                 if app.is_slow(&loc) {
                     // Network or removable drive: don't block startup.
-                    app.spawn_listing(side, i, loc, None, false);
+                    app.spawn_listing(side, i, loc, None, ListingTarget::Navigate(None));
                     continue;
                 }
                 let tab = &mut app.panels[side.index()].tabs[i];
                 if tab.go(loc.clone(), None, lo, &mut app.zips).is_err() {
-                    // Saved path no longer exists: fall back to the nearest existing parent.
-                    let mut p = loc.fs_path().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("C:\\"));
-                    while !p.is_dir() && p.pop() {}
-                    if !p.is_dir() {
-                        p = PathBuf::from("C:\\");
+                    // A saved protected folder may exist but require fresh consent.
+                    let parents = loc.fs_path().into_iter().flat_map(|p| p.ancestors().skip(1));
+                    for parent in parents.chain(std::iter::once(Path::new("C:\\"))) {
+                        if tab.go(Location::fs(parent), None, lo, &mut app.zips).is_ok() {
+                            tab.locked_name = None;
+                            break;
+                        }
                     }
-                    let _ = tab.go(Location::fs(p), None, lo, &mut app.zips);
                 }
             }
             app.panels[side.index()].remember_drive();
@@ -367,7 +445,7 @@ impl App {
         app.load_bars();
         if let Some(src) = app.cfg.imported_from.clone().filter(|_| !app.cfg.file.exists()) {
             // First start: Total Commander's button bars come along.
-            if let Ok(ini) = crate::ini::Ini::load(Path::new(&src)) {
+            if let Ok(ini) = crate::ini::Ini::load_tc(Path::new(&src)) {
                 app.import_tc_bars(Path::new(&src), &ini);
             }
             app.toast(format!("Imported settings from {src}"));
@@ -379,7 +457,7 @@ impl App {
     // ---- small accessors --------------------------------------------------
 
     pub fn list_opts(&self) -> ListOptions {
-        ListOptions { show_hidden: self.cfg.show_hidden, show_parent_in_root: false }
+        ListOptions { show_hidden: self.cfg.show_hidden, show_system: self.cfg.show_system, show_parent_in_root: false }
     }
 
     pub fn tab(&self, side: Side) -> &Tab {
@@ -407,8 +485,50 @@ impl App {
         self.dialog = Some(Dialog::Message { title: "MCommander".into(), text: text.into(), error: true });
     }
 
-    pub fn panel_keys_active(&self) -> bool {
+    pub fn main_input_available(&self) -> bool {
         self.dialog.is_none() && self.popup.is_none() && self.rename.is_none() && self.path_edit.is_none() && !self.jobs.iter().any(|j| !j.background)
+    }
+
+    fn file_keys_active(&self, ctx: &egui::Context) -> bool {
+        self.main_input_available() && self.focus != MainFocus::CommandLine
+            && self.menu_focus.is_none() && !crate::ui::command_line_menu_open(ctx)
+    }
+
+    pub(crate) fn focus_command_line(&mut self, ctx: &egui::Context) {
+        self.focus_command_input(ctx, false);
+    }
+
+    pub(crate) fn accept_history_entry(&mut self, ctx: &egui::Context, line: String) {
+        self.cmdline = line;
+        self.cmd_recall = None;
+        self.focus_command_input(ctx, true);
+    }
+
+    fn focus_command_input(&mut self, ctx: &egui::Context, select_all: bool) {
+        if self.cfg.show_cmdline {
+            self.focus = MainFocus::CommandLine;
+            self.quick = None;
+            crate::ui::set_command_selection(ctx, &self.cmdline, select_all);
+        }
+    }
+
+    fn recall_command(&mut self, ctx: &egui::Context, older: bool) {
+        if !self.cfg.show_cmdline || self.cfg.cmd_history.is_empty() {
+            return;
+        }
+        let (index, draft) = match self.cmd_recall.take() {
+            Some((0, draft)) if !older => {
+                self.cmdline = draft;
+                self.focus_command_line(ctx);
+                return;
+            }
+            Some((index, draft)) => (if older { index + 1 } else { index - 1 }, draft),
+            None => (0, std::mem::take(&mut self.cmdline)),
+        };
+        let index = index.min(self.cfg.cmd_history.len() - 1);
+        self.cmdline.clone_from(&self.cfg.cmd_history[index]);
+        self.cmd_recall = Some((index, draft));
+        self.focus_command_input(ctx, true);
     }
 
     // ---- navigation ---------------------------------------------------------
@@ -416,13 +536,10 @@ impl App {
     /// Locations whose listing may take long (network shares, removable and
     /// optical drives); these are read on a worker thread.
     pub fn is_slow(&self, loc: &Location) -> bool {
-        if let Location::Remote { .. } = loc {
+        if matches!(loc, Location::Remote { .. } | Location::Shell { .. }) || loc.is_windows_network() {
             return true;
         }
-        let Location::Fs(p) = loc else { return false };
-        if p.to_string_lossy().starts_with("\\\\") {
-            return true;
-        }
+        let Location::Fs(_) = loc else { return false };
         loc.drive_letter().is_some_and(|l| {
             self.drives.iter().any(|d| {
                 d.letter == l && matches!(d.kind, win::DriveKind::Network | win::DriveKind::Removable | win::DriveKind::Cdrom | win::DriveKind::Unknown)
@@ -431,14 +548,22 @@ impl App {
     }
 
     /// Reads `loc` for tab `index` of `side` in the background.
-    pub fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, refresh: bool) {
-        if !matches!(loc, Location::Fs(_) | Location::Remote { .. }) {
+    fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
+        if !matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Network(_) | Location::Shell { .. }) {
             return;
         }
+        let mapped: Vec<char> = if matches!(loc, Location::Network(_)) {
+            self.drives.iter().filter(|d| d.kind == win::DriveKind::Network).map(|d| d.letter).collect()
+        } else {
+            Vec::new()
+        };
         let opts = self.list_opts();
         let tab = &mut self.panels[side.index()].tabs[index];
-        let branch = tab.branch && loc == tab.loc;
+        let new_tab = matches!(target, ListingTarget::NewTab { .. });
+        let branch = tab.branch && loc == tab.loc && !new_tab;
         tab.loading = Some(loc.clone());
+        tab.listing_generation = tab.listing_generation.wrapping_add(1);
+        let generation = tab.listing_generation;
         let tab_id = tab.id;
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
@@ -446,75 +571,172 @@ impl App {
             let listing = match &loc {
                 Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts),
                 Location::Fs(path) => crate::panel::read_fs(path, branch, opts),
+                Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
+                Location::Network(host) => {
+                    let mapped: Vec<String> = mapped.into_iter().filter_map(win::mapped_drive_path).collect();
+                    let entries = crate::panel::network_entries(host.as_deref(), mapped.iter().map(String::as_str));
+                    if !new_tab && entries.len() > 1 {
+                        let _ = tx.send(BgMsg::NetworkSeed { tab_id, generation, entries });
+                        ctx.request_repaint();
+                    }
+                    crate::panel::read_network(host.as_deref(), &mapped)
+                }
                 _ => return,
             };
-            let _ = tx.send(BgMsg::Listed { tab_id, loc, listing, focus, refresh });
+            let _ = tx.send(BgMsg::Listed { tab_id, generation, loc, listing, focus, target, opts });
             ctx.request_repaint();
         });
     }
 
-    fn finish_listing(&mut self, tab_id: u64, loc: Location, listing: crate::panel::Listing, focus: Option<String>, refresh: bool) {
+    fn finish_listing(&mut self, request: (u64, u64), loc: Location, listing: crate::panel::Listing, focus: Option<String>, target: ListingTarget, opts: ListOptions) {
+        let (tab_id, generation) = request;
         let lo = self.list_opts();
-        let mut failed = None;
         for side in [Side::Left, Side::Right] {
-            let Some(tab) = self.panels[side.index()].tabs.iter_mut().find(|t| t.id == tab_id) else { continue };
-            if tab.loading.as_ref() != Some(&loc) {
+            let panel = &mut self.panels[side.index()];
+            let Some(index) = panel.tabs.iter().position(|t| t.id == tab_id) else { continue };
+            let tab = &mut panel.tabs[index];
+            if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
             }
+            if opts != lo && matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Shell { .. }) {
+                self.spawn_listing(side, index, loc, focus, target);
+                return;
+            }
             tab.loading = None;
-            if refresh {
-                tab.finish_refresh(listing, lo, &mut self.zips);
-            } else {
-                let history = tab.pending_history.take();
-                match tab.finish_go(loc, listing, focus.as_deref()) {
+            let failed = if matches!(target, ListingTarget::Refresh | ListingTarget::Reread) {
+                let error = tab.finish_refresh(listing, lo, &mut self.zips);
+                if matches!(tab.loc, Location::Network(_)) && tab.cursor == 0
+                    && let Some(i) = focus.as_deref().and_then(|name| tab.index_of(name))
+                {
+                    tab.set_cursor(i);
+                }
+                error.filter(|_| target == ListingTarget::Reread)
+            } else if let ListingTarget::NewTab { activate, ref filter } = target {
+                let mut new_tab = Tab::new(loc.clone(), tab.sort, tab.view);
+                match new_tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()) {
                     Ok(()) => {
-                        if let Some((h, pos)) = history {
-                            tab.history = h;
-                            tab.hist_pos = pos;
-                        }
+                        panel.insert_tab_after(index, new_tab, activate);
+                        None
                     }
+                    Err(e) => Some(e),
+                }
+            } else {
+                let result = match &target {
+                    ListingTarget::History(pos) => tab.finish_history(*pos, loc, listing, focus.as_deref()),
+                    ListingTarget::Navigate(filter) => tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()),
+                    _ => unreachable!(),
+                };
+                match result {
+                    Ok(()) => None,
                     Err(e) => {
                         if tab.entries.is_empty() {
                             // Nothing shown yet (startup): fall back to the system drive.
                             let _ = tab.go(Location::fs("C:\\"), None, lo, &mut self.zips);
+                            tab.locked_name = None;
                         }
-                        failed = Some(e);
+                        Some(e)
                     }
                 }
+            };
+            panel.remember_drive();
+            if let Some(e) = failed && self.dialog.is_none() {
+                if panel.tab().id == tab_id {
+                    self.listing_error(side, e, focus.as_deref(), target);
+                } else {
+                    self.error(e.message);
+                }
             }
-            self.panels[side.index()].remember_drive();
             break;
         }
         self.update_watches();
-        if let Some(e) = failed {
-            self.error(e);
+    }
+
+    fn listing_error(&mut self, side: Side, error: ListingError, focus: Option<&str>, target: ListingTarget) {
+        let Some(path) = error.denied.filter(|p| win::admin_listing::can_retry(p)) else {
+            self.error(error.message);
+            return;
+        };
+        let tab = self.tab(side);
+        let retry = FolderRetry {
+            side, tab_id: tab.id, generation: tab.listing_generation, target,
+            focus: focus.map(str::to_owned), path,
+        };
+        self.dialog = Some(Dialog::AdminFolder { retry, result: None });
+    }
+
+    pub fn finish_folder_retry(&mut self, retry: &FolderRetry, result: win::admin_listing::Result) {
+        let tab = self.tab_mut(retry.side);
+        if tab.id != retry.tab_id || tab.listing_generation != retry.generation {
+            return;
+        }
+        let entries = match result {
+            Ok(Some(entries)) => entries,
+            Ok(None) => return,
+            Err(error) => {
+                self.error(format!("{}: {error}", retry.path.display()));
+                return;
+            }
+        };
+        let loc = Location::Fs(retry.path.clone());
+        tab.loading = Some(loc.clone());
+        self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target.clone(), self.list_opts());
+    }
+
+    fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>, activate: bool, filter: Option<FileFilter>) {
+        let index = self.panels[side.index()].active;
+        if self.is_slow(&loc) {
+            self.spawn_listing(side, index, loc, focus.map(str::to_owned), ListingTarget::NewTab { activate, filter });
+            return;
+        }
+        let tab = self.tab(side);
+        let mut next = Tab::new(loc.clone(), tab.sort, tab.view);
+        match next.go_filtered(loc, focus, self.list_opts(), &mut self.zips, filter.as_ref()) {
+            Ok(()) => {
+                let panel = &mut self.panels[side.index()];
+                panel.insert_tab_after(index, next, activate);
+                panel.remember_drive();
+                self.update_watches();
+            }
+            Err(e) => self.listing_error(side, e, focus, ListingTarget::NewTab { activate, filter }),
         }
     }
 
     pub fn go(&mut self, side: Side, loc: Location, focus: Option<&str>) {
+        self.go_filtered(side, loc, focus, None);
+    }
+
+    pub(crate) fn go_filtered(&mut self, side: Side, loc: Location, focus: Option<&str>, filter: Option<FileFilter>) {
         let lo = self.list_opts();
-        if self.is_slow(&loc) && !self.tab(side).locked {
+        let tab = self.tab(side);
+        let network = matches!(loc, Location::Network(_));
+        if tab.locked_name.is_some() && loc != tab.loc && !network {
+            self.open_new_tab(side, loc, focus, true, filter);
+            return;
+        }
+        if self.is_slow(&loc) {
             if self.rename.as_ref().is_some_and(|r| r.side == side) {
                 self.rename = None;
             }
-            let index = self.panels[side.index()].active;
-            self.spawn_listing(side, index, loc, focus.map(str::to_string), false);
+            let panel = &mut self.panels[side.index()];
+            if panel.tab().locked_name.is_some() && panel.tab().loc != loc {
+                let tab = Tab::new(loc.clone(), panel.tab().sort, panel.tab().view);
+                panel.insert_tab_after(panel.active, tab, true);
+            }
+            if network && (panel.tab().loc != loc || panel.tab().entries.is_empty()) {
+                // Start in the requested view while Windows discovers resources.
+                let entries = crate::panel::network_entries(None, []);
+                let _ = panel.tab_mut().finish_go(loc.clone(), Ok((entries, None)), None, filter.as_ref());
+            }
+            let target = if network { ListingTarget::Refresh } else { ListingTarget::Navigate(filter) };
+            self.spawn_listing(side, self.panels[side.index()].active, loc, focus.map(str::to_string), target);
+            if network {
+                self.update_watches();
+            }
             return;
         }
         let tab = self.panels[side.index()].tab_mut();
-        if tab.locked && loc != tab.loc {
-            // Locked tabs open a new tab instead of navigating away.
-            let mut t = Tab::new(loc.clone(), tab.sort, tab.view);
-            match t.go(loc, focus, lo, &mut self.zips) {
-                Ok(()) => {
-                    let p = &mut self.panels[side.index()];
-                    p.tabs.insert(p.active + 1, t);
-                    p.active += 1;
-                }
-                Err(e) => self.error(e),
-            }
-        } else if let Err(e) = tab.go(loc, focus, lo, &mut self.zips) {
-            self.error(e);
+        if let Err(e) = tab.go_filtered(loc, focus, lo, &mut self.zips, filter.as_ref()) {
+            self.listing_error(side, e, focus, ListingTarget::Navigate(filter));
             return;
         }
         if self.rename.as_ref().is_some_and(|r| r.side == side) {
@@ -525,6 +747,10 @@ impl App {
     }
 
     pub fn refresh(&mut self, side: Side) {
+        self.refresh_panel(side, ListingTarget::Refresh);
+    }
+
+    fn refresh_panel(&mut self, side: Side, target: ListingTarget) {
         let lo = self.list_opts();
         let loc = self.tab(side).loc.clone();
         if let Location::Fs(dir) = &loc {
@@ -536,17 +762,45 @@ impl App {
         if self.is_slow(&loc) {
             if self.tab(side).loading.is_none() {
                 let index = self.panels[side.index()].active;
-                self.spawn_listing(side, index, loc, None, true);
+                self.spawn_listing(side, index, loc, None, target);
             }
             return;
         }
-        self.panels[side.index()].tab_mut().refresh(lo, &mut self.zips);
+        if let Some(e) = self.panels[side.index()].tab_mut().refresh(lo, &mut self.zips)
+            && target == ListingTarget::Reread
+        {
+            self.listing_error(side, e, None, target);
+        }
         self.update_watches();
     }
 
     pub fn refresh_all(&mut self) {
         self.refresh(Side::Left);
         self.refresh(Side::Right);
+    }
+
+    pub fn refresh_visibility(&mut self) {
+        let opts = self.list_opts();
+        for side in [Side::Left, Side::Right] {
+            for index in 0..self.panels[side.index()].tabs.len() {
+                let loc = self.panels[side.index()].tabs[index].loc.clone();
+                if !matches!(loc, Location::Fs(_) | Location::Remote { .. }) {
+                    continue;
+                }
+                let slow = self.is_slow(&loc);
+                let tab = &mut self.panels[side.index()].tabs[index];
+                if slow || tab.loading.is_some() {
+                    tab.hide_excluded(opts);
+                    if tab.loading.is_none() {
+                        self.spawn_listing(side, index, loc, None, ListingTarget::Refresh);
+                    }
+                } else if tab.refresh(opts, &mut self.zips).is_some() {
+                    // Retain a protected listing while applying the current visibility.
+                    tab.hide_excluded(opts);
+                }
+            }
+        }
+        self.update_watches();
     }
 
     fn update_watches(&mut self) {
@@ -580,19 +834,16 @@ impl App {
             self.go_parent(side);
             return;
         }
+        if let Some(next) = loc.entry_dir(&entry) {
+            self.go(side, next, None);
+            return;
+        }
         if let Some(full) = &entry.full_path {
-            // Search results / branch view.
-            if entry.is_dir {
-                self.go(side, Location::fs(full), None);
-            } else if force_archive || crate::archive::is_archive_name(&entry.name) {
+            if force_archive || crate::archive::is_archive_name(&entry.name) {
                 self.go(side, Location::Archive { archive: full.clone(), inner: String::new() }, None);
             } else {
                 self.shell_open(full);
             }
-            return;
-        }
-        if entry.is_dir {
-            self.go(side, loc.child_dir(&entry.name), None);
             return;
         }
         match &loc {
@@ -610,14 +861,47 @@ impl App {
                 }
             }
             Location::Remote { .. } => self.fetch_then(side, index, "open"),
-            Location::Results { .. } => {}
+            Location::Shell { name, .. } if name == win::places::RECYCLE_BIN => {
+                self.toast("Use the context menu to restore or permanently delete this item.");
+            }
+            Location::Shell { .. } => {
+                if let Some(id) = entry.shell_id().filter(|_| !entry.is_dir) {
+                    if let Err(e) = id.open(self.hwnd.unwrap_or_default()) {
+                        self.error(format!("{}: {e}", entry.name));
+                    }
+                } else {
+                    self.toast("Windows cannot open this item.");
+                }
+            }
+            Location::Results { .. } | Location::Network(_) => {}
         }
     }
 
     pub fn open_viewer(&mut self, path: PathBuf) {
+        match crate::viewer::ViewerFile::open(&path) {
+            Ok(file) => self.show_viewer_file(path, file, None),
+            Err(error) => self.viewer_open_error(path, error, None),
+        }
+    }
+
+    pub(crate) fn show_viewer_file(&mut self, path: PathBuf, file: crate::viewer::ViewerFile, target: Option<egui::ViewportId>) {
+        if let Some(target) = target {
+            if let Some(viewer) = self.viewers.iter_mut().find(|v| v.viewport_id() == target) {
+                viewer.replace_file(path, file);
+            }
+            return;
+        }
         let id = self.next_viewer;
         self.next_viewer += 1;
-        self.viewers.push(crate::viewer::ViewerWindow::open(id, path, &self.pal));
+        self.viewers.push(crate::viewer::ViewerWindow::open(id, path, file, &self.pal));
+    }
+
+    pub(crate) fn viewer_open_error(&mut self, path: PathBuf, error: std::io::Error, target: Option<egui::ViewportId>) {
+        if error.raw_os_error() == Some(5) && win::admin_listing::can_retry(&path) {
+            self.dialog = Some(Dialog::AdminView { path, target, result: None });
+        } else {
+            self.error(format!("Cannot open for viewing.\n{}\n{error}", path.display()));
+        }
     }
 
     pub fn shell_open(&mut self, path: &Path) {
@@ -632,9 +916,15 @@ impl App {
             self.refresh(side);
             return;
         }
-        if let Some((up, name)) = self.tab(side).loc.parent() {
+        let tab = self.tab(side);
+        let previous = tab.hist_pos.checked_sub(1).and_then(|pos| tab.history.get(pos));
+        if let Some(up @ Location::Shell { .. }) = previous
+            && (tab.loc.parent().is_some_and(|(p, _)| p == *up) || tab.loc.fs_path().is_some_and(|p| p.parent().is_none()))
+        {
+            self.history_step(side, -1);
+        } else if let Some((up, name)) = self.tab(side).loc.parent() {
             self.go(side, up, Some(&name));
-        } else if let Location::Results { .. } = self.tab(side).loc {
+        } else if matches!(self.tab(side).loc, Location::Results { .. } | Location::Network(None) | Location::Shell { .. }) {
             self.history_step(side, -1);
         }
     }
@@ -649,19 +939,22 @@ impl App {
             }
             (pos as usize, tab.history[pos as usize].clone())
         };
+        if self.tab(side).locked_name.is_some() {
+            self.go(side, target.1, None);
+            return;
+        }
         if self.is_slow(&target.1) {
             // Read in the background; the history is restored afterwards.
             let index = self.panels[side.index()].active;
             let tab = self.panels[side.index()].tab_mut();
             let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
-            tab.pending_history = Some((tab.history.clone(), target.0));
-            self.spawn_listing(side, index, target.1, focus, false);
+            self.spawn_listing(side, index, target.1, focus, ListingTarget::History(target.0));
             return;
         }
         let tab = self.panels[side.index()].tab_mut();
-        let pos = tab.hist_pos as isize + delta;
-        if let Err(e) = tab.history_jump(pos as usize, lo, &mut self.zips) {
-            self.error(e);
+        if let Err(e) = tab.history_jump(target.0, lo, &mut self.zips) {
+            let focus = tab.loc.parent().filter(|(p, _)| *p == target.1).map(|(_, n)| n);
+            self.listing_error(side, e, focus.as_deref(), ListingTarget::History(target.0));
         }
         self.update_watches();
     }
@@ -715,7 +1008,7 @@ impl App {
                         size: e.size,
                         modified: e.modified,
                     }),
-                    Location::Results { .. } => None,
+                    Location::Results { .. } | Location::Network(_) | Location::Shell { .. } => None,
                 }
             })
             .collect()
@@ -736,8 +1029,10 @@ impl App {
 
     /// Starts a background file operation; returns its id.
     pub fn start_job(&mut self, req: OpRequest) -> u64 {
-        for side in [Side::Left, Side::Right] {
-            self.tab_mut(side).save_selection();
+        if !matches!(req.kind, OpKind::CreateDir(_) | OpKind::Rename(..)) {
+            for side in [Side::Left, Side::Right] {
+                self.tab_mut(side).save_selection();
+            }
         }
         if matches!(req.kind, OpKind::Delete { .. } | OpKind::Move) {
             // A panel showing a folder that goes away moves to its parent
@@ -757,8 +1052,23 @@ impl App {
         self.next_job += 1;
         // Stop watching while a big operation floods change notifications;
         // panels are refreshed when the job finishes.
-        self.jobs.push(Job::start(id, req, self.ctx_clone()));
+        self.jobs.push(Job::start(id, req, self.ctx_clone(), self.hwnd));
         id
+    }
+
+    pub fn create_folder(&mut self, side: Side, target: PathBuf, tree_parent: Option<PathBuf>) {
+        let after = match tree_parent {
+            Some(parent) => JobAfter::TreeCreated(parent, target.clone()),
+            None => JobAfter::Focus(side, target.clone()),
+        };
+        let id = self.start_job(OpRequest { kind: OpKind::CreateDir(target), sources: vec![], dest: None, mask: String::new() });
+        self.job_after.insert(id, after);
+    }
+
+    pub fn rename_local(&mut self, side: Side, from: PathBuf, to: PathBuf, tree: bool) {
+        let after = if tree { JobAfter::TreeRenamed(from.clone(), to.clone()) } else { JobAfter::Focus(side, to.clone()) };
+        let id = self.start_job(OpRequest { kind: OpKind::Rename(from, to), sources: vec![], dest: None, mask: String::new() });
+        self.job_after.insert(id, after);
     }
 
     fn ctx_clone(&self) -> egui::Context {
@@ -767,8 +1077,11 @@ impl App {
 
     fn poll_jobs(&mut self) {
         let mut finished = Vec::new();
-        for (i, job) in self.jobs.iter().enumerate() {
+        for (i, job) in self.jobs.iter_mut().enumerate() {
             let p = job.progress();
+            if p.admin_request.is_some() || p.conflict.is_some() {
+                job.background = false;
+            }
             if p.finished {
                 finished.push((i, p));
             }
@@ -781,8 +1094,25 @@ impl App {
             }
             let after = self.job_after.remove(&job.id);
             if let (Some(after), true) = (after, p.errors.is_empty() && !p.cancelled) {
-                // A temporary download for viewing: nothing to refresh.
-                self.run_after(after);
+                match after {
+                    JobAfter::Download(action) => self.run_after(action),
+                    JobAfter::TreeCreated(parent, path) => self.tree_created(&parent, &path),
+                    JobAfter::TreeRenamed(from, to) => self.tree_renamed(&from, &to),
+                    JobAfter::Focus(side, path) => {
+                        self.refresh_all();
+                        if let Location::Fs(dir) = &self.tab(side).loc
+                            && let Ok(relative) = path.strip_prefix(dir)
+                            && let Some(name) = relative.iter().next()
+                        {
+                            let name = name.to_string_lossy().into_owned();
+                            if self.tab(side).loading.is_some() {
+                                self.refresh_focus = Some((side, name));
+                            } else if let Some(i) = self.tab(side).index_of(&name) {
+                                self.tab_mut(side).set_cursor(i);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             self.refresh_all();
@@ -842,6 +1172,15 @@ impl App {
     fn poll_background(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::ProfileName(name) => {
+                    if let Some(popup) = &mut self.popup
+                        && let PopupPlacement::Places(side) = popup.placement
+                        && let Some(item) = popup.items.iter_mut().find(|item| item.cmd == Some(Cmd::OpenPlace(side, win::places::PROFILE)))
+                    {
+                        item.label.clone_from(&name);
+                    }
+                    self.profile_name = Some(name);
+                }
                 BgMsg::DirSize { side, loc, name, size } => {
                     let tab = self.tab_mut(side);
                     if tab.loc == loc
@@ -851,7 +1190,14 @@ impl App {
                     }
                 }
                 BgMsg::DriveInfo { letter, label, space } => {
-                    self.drive_extra.insert(letter, DriveExtra { label, space });
+                    let extra = DriveExtra { label, space };
+                    if let Some(popup) = &mut self.popup
+                        && let PopupPlacement::Drive(side) = popup.placement
+                        && let Some(item) = popup.items.iter_mut().find(|item| item.cmd == Some(Cmd::GotoDrive(side, letter)))
+                    {
+                        *item = PopupItem::drive(side, letter, Some(&extra));
+                    }
+                    self.drive_extra.insert(letter, extra);
                 }
                 BgMsg::Occupied { bytes, files, dirs } => {
                     if let Some(Dialog::Occupied { result, .. }) = &mut self.dialog {
@@ -862,7 +1208,16 @@ impl App {
                     self.dialog = Some(Dialog::Message { title, text, error });
                 }
                 BgMsg::Refresh => self.refresh_all(),
-                BgMsg::Listed { tab_id, loc, listing, focus, refresh } => self.finish_listing(tab_id, loc, listing, focus, refresh),
+                BgMsg::Listed { tab_id, generation, loc, listing, focus, target, opts } => self.finish_listing((tab_id, generation), loc, listing, focus, target, opts),
+                BgMsg::NetworkSeed { tab_id, generation, entries } => {
+                    let opts = self.list_opts();
+                    if let Some(tab) = self.panels.iter_mut().flat_map(|panel| &mut panel.tabs).find(|tab| tab.id == tab_id)
+                        && tab.listing_generation == generation && tab.loading.as_ref() == Some(&tab.loc)
+                        && tab.entries.iter().all(|e| e.is_parent)
+                    {
+                        tab.finish_refresh(Ok((entries, None)), opts, &mut self.zips);
+                    }
+                }
                 BgMsg::Connected { attempt, req, result } => self.finish_connect(attempt, *req, result),
                 BgMsg::RemoteDone { side, focus, error } => {
                     if let Some(e) = error {
@@ -956,16 +1311,136 @@ impl App {
 
     // ---- input ---------------------------------------------------------------------
 
-    fn handle_input(&mut self, ctx: &egui::Context) {
-        let panel_mode = self.panel_keys_active();
-        let file_keys = panel_mode && self.cmdline.is_empty() && !self.cmd_active;
-        win::PANEL_KEYS.store(file_keys, Ordering::Relaxed);
+    fn handle_menu_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) -> bool {
+        let open = self.popup.as_ref().and_then(|popup| popup.menu);
+        if !ctx.input(|i| i.focused) {
+            self.menu_focus = None;
+            if open.is_some() {
+                self.popup = None;
+            }
+            return false;
+        }
+        if open.is_none() && !self.main_input_available() {
+            self.menu_focus = None;
+            return false;
+        }
 
-        let in_tree = panel_mode && self.focused_tree().is_some();
-        for rk in win::take_raw_keys() {
-            if !panel_mode {
+        let mut f10 = false;
+        ctx.input_mut(|i| i.events.retain(|event| {
+            if let Event::Key { key: Key::F10, modifiers, pressed: true, repeat, .. } = event
+                && modifiers.is_none()
+            {
+                f10 |= !repeat;
+                return false;
+            }
+            true
+        }));
+        let alt_tapped = raw_keys.iter().filter(|&&key| key == win::RawKey::MENU_TOGGLE).count() % 2 != 0;
+        if alt_tapped || f10 {
+            let active = self.menu_focus.is_some() || open.is_some();
+            self.popup = None;
+            self.menu_focus = (!active).then_some(0);
+        }
+        if self.popup.is_some() || self.menu_focus.is_some() {
+            ctx.memory_mut(|m| {
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        if self.popup.is_some() {
+            return false;
+        }
+        let Some(index) = self.menu_focus else { return alt_tapped || f10 };
+        if ctx.input(|i| i.pointer.any_pressed()) {
+            self.menu_focus = None;
+            return false;
+        }
+
+        let mut focus = Some(index);
+        let mut show = None;
+        ctx.input_mut(|i| i.events.retain(|event| match event {
+            Event::Key { key, modifiers, pressed: true, .. } => {
+                if let Some(index) = focus {
+                    if modifiers.is_none() {
+                        let count = crate::commands::MENU_COUNT;
+                        match key {
+                            Key::ArrowLeft => focus = Some((index + count - 1) % count),
+                            Key::ArrowRight => focus = Some((index + 1) % count),
+                            Key::ArrowUp | Key::ArrowDown | Key::Enter => show = Some(index),
+                            Key::Escape => focus = None,
+                            _ => show = letter_of(*key).and_then(crate::commands::menu_accelerator),
+                        }
+                    } else if modifiers.alt && !modifiers.ctrl && !modifiers.shift {
+                        show = letter_of(*key).and_then(crate::commands::menu_accelerator);
+                    }
+                }
+                false
+            }
+            Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut => false,
+            _ => true,
+        }));
+        self.menu_focus = focus;
+        if let Some(index) = show.filter(|_| focus.is_some()) {
+            self.open_main_menu(index);
+        }
+        true
+    }
+
+    fn handle_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) {
+        if !self.cfg.show_cmdline && self.focus == MainFocus::CommandLine {
+            self.focus = MainFocus::Panel;
+        }
+        if crate::ui::command_line_menu_open(ctx) {
+            return;
+        }
+        if self.handle_menu_input(ctx, raw_keys) {
+            return;
+        }
+        let main_input = self.main_input_available();
+        if main_input {
+            // egui schedules directional widget navigation before our event handler runs.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            // A header or tab can switch the active panel before keyboard input resumes.
+            if self.quick.is_some() && ctx.input(|i| i.pointer.any_pressed())
+                && ctx.pointer_interact_pos().is_some_and(|p| !self.list_rects[self.active.index()].contains(p))
+            {
+                self.close_quick();
+            }
+            if self.cfg.show_cmdline && ctx.input(|i| i.pointer.any_pressed())
+                && let Some(field) = ctx.read_response(egui::Id::unique("cmdline"))
+            {
+                if ctx.pointer_interact_pos().is_some_and(|p| field.rect.contains(p)) {
+                    self.focus = MainFocus::CommandLine;
+                } else if self.focus == MainFocus::CommandLine {
+                    self.focus = MainFocus::Panel;
+                }
+            }
+        }
+        let file_keys = self.file_keys_active(ctx);
+
+        let in_tree = main_input && self.focused_tree().is_some();
+        let history_input_allowed = ctx.input(|i| i.focused)
+            && !self.drag.as_ref().is_some_and(|drag| drag.active);
+        for &rk in raw_keys {
+            if !main_input {
                 continue;
             }
+            if matches!(rk, win::RawKey::BROWSER_BACK | win::RawKey::BROWSER_FORWARD) {
+                if history_input_allowed {
+                    self.close_quick();
+                    self.pending.push(if rk == win::RawKey::BROWSER_BACK { Cmd::HistoryBack } else { Cmd::HistoryForward });
+                }
+                continue;
+            }
+            if !file_keys {
+                // Scripted keys and keys queued just before a focus change bypass winit.
+                if !rk.ctrl && !rk.alt && let Some(symbol) = rk.numpad_symbol() {
+                    ctx.input_mut(|i| i.events.push(Event::Text(symbol.into())));
+                }
+                continue;
+            }
+            let shift_delete = rk.is_shift_delete();
             if in_tree {
                 let action = match rk.vk {
                     win::VK_NUM_PLUS if !rk.ctrl && !rk.alt => Some(TreeAction::Expand),
@@ -973,6 +1448,7 @@ impl App {
                     0x43 => Some(TreeAction::ClipCopy),
                     0x58 => Some(TreeAction::ClipCut),
                     0x56 => Some(TreeAction::ClipPaste),
+                    _ if shift_delete => Some(TreeAction::Delete { permanent: true }),
                     _ => None,
                 };
                 self.tree_actions.extend(action);
@@ -990,14 +1466,44 @@ impl App {
                 0x43 => Some(Cmd::ClipCopy),
                 0x58 => Some(Cmd::ClipCut),
                 0x56 => Some(Cmd::ClipPaste),
+                _ if shift_delete => Some(Cmd::DeleteNow),
                 _ => None,
             };
             if let Some(c) = cmd {
-                self.quick = None;
+                self.close_quick();
                 self.pending.push(c);
             }
         }
-        if !panel_mode {
+        let mut kc = KeyCtx { editing: self.focus == MainFocus::CommandLine, brief: self.atab().view != ViewMode::Full };
+        if !main_input {
+            if self.dialog.is_none() && let Some(popup) = &self.popup
+                && matches!(popup.placement, PopupPlacement::CommandHistory)
+                && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
+                    || i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete))
+            {
+                // Let TextEdit apply this same event to the selected history entry.
+                let line = popup.items[popup.sel].label.clone();
+                self.popup = None;
+                self.accept_history_entry(ctx, line);
+                return;
+            }
+            if self.dialog.is_none() && self.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_))) {
+                let mut target = None;
+                ctx.input_mut(|input| input.events.retain(|event| {
+                    if let Event::Key { key, modifiers, pressed: true, repeat, .. } = *event
+                        && let Some(Cmd::DriveMenu(side)) = map_key(key, modifiers, kc)
+                    {
+                        if !repeat {
+                            target = Some(side);
+                        }
+                        return false;
+                    }
+                    true
+                }));
+                if let Some(side) = target {
+                    self.open_drive_menu(side);
+                }
+            }
             return;
         }
         if let Some((t, _)) = self.focused_tree() {
@@ -1006,8 +1512,6 @@ impl App {
         }
 
         // Left/Right move the cursor in the column-based views.
-        let brief = self.atab().view != ViewMode::Full;
-        let kc = KeyCtx { cmdline_empty: self.cmdline.is_empty(), brief };
         let qs_mode = self.cfg.quick_search;
         let letters_mode = matches!(qs_mode, QuickSearchMode::Letters | QuickSearchMode::LettersDialog);
         let mut cmds = Vec::new();
@@ -1018,15 +1522,22 @@ impl App {
         let mut quick_nav: isize = 0;
         let mut quick_edit: Option<QuickEdit> = None;
         let mut close_quick = false;
-        let mut exec_cmdline: Option<bool> = None;
         let mut escape = false;
         let quick_open = self.quick.is_some();
+        let cmdline_visible = self.cfg.show_cmdline;
+        let mut open_cmdline_menu = false;
+        let mut edit_pending = false;
         let quick_sticky = self.quick.as_ref().is_some_and(|q| q.sticky);
-        let cmd_active = self.cmd_active;
 
         ctx.input_mut(|i| {
-            i.events.retain(|ev| match ev {
-                Event::Key { key, pressed: true, modifiers: m, .. } => {
+            i.events.retain_mut(|ev| match ev {
+                Event::Key { key, pressed: true, repeat, modifiers: m, .. } => {
+                    // Use the editor's word deletion so selection and undo work as usual.
+                    if kc.editing && *key == Key::T && m.ctrl && !m.alt && !m.shift {
+                        *key = Key::Delete;
+                        edit_pending = true;
+                        return true;
+                    }
                     let key = *key;
                     // Quick search box keys.
                     if quick_open {
@@ -1088,7 +1599,7 @@ impl App {
                             QuickSearchMode::Alt => m.alt && !m.ctrl,
                             _ => false,
                         };
-                        if trigger {
+                        if trigger && !kc.editing {
                             quick_chars.push(c);
                             eat_alt_text = Some(c);
                             return false;
@@ -1098,17 +1609,34 @@ impl App {
                         escape = true;
                         return false;
                     }
-                    if key == Key::Enter && !kc.cmdline_empty && !m.ctrl && !m.alt {
-                        exec_cmdline = Some(m.shift);
-                        return false;
-                    }
-                    if key == Key::ArrowRight && kc.cmdline_empty && !m.any() && !brief && letters_mode && !cmd_active {
-                        cmds.push(Cmd::FocusCmdLine);
-                        return false;
-                    }
                     if let Some(c) = map_key(key, *m, kc) {
-                        if c == Cmd::FocusCmdLine && !letters_mode {
-                            return true;
+                        if matches!(key, Key::BrowserBack | Key::BrowserForward) && (*repeat || !history_input_allowed) {
+                            return false;
+                        }
+                        if let Cmd::ContextMenu { extended } = c {
+                            if *repeat {
+                                return false;
+                            }
+                            if kc.editing {
+                                open_cmdline_menu = true;
+                                return false;
+                            }
+                            // TrackPopupMenuEx can consume key-up. The native hook filters held keys.
+                            i.keys_down.remove(&key);
+                            if in_tree {
+                                self.tree_actions.push(TreeAction::ContextMenu { at: None, extended });
+                                return false;
+                            }
+                        }
+                        if c == Cmd::FocusCmdLine {
+                            kc.editing = cmdline_visible;
+                            return false;
+                        }
+                        if kc.editing && matches!(c, Cmd::FocusPanel | Cmd::ToggleTreeFocus | Cmd::DriveMenu(_)) {
+                            kc.editing = false;
+                            if c == Cmd::FocusPanel {
+                                return false;
+                            }
                         }
                         if key == Key::Space {
                             eat_space = true;
@@ -1116,7 +1644,15 @@ impl App {
                         cmds.push(c);
                         return false;
                     }
+                    edit_pending |= kc.editing;
                     true
+                }
+                Event::PointerButton { button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2), pressed, .. } => {
+                    if !*pressed && history_input_allowed {
+                        close_quick = true;
+                        cmds.push(if *button == egui::PointerButton::Extra1 { Cmd::HistoryBack } else { Cmd::HistoryForward });
+                    }
+                    false
                 }
                 Event::Text(t) => {
                     if eat_space && t == " " {
@@ -1131,12 +1667,7 @@ impl App {
                         quick_chars.push_str(t);
                         return false;
                     }
-                    let typing_into_cmdline = !kc.cmdline_empty || cmd_active;
-                    if letters_mode && !typing_into_cmdline && !quick_chars.is_empty() {
-                        quick_chars.push_str(t);
-                        return false;
-                    }
-                    if letters_mode && !typing_into_cmdline && t.chars().all(|c| !c.is_control()) {
+                    if letters_mode && !kc.editing && t.chars().all(|c| !c.is_control()) {
                         quick_chars.push_str(t);
                         return false;
                     }
@@ -1145,11 +1676,32 @@ impl App {
                     if !quick_chars.is_empty() && qs_mode == QuickSearchMode::CtrlAlt {
                         return false;
                     }
+                    kc.editing |= cmdline_visible && !t.is_empty();
+                    edit_pending |= kc.editing;
+                    true
+                }
+                Event::Paste(_) | Event::Cut | Event::Copy => {
+                    edit_pending |= kc.editing;
                     true
                 }
                 _ => true,
             });
         });
+        // A final keystroke and the arrow leaving the field can share a frame.
+        // Let TextEdit consume the edits before returning control to the panel.
+        if kc.editing || edit_pending {
+            if self.focus != MainFocus::CommandLine {
+                self.focus_command_line(ctx);
+            }
+            if !kc.editing {
+                cmds.insert(0, Cmd::FocusPanel);
+            }
+        } else if self.focus == MainFocus::CommandLine {
+            self.focus = MainFocus::Panel;
+        }
+        if open_cmdline_menu {
+            crate::ui::request_command_line_menu(ctx);
+        }
 
         if let Some(edit) = quick_edit {
             self.quick_edit(edit);
@@ -1171,24 +1723,23 @@ impl App {
             self.quick_search_find(&text, quick_nav);
         }
         if escape {
-            if self.atab().loading.is_some() {
+            if self.focus == MainFocus::CommandLine {
+                self.cmdline.clear();
+                self.cmd_recall = None;
+                self.focus = MainFocus::Panel;
+            } else if self.atab().loading.is_some() {
                 // Stop waiting for a slow drive; the result will be ignored.
                 self.atab_mut().loading = None;
             } else if self.quick.is_some() {
                 self.close_quick();
-            } else if !self.cmdline.is_empty() || self.cmd_active {
-                self.cmdline.clear();
-                self.cmd_active = false;
             } else if !self.atab().search_text.is_empty() {
                 self.clear_search_filter(self.active);
+            } else if self.cfg.show_cmdline && !self.cmdline.is_empty() {
+                self.cmdline.clear();
+                self.cmd_recall = None;
             } else if self.atab().branch {
                 self.pending.push(Cmd::BranchView);
             }
-        }
-        if let Some(keep_open) = exec_cmdline {
-            let line = std::mem::take(&mut self.cmdline);
-            self.cmd_active = false;
-            self.run_command_line(&line, keep_open);
         }
         if !cmds.is_empty() {
             if self.quick.as_ref().is_some_and(|q| !q.sticky) {
@@ -1243,7 +1794,6 @@ impl App {
                         Key::F6 if shift => A::Rename,
                         Key::F7 if none => A::MkDir,
                         Key::F2 if none => A::Reload,
-                        Key::F10 if shift => A::ContextMenu(None),
                         _ => {
                             // Ctrl+Alt+letter / Alt+letter quick search, as in the panels.
                             let trigger = match qs_mode {
@@ -1284,18 +1834,19 @@ impl App {
         actions
     }
 
-    /// Moves the cursor to the next entry matching the quick search text.
-    /// `dir` 0 = from the current entry, +1/-1 = next/previous match.
-    pub fn quick_match(&self) -> QuickMatch {
+    fn quick_match(&self) -> QuickMatch {
         QuickMatch { beginning: self.cfg.quick_search_beginning, exact_end: self.cfg.quick_search_exact_end }
     }
 
     /// Opens the quick search box, as TC's cm_QuickFilter (`filter` on),
     /// cm_QuickSearch (off) and cm_ShowQuickSearch (unchanged). Without `text`
     /// an open box keeps its text and a new one starts with the active filter.
-    pub fn open_quick(&mut self, filter: Option<bool>, text: Option<String>) {
+    fn open_quick(&mut self, filter: Option<bool>, text: Option<String>) {
         if let Some(f) = filter {
             self.cfg.filter_while_searching = f;
+            if !f {
+                self.clear_search_filter(self.active);
+            }
         }
         let text = match (text, &self.quick) {
             (Some(t), _) => t,
@@ -1303,7 +1854,7 @@ impl App {
             (None, None) if self.cfg.filter_while_searching => self.atab().search_text.clone(),
             (None, None) => String::new(),
         };
-        self.tree_focus = false;
+        self.focus = MainFocus::Panel;
         self.quick = Some(QuickSearch { text, last: Instant::now(), sticky: true });
         self.quick_apply();
     }
@@ -1319,7 +1870,7 @@ impl App {
     }
 
     /// Removes the quick search filter of a panel.
-    pub fn clear_search_filter(&mut self, side: Side) {
+    fn clear_search_filter(&mut self, side: Side) {
         let m = self.quick_match();
         let tab = self.tab_mut(side);
         if !tab.search_text.is_empty() {
@@ -1404,6 +1955,7 @@ impl App {
         self.quick_apply();
     }
 
+    /// `dir` 0 = from the current entry, +1/-1 = next/previous match.
     fn quick_search_find(&mut self, text: &str, dir: isize) {
         let matches = crate::panel::quick_matcher(text, self.quick_match());
         let tab = self.atab_mut();
@@ -1430,6 +1982,7 @@ impl App {
         if line.is_empty() {
             return;
         }
+        self.cmd_recall = None;
         Config::push_history(&mut self.cfg.cmd_history, line);
         if let Some((conn, dir)) = self.atab().loc.remote().map(|(c, d)| (c.clone(), d.to_string())) {
             // On a server only "cd" works, like in Total Commander.
@@ -1445,26 +1998,41 @@ impl App {
             }
             return;
         }
-        let Some(cwd) = self.atab().loc.host_dir() else {
-            self.error("The command line needs a real directory in the active panel.");
-            return;
-        };
         let lower = line.to_lowercase();
         let side = self.active;
         // Internal commands: cd, drive change, md, rd.
         let cd_arg = if lower == "cd" || lower == "chdir" {
-            Some(String::new())
-        } else if let Some(rest) = lower.strip_prefix("cd").filter(|r| r.starts_with(['\\', '.', ' ', '/'])) {
-            Some(line[line.len() - rest.len()..].trim().trim_start_matches("/d ").trim().to_string())
+            Some("")
+        } else if lower.strip_prefix("cd").is_some_and(|r| r.starts_with(['\\', '.', ' ', '/'])) {
+            let arg = line[2..].trim();
+            let path = match arg.split_once(char::is_whitespace) {
+                Some((flag, path)) if flag.eq_ignore_ascii_case("/d") => path.trim(),
+                _ => arg,
+            };
+            Some(path)
         } else {
             None
+        };
+        if let Some(home) = cd_arg.and_then(vfs::profile_path) {
+            match home {
+                Ok(path) => self.go(side, Location::fs(path), None),
+                Err(message) => self.error(message),
+            }
+            return;
+        }
+        if cd_arg.is_some_and(|arg| self.goto_network_path(side, arg, None)) {
+            return;
+        }
+        let Some(cwd) = self.atab().loc.host_dir() else {
+            self.error("The command line needs a real directory in the active panel.");
+            return;
         };
         if let Some(arg) = cd_arg {
             if arg.is_empty() {
                 return;
             }
-            let target = vfs::resolve_input_path(&cwd, &arg);
-            if target.is_dir() {
+            let target = vfs::resolve_input_path(&cwd, arg);
+            if directory_candidate(&target) {
                 self.go(side, Location::fs(target), None);
             } else if target.is_file() && crate::archive::is_archive_name(&target.to_string_lossy()) {
                 self.go(side, Location::Archive { archive: target, inner: String::new() }, None);
@@ -1480,20 +2048,12 @@ impl App {
         for (prefix, make) in [("md ", true), ("mkdir ", true), ("rd ", false), ("rmdir ", false)] {
             if lower.starts_with(prefix) {
                 let target = vfs::resolve_input_path(&cwd, &line[prefix.len()..]);
-                let res = if make { std::fs::create_dir_all(&target) } else { std::fs::remove_dir(&target) };
-                match res {
-                    Ok(()) => {
-                        self.refresh(side);
-                        if make {
-                            if let Some(n) = target.file_name() {
-                                let n = n.to_string_lossy().into_owned();
-                                if let Some(i) = self.atab().index_of(&n) {
-                                    self.atab_mut().set_cursor(i);
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => self.error(format!("{}: {e}", target.display())),
+                if make {
+                    self.create_folder(side, target, None);
+                } else if let Err(e) = std::fs::remove_dir(&target) {
+                    self.error(format!("{}: {e}", target.display()));
+                } else {
+                    self.refresh(side);
                 }
                 return;
             }
@@ -1531,15 +2091,27 @@ impl App {
         }
     }
 
-    /// Opens a path typed or pasted into the path line: a folder, a folder in
-    /// an archive, a file (the cursor goes to it) or a server URL. Returns
-    /// false when it can't be opened, so the field stays open like in TC.
+    /// Accepts a path, a file mask, or both. A synchronous error leaves the editor open.
     pub fn goto_typed_path(&mut self, side: Side, input: &str) -> bool {
-        let text = vfs::strip_path_mask(input);
-        if text.is_empty() {
+        let (text, mask) = vfs::split_path_mask(input);
+        self.active = side;
+        let filter = mask.map(FileFilter::from_mask);
+        if text.is_empty() || ((filter.is_some() || matches!(self.tab(side).loc, Location::Shell { .. })) && text == self.tab(side).loc.display()) {
+            if let Some(filter) = filter {
+                self.tab_mut(side).filter = filter;
+                self.refresh(side);
+            }
             return true;
         }
-        self.active = side;
+        if let Some(home) = vfs::profile_path(text) {
+            return match home {
+                Ok(path) => self.open_typed_path(side, path, filter),
+                Err(message) => {
+                    self.error(message);
+                    false
+                }
+            };
+        }
         if let Some((conn, dir)) = self.tab(side).loc.remote().map(|(c, d)| (c.clone(), d.to_string())) {
             // A path on the same server, with or without its URL prefix.
             let prefix = conn.url_prefix();
@@ -1550,12 +2122,12 @@ impl App {
             };
             if let Some(rest) = rest {
                 let path = crate::remote::normalize(&rest.replace('\\', "/"), &dir);
-                self.go(side, Location::Remote { conn, path }, None);
+                self.go_filtered(side, Location::Remote { conn, path }, None, filter);
                 return true;
             }
         }
         if text.contains("://") {
-            return match self.connect_url(text) {
+            return match self.connect_url(text, filter) {
                 Ok(()) => true,
                 Err(e) => {
                     self.error(e);
@@ -1563,18 +2135,38 @@ impl App {
                 }
             };
         }
+        if self.goto_network_path(side, text, filter.as_ref()) {
+            return true;
+        }
         let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-        let target = vfs::resolve_input_path(&base, text);
-        if target.is_dir() {
-            self.go(side, Location::fs(target), None);
+        self.open_typed_path(side, vfs::resolve_input_path(&base, text), filter)
+    }
+
+    fn open_typed_path(&mut self, side: Side, target: PathBuf, filter: Option<FileFilter>) -> bool {
+        // A mask already identifies a directory. Avoid probing slow folders on the UI thread.
+        let defer = filter.is_some() && self.is_slow(&Location::Fs(target.clone()))
+            && !target.iter().any(|name| crate::archive::is_archive_name(&name.to_string_lossy()));
+        if defer || directory_candidate(&target) {
+            self.go_filtered(side, Location::fs(target), None, filter);
         } else if let Some((archive, inner)) = vfs::split_archive_path(&target) {
-            self.go(side, Location::Archive { archive, inner }, None);
-        } else if let (true, Some(dir), Some(name)) = (target.is_file(), target.parent(), target.file_name()) {
+            self.go_filtered(side, Location::Archive { archive, inner }, None, filter);
+        } else if let (true, Some(dir), Some(name)) = (filter.is_none() && target.is_file(), target.parent(), target.file_name()) {
             let name = name.to_string_lossy().into_owned();
             self.go(side, Location::fs(dir.to_path_buf()), Some(&name));
         } else {
             self.error(format!("Directory not found:\n{}", target.display()));
             return false;
+        }
+        self.dialog.is_none()
+    }
+
+    fn goto_network_path(&mut self, side: Side, input: &str, filter: Option<&FileFilter>) -> bool {
+        let current = &self.tab(side).loc;
+        let Some(target) = current.network_target(input) else { return false };
+        if matches!(target, Location::Network(None)) {
+            self.go_parent(side);
+        } else if !input.is_empty() {
+            self.go_filtered(side, target, None, filter.cloned());
         }
         true
     }
@@ -1649,11 +2241,16 @@ impl App {
                 .map(|t| match &t.loc {
                     Location::Fs(p) => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
-                    Location::Remote { .. } => Panel::last_local(t)
+                    Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => Panel::last_local(t)
                         .and_then(|l| l.fs_path().map(|p| p.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "C:\\".into()),
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
                 })
+                .collect();
+            // Only filesystem tabs are restored at their original location.
+            pc.locked_tabs = panel.tabs.iter().enumerate()
+                .filter(|(_, t)| matches!(t.loc, Location::Fs(_)))
+                .filter_map(|(i, t)| t.locked_name.clone().map(|name| (i, name)))
                 .collect();
             pc.active_tab = panel.active;
             pc.sort = panel.tab().sort;
@@ -1661,9 +2258,7 @@ impl App {
         }
         cfg.active_right = self.active == Side::Right;
         if let Some(r) = self.window_rect {
-            if !self.maximized {
-                cfg.window = Some([r.min.x, r.min.y, r.width(), r.height()]);
-            }
+            cfg.window = Some([r.min.x, r.min.y, r.width(), r.height()]);
         }
         cfg.maximized = self.maximized;
         if let Err(e) = cfg.save() {
@@ -1713,7 +2308,7 @@ impl App {
             SwitchPanel => {
                 self.active = other;
                 self.quick = None;
-                self.tree_focus = false;
+                self.focus = MainFocus::Panel;
             }
             SeparateTree(n) => self.set_separate_tree(n),
             SwitchSeparateTree => self.set_separate_tree((self.cfg.separate_tree + 1) % 3),
@@ -1721,13 +2316,13 @@ impl App {
             FocusTree(which) => {
                 if self.cfg.separate_tree > 0 {
                     self.active = which.side(side);
-                    self.tree_focus = true;
+                    self.focus = MainFocus::Tree;
                     self.quick = None;
                 }
             }
             ToggleTreeFocus => {
                 if self.cfg.separate_tree > 0 {
-                    self.tree_focus = !self.tree_focus;
+                    self.focus = if self.focus == MainFocus::Tree { MainFocus::Panel } else { MainFocus::Tree };
                     self.quick = None;
                 } else {
                     self.active = other;
@@ -1762,17 +2357,14 @@ impl App {
                 self.clear_search_filter(side);
                 self.drives = win::drives();
                 self.drive_requested.clear();
-                self.refresh(side);
+                self.refresh_panel(side, ListingTarget::Reread);
             }
             OpenInSide(target) => {
                 // Ctrl+Left/Right: show the directory under the cursor (or the
                 // current one) in the given panel.
                 let tab = self.atab();
                 let loc = match tab.cursor_entry() {
-                    Some(e) if e.is_dir && !e.is_parent && target != side => match &e.full_path {
-                        Some(p) => Location::fs(p),
-                        None => tab.loc.child_dir(&e.name),
-                    },
+                    Some(e) if e.is_dir && !e.is_parent && target != side => tab.loc.entry_dir(e).unwrap_or_else(|| tab.loc.clone()),
                     Some(e) if e.is_parent && target != side => tab.loc.parent().map(|(l, _)| l).unwrap_or(tab.loc.clone()),
                     _ => tab.loc.clone(),
                 };
@@ -1796,8 +2388,33 @@ impl App {
             HistoryBack => self.history_step(side, -1),
             HistoryForward => self.history_step(side, 1),
             HistoryMenu => self.open_history_menu(side),
+            PlacesMenu(s) => self.open_places_menu(s),
+            OpenPlace(s, place) => {
+                use win::places::Place;
+                self.active = s;
+                self.focus = MainFocus::Panel;
+                match place {
+                    Place::Folder(id) => match win::places::folder_path(&id) {
+                        Ok(path) => self.go(s, Location::fs(path), None),
+                        Err(message) => self.error(message),
+                    },
+                    Place::Network => self.exec(ctx, BrowseNetwork(s)),
+                    Place::Shell(name) => self.go(s, Location::Shell {
+                        title: win::places::title(place).into(), name: name.into(), parent: None,
+                    }, None),
+                }
+            }
             DriveMenu(s) => self.open_drive_menu(s),
             GotoDrive(s, letter) => self.goto_drive(s, letter),
+            BrowseNetwork(s) => {
+                self.active = s;
+                self.focus = MainFocus::Panel;
+                if self.tab(s).loc == Location::Network(None) {
+                    self.refresh(s);
+                } else {
+                    self.go(s, Location::Network(None), None);
+                }
+            }
             GotoPath(p) => {
                 self.goto_typed_path(side, &vfs::expand_env(&p));
             }
@@ -1806,7 +2423,7 @@ impl App {
                     .drives
                     .iter()
                     .filter(|d| d.kind == win::DriveKind::Network)
-                    .map(|d| PopupItem { label: format!("{}:", d.letter), detail: String::new(), cmd: Some(GotoDrive(side, d.letter)) })
+                    .map(|d| PopupItem::new(format!("{}:", d.letter), "", GotoDrive(side, d.letter)))
                     .collect::<Vec<_>>();
                 if items.is_empty() {
                     self.toast("No mapped network drives");
@@ -1863,8 +2480,10 @@ impl App {
                 self.dialog = Some(Dialog::input(InputKind::CustomFilter, "Show only files matching:", current, self.cfg.select_history.clone()));
             }
             ToggleHidden => {
-                self.cfg.show_hidden = !self.cfg.show_hidden;
-                self.refresh_all();
+                let show = !(self.cfg.show_hidden && self.cfg.show_system);
+                self.cfg.show_hidden = show;
+                self.cfg.show_system = show;
+                self.refresh_visibility();
                 self.toast(if self.cfg.show_hidden { "Showing hidden and system files" } else { "Hiding hidden and system files" });
             }
             QuickView => {
@@ -1888,54 +2507,34 @@ impl App {
                 }
             }
             NewTab => {
-                let t = self.atab();
+                let t = self.panels[side.index()].tab();
                 let mut nt = Tab::new(t.loc.clone(), t.sort, t.view);
-                if self.is_slow(&t.loc) {
-                    // Duplicate what is shown instead of re-reading a slow location.
+                if self.is_slow(&t.loc) || nt.go(t.loc.clone(), None, lo, &mut self.zips).is_err() {
+                    // Copy the full snapshot for slow or protected folders.
                     nt.entries = t.full_listing().into_iter().map(|mut e| {
                         e.selected = false;
                         e
                     }).collect();
-                } else {
-                    let _ = nt.go(t.loc.clone(), None, lo, &mut self.zips);
                 }
                 let p = &mut self.panels[side.index()];
-                p.tabs.insert(p.active + 1, nt);
-                p.active += 1;
+                p.insert_tab_after(p.active, nt, true);
             }
             OpenDirInNewTab => {
                 let t = self.atab();
                 let loc = match t.cursor_entry() {
-                    Some(e) if e.is_dir && !e.is_parent => t.loc.child_dir(&e.name),
+                    // Search results can come from different directories.
+                    Some(e) if matches!(t.loc, Location::Results { .. }) => {
+                        let path = e.full_path.as_deref();
+                        let Some(folder) = (if e.is_dir { path } else { path.and_then(Path::parent) }) else { return };
+                        Location::fs(folder)
+                    }
+                    Some(e) if e.is_dir && !e.is_parent => t.loc.entry_dir(e).unwrap_or_else(|| t.loc.clone()),
                     _ => t.loc.clone(),
                 };
-                let mut nt = Tab::new(loc.clone(), t.sort, t.view);
-                if self.is_slow(&loc) {
-                    let p = &mut self.panels[side.index()];
-                    p.tabs.insert(p.active + 1, nt);
-                    p.active += 1;
-                    let index = p.active;
-                    self.spawn_listing(side, index, loc, None, true);
-                } else if nt.go(loc, None, lo, &mut self.zips).is_ok() {
-                    let p = &mut self.panels[side.index()];
-                    p.tabs.insert(p.active + 1, nt);
-                    p.active += 1;
-                }
+                self.open_new_tab(side, loc, None, false, None);
             }
-            CloseTab => {
-                let p = &mut self.panels[side.index()];
-                if p.tabs.len() > 1 {
-                    p.tabs.remove(p.active);
-                    p.active = p.active.min(p.tabs.len() - 1);
-                    self.update_watches();
-                }
-            }
-            CloseAllTabs => {
-                let p = &mut self.panels[side.index()];
-                let keep = p.tabs.remove(p.active);
-                p.tabs = vec![keep];
-                p.active = 0;
-            }
+            CurrentTab(action) => self.tab_action(side, self.atab().id, action),
+            TabAt(side, id, action) => self.tab_action(side, id, action),
             NextTab | PrevTab => {
                 let p = &mut self.panels[side.index()];
                 let n = p.tabs.len();
@@ -1959,10 +2558,16 @@ impl App {
             }
             SelectGroup | UnselectGroup => {
                 let select = cmd == SelectGroup;
+                let include_dirs = !select || self.cfg.num_plus_selects_dirs;
+                let prompt = match (select, include_dirs) {
+                    (true, true) => "Select files and folders matching:",
+                    (true, false) => "Select files matching:",
+                    (false, _) => "Unselect files and folders matching:",
+                };
                 let default = self.cfg.select_history.first().cloned().unwrap_or_else(|| "*.*".into());
                 self.dialog = Some(Dialog::input(
-                    InputKind::SelectGroup(select),
-                    if select { "Select files matching:" } else { "Unselect files matching:" },
+                    InputKind::SelectGroup { select, include_dirs },
+                    prompt,
                     default,
                     self.cfg.select_history.clone(),
                 ));
@@ -2010,7 +2615,7 @@ impl App {
             },
             CdTree => {
                 if let Some(dir) = self.atab().loc.host_dir() {
-                    self.dialog = Some(Dialog::Tree(Box::new(crate::tree::TreeDialog::new(&dir, self.cfg.show_hidden))));
+                    self.dialog = Some(Dialog::Tree(Box::new(crate::tree::TreeDialog::new(&dir, self.list_opts()))));
                 }
             }
             View => self.view_current(),
@@ -2038,12 +2643,20 @@ impl App {
             Copy | Move | CopySame => self.transfer_dialog(cmd == Move, cmd == CopySame),
             Rename => self.start_rename(),
             MkDir => {
-                if matches!(self.atab().loc, Location::Results { .. }) {
+                if matches!(self.atab().loc, Location::Results { .. } | Location::Network(_) | Location::Shell { .. }) {
                     return;
                 }
                 self.dialog = Some(Dialog::input(InputKind::MkDir, "New folder (directory):", String::new(), Vec::new()));
             }
             Delete | DeleteNow => self.delete_dialog(cmd == DeleteNow),
+            RecycleBinMenu(at) => {
+                if let Some(hwnd) = self.hwnd {
+                    let client = ((at.x * self.ppp) as i32, (at.y * self.ppp) as i32);
+                    if let Err(e) = win::shell_recycle_bin_menu(hwnd, client, win::shift_down()) {
+                        self.toast(format!("Recycle Bin menu: {e}"));
+                    }
+                }
+            }
             Pack => self.pack_dialog(),
             Unpack => self.unpack_dialog(),
             TestArchive => self.test_archives(),
@@ -2083,16 +2696,29 @@ impl App {
                 }
             }
             Search => {
-                let start = self.atab().loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-                if let Some(s) = &self.search {
-                    s.reveal(ctx, start);
+                let tab = self.atab();
+                let start = tab.loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+                let selected = if matches!(tab.loc, Location::Fs(_) | Location::Results { .. }) {
+                    tab.entries.iter().filter(|e| e.selected && !e.is_parent)
+                        .map(|e| e.full_path.clone().unwrap_or_else(|| start.join(&e.name))).collect()
                 } else {
-                    self.search = Some(crate::search::SearchHandle::new(start, self.cfg.search_history.clone(), &self.pal));
+                    Vec::new()
+                };
+                if let Some(s) = &self.search {
+                    s.reveal(ctx, start, selected);
+                } else {
+                    self.search = Some(crate::search::SearchHandle::new(start, selected, &self.cfg, &self.pal));
                 }
             }
             CompareContent => self.compare_content(),
             Checksum => self.checksum(),
-            Hotlist => self.open_hotlist(),
+            VerifyChecksums => self.verify_checksums(),
+            Hotlist => self.open_hotlist(None),
+            HotlistAt { side, at } => {
+                self.active = side;
+                self.focus = MainFocus::Panel;
+                self.open_hotlist(Some(at));
+            }
             AddToHotlist => {
                 if let Some(dir) = self.atab().loc.fs_path() {
                     let name = self.atab().loc.caption();
@@ -2102,7 +2728,7 @@ impl App {
                     self.toast("Added to directory hotlist");
                 }
             }
-            ConfigureHotlist => self.dialog = Some(Dialog::Hotlist { entries: self.cfg.hotlist.clone(), sel: 0 }),
+            ConfigureHotlist => self.dialog = Some(Dialog::Hotlist { entries: self.cfg.hotlist.clone(), sel: 0, reveal: false }),
             ClipCopy | ClipCut => {
                 let paths: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect();
                 if !paths.is_empty() {
@@ -2122,7 +2748,7 @@ impl App {
                 match win::get_clipboard_files() {
                     Some((files, cut)) if !files.is_empty() => {
                         self.start_job(OpRequest {
-                            kind: if cut { OpKind::Move } else { OpKind::Copy },
+                            kind: if cut { OpKind::Move } else { OpKind::Paste },
                             sources: files.into_iter().map(Source::Fs).collect(),
                             dest: Some(dest),
                             mask: "*.*".into(),
@@ -2131,10 +2757,9 @@ impl App {
                     _ => self.toast("No files on the clipboard"),
                 }
             }
-            ContextMenu => {
-                let at = self.context_at.take();
-                self.open_context_menu(at);
-            }
+            ContextMenu { extended } => self.open_context_menu(None, false, extended),
+            PointerContextMenu { at, background, extended } => self.open_context_menu(Some(at), background, extended),
+            FolderContextMenu { side, dir, at, extended } => self.open_folder_context_menu(side, &dir, at, extended),
             OpenTerminal => {
                 if let Some(dir) = self.atab().loc.host_dir() {
                     let term = self.cfg.terminal.clone();
@@ -2148,15 +2773,20 @@ impl App {
                     let _ = win::spawn_detached("explorer.exe", &format!("\"{}\"", dir.display()), None);
                 }
             }
-            OpenDesktop => {
-                if let Some(home) = std::env::var_os("USERPROFILE") {
-                    let candidates = [PathBuf::from(&home).join("Desktop"), PathBuf::from(&home).join("OneDrive").join("Desktop"), PathBuf::from(&home).join("OneDrive").join("Skrivbord")];
-                    if let Some(d) = candidates.into_iter().find(|p| p.is_dir()) {
-                        self.go(side, Location::fs(d), None);
-                    }
-                }
+            OpenDesktop => self.exec(ctx, OpenPlace(side, win::places::DESKTOP)),
+            CmdHistory | CmdAddName | CmdAddPath | CmdCopyPath if !self.cfg.show_cmdline => {}
+            CmdHistory => {
+                self.focus_command_line(ctx);
+                self.open_cmd_history();
             }
-            CmdHistory => self.open_cmd_history(),
+            PrevCommand | NextCommand => self.recall_command(ctx, cmd == PrevCommand),
+            ExecuteCommandLine { keep_open } => {
+                // TextEdit must apply any text or paste events from this frame first.
+                let line = std::mem::take(&mut self.cmdline);
+                self.cmd_recall = None;
+                self.focus = MainFocus::Panel;
+                self.run_command_line(&line, keep_open);
+            }
             CmdAddName | CmdAddPath => {
                 let tab = self.atab();
                 if let Some(e) = tab.cursor_entry().filter(|e| !e.is_parent) {
@@ -2171,25 +2801,31 @@ impl App {
                     }
                     self.cmdline.push_str(&quoted);
                     self.cmdline.push(' ');
-                    self.cmd_active = true;
+                    self.cmd_recall = None;
+                    self.focus_command_line(ctx);
                 }
             }
             CmdCopyPath => {
                 let p = self.atab().loc.display();
                 self.cmdline.push_str(&p);
-                self.cmd_active = true;
+                self.cmd_recall = None;
+                self.focus_command_line(ctx);
             }
-            FocusCmdLine => self.cmd_active = true,
-            Options => self.dialog = Some(Dialog::Options(Box::new(self.cfg.clone()))),
+            FocusCmdLine => self.focus_command_line(ctx),
+            FocusPanel => self.focus = MainFocus::Panel,
+            Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None }),
             ToggleTheme => {
                 self.cfg.theme = if self.dark { ThemeMode::Light } else { ThemeMode::Dark };
                 self.apply_theme(ctx);
                 self.save_config();
             }
             ImportTc => match crate::config::find_tc_ini() {
-                Some(path) => match crate::ini::Ini::load(&path) {
+                Some(path) => match crate::ini::Ini::load_tc(&path) {
                     Ok(ini) => {
                         self.cfg.import_tc(&ini);
+                        if let Some(search) = &self.search {
+                            search.replace_history(ctx, self.cfg.search_history.clone());
+                        }
                         let sites = self.import_tc_sites();
                         self.cfg.imported_from = Some(path.to_string_lossy().into_owned());
                         self.applied_dark = None;
@@ -2250,7 +2886,15 @@ impl App {
                 *flag = !*flag;
                 self.save_config();
             }
-            MenuOpen(i) => self.open_main_menu(i % crate::commands::MENU_COUNT),
+            SetPanelSplit(percent) => {
+                self.cfg.divider = f32::from(percent) / 100.0;
+                self.save_config();
+            }
+            MenuOpen(i) => {
+                let i = i % crate::commands::MENU_COUNT;
+                self.menu_focus = Some(i);
+                self.open_main_menu(i);
+            }
             FtpConnect => self.dialog = Some(Dialog::Sites { sel: 0 }),
             FtpNew => self.dialog = Some(Dialog::QuickConnect { text: self.cfg.ftp_history.first().cloned().unwrap_or_default(), error: None, init: true }),
             FtpDisconnect => self.disconnect(side),
@@ -2267,8 +2911,7 @@ impl App {
         let tab = self.atab();
         let rows = tab.page_rows.max(1) as isize;
         match tab.view {
-            ViewMode::Brief => rows * 2,
-            ViewMode::Thumbs => rows * tab.grid_cols.max(1) as isize,
+            ViewMode::Brief | ViewMode::Thumbs => rows * tab.grid_cols.max(1) as isize,
             ViewMode::Full => (rows - 1).max(1),
         }
     }
@@ -2277,6 +2920,9 @@ impl App {
 
     fn transfer_dialog(&mut self, mv: bool, same_dir: bool) {
         let side = self.active;
+        if same_dir && matches!(self.atab().loc, Location::Shell { .. }) {
+            return;
+        }
         let sources = self.sources(side);
         if sources.is_empty() {
             return;
@@ -2287,7 +2933,8 @@ impl App {
             self.atab().loc.display()
         } else {
             match &self.tab(side.other()).loc {
-                Location::Results { .. } => self.atab().loc.display(),
+                Location::Results { .. } | Location::Network(_) => self.atab().loc.display(),
+                Location::Shell { .. } => return,
                 other => other.display(),
             }
         };
@@ -2359,16 +3006,27 @@ impl App {
     }
 
     fn start_rename(&mut self) {
-        let side = self.active;
+        self.rename_current(true);
+    }
+
+    pub(crate) fn start_mouse_rename(&mut self) {
+        self.rename_current(false);
+    }
+
+    fn rename_current(&mut self, allow_dialog: bool) {
         let tab = self.atab();
-        if tab.has_selection() && tab.targets().len() > 1 {
-            self.transfer_dialog(true, true);
+        if !matches!(tab.loc, Location::Fs(_) | Location::Remote { .. }) || tab.entries.iter().filter(|e| e.selected).nth(1).is_some() {
+            if allow_dialog {
+                self.transfer_dialog(true, true);
+            }
             return;
         }
-        if !matches!(tab.loc, Location::Fs(_) | Location::Remote { .. }) {
-            self.transfer_dialog(true, true);
-            return;
-        }
+        self.rename_cursor_entry();
+    }
+
+    fn rename_cursor_entry(&mut self) {
+        let side = self.active;
+        let tab = self.tab(side);
         let Some(e) = tab.cursor_entry().filter(|e| !e.is_parent && e.full_path.is_none()) else { return };
         self.rename = Some(InlineRename { side, index: tab.cursor, original: e.name.clone(), text: e.name.clone(), init: true });
     }
@@ -2399,16 +3057,7 @@ impl App {
             self.error(format!("\"{}\" already exists.", r.text.trim()));
             return;
         }
-        match std::fs::rename(&from, &to) {
-            Ok(()) => {
-                self.refresh(r.side);
-                let name = r.text.trim().to_string();
-                if let Some(i) = self.tab(r.side).index_of(&name) {
-                    self.tab_mut(r.side).set_cursor(i);
-                }
-            }
-            Err(e) => self.error(format!("Could not rename \"{}\":\n{e}", r.original)),
-        }
+        self.rename_local(r.side, from, to, false);
     }
 
     fn delete_dialog(&mut self, permanent: bool) {
@@ -2456,28 +3105,25 @@ impl App {
             return;
         }
         let text = if recycle {
-            format!("Do you really want to move {what} to the recycle bin?")
+            format!("Do you really want to delete {what}?")
         } else if network && !permanent && self.cfg.use_recycle_bin {
             format!("Network drives have no recycle bin.\n\nDo you really want to PERMANENTLY delete {what}?")
         } else {
             format!("Do you really want to PERMANENTLY delete {what}?")
         };
-        self.dialog = Some(Dialog::Confirm { title: "Delete".into(), text, action: ConfirmAction::Delete(sources, recycle) });
+        let title = if recycle { "Move to the recycle bin" } else { "Permanently delete" };
+        self.dialog = Some(Dialog::Confirm { title: title.into(), text, action: ConfirmAction::Delete(sources, recycle) });
     }
 
     fn pack_dialog(&mut self) {
         let side = self.active;
         let sources: Vec<Source> = self.sources(side).into_iter().filter(|s| matches!(s, Source::Fs(_))).collect();
-        if sources.is_empty() {
-            return;
-        }
-        let base = match self.tab(side.other()).loc.fs_path() {
-            Some(p) => p.to_path_buf(),
-            None => self.atab().loc.host_dir().unwrap_or_default(),
-        };
+        let Some(Source::Fs(first)) = sources.first() else { return };
+        let Some(src_dir) = self.atab().loc.host_dir().or_else(|| first.parent().map(Path::to_path_buf)) else { return };
+        let base = self.tab(side.other()).loc.fs_path().unwrap_or(&src_dir);
         let name = if sources.len() == 1 {
             let n = sources[0].name();
-            let stem = if matches!(&sources[0], Source::Fs(p) if p.is_dir()) { n } else { crate::format::split_ext(&n, false).0.to_string() };
+            let stem = if first.is_dir() { n } else { crate::format::split_ext(&n, false).0.to_string() };
             format!("{stem}.zip")
         } else {
             format!("{}.zip", self.atab().loc.caption())
@@ -2486,6 +3132,7 @@ impl App {
             label: format!("Pack {} to archive:", self.describe(side)),
             sources,
             target: base.join(name).to_string_lossy().into_owned(),
+            src_dir,
             move_files: false,
             init: true,
         });
@@ -2645,38 +3292,67 @@ impl App {
         let side = self.active;
         let Some(dir) = self.atab().loc.fs_path().map(Path::to_path_buf) else { return };
         let files: Vec<PathBuf> = self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).filter(|p| p.is_file()).collect();
-        if files.is_empty() {
-            return;
+        if !files.is_empty() {
+            self.dialog = Some(Dialog::CreateChecksums { dir, files, algorithm: Algorithm::Sha256 });
         }
+    }
+
+    pub(crate) fn create_checksums(&mut self, dir: PathBuf, files: Vec<PathBuf>, algorithm: Algorithm) {
         let tx = self.bg_tx.clone();
         let ctx = self.ctx_clone();
-        self.toast("Calculating SHA-256...");
+        let label = algorithm.label();
+        self.toast(format!("Calculating {label}..."));
         std::thread::spawn(move || {
+            let base = if files.len() == 1 { files[0].file_name() } else { dir.file_name() };
+            let mut manifest_name = base.map_or_else(|| "checksums".into(), std::ffi::OsStr::to_os_string);
+            manifest_name.push(".");
+            manifest_name.push(algorithm.extension());
+            let out = dir.join(manifest_name);
             let mut lines = Vec::new();
             let mut errors = Vec::new();
-            for f in &files {
-                match sha256_file(f) {
-                    Ok(h) => lines.push(format!("{h} *{}", f.file_name().unwrap_or_default().to_string_lossy())),
+            for f in files.iter().filter(|f| **f != out) {
+                let Ok(relative) = f.strip_prefix(&dir) else {
+                    errors.push(format!("{}: File is outside the checksum folder", f.display()));
+                    continue;
+                };
+                match crate::checksum::hash_file(algorithm, f, None) {
+                    Ok(hash) => lines.push(algorithm.manifest_line(&relative.to_string_lossy(), &hash)),
                     Err(e) => errors.push(format!("{}: {e}", f.display())),
                 }
             }
-            let out = if files.len() == 1 {
-                dir.join(format!("{}.sha256", files[0].file_name().unwrap_or_default().to_string_lossy()))
+            let mut text = lines.join("\n");
+            if lines.is_empty() {
+                errors.push("No checksums were calculated".into());
             } else {
-                dir.join(format!("{}.sha256", dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "checksums".into())))
-            };
-            let write = std::fs::write(&out, lines.join("\r\n") + "\r\n");
-            let mut text = format!("{}\n\nWritten to {}", lines.join("\n"), out.display());
-            if let Err(e) = write {
-                errors.push(format!("{}: {e}", out.display()));
+                match std::fs::write(&out, lines.join("\r\n") + "\r\n") {
+                    Ok(()) => text.push_str(&format!("\n\nWritten to {}", out.display())),
+                    Err(e) => errors.push(format!("{}: {e}", out.display())),
+                }
             }
             if !errors.is_empty() {
-                text.push_str(&format!("\n\nErrors:\n{}", errors.join("\n")));
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!("Errors:\n{}", errors.join("\n")));
             }
-            let _ = tx.send(BgMsg::Message { title: "Checksum (SHA-256)".into(), text, error: !errors.is_empty() });
+            let _ = tx.send(BgMsg::Message { title: format!("Checksum ({label})"), text, error: !errors.is_empty() });
             let _ = tx.send(BgMsg::Refresh);
             ctx.request_repaint();
         });
+    }
+
+    fn verify_checksums(&mut self) {
+        let files = self.sources(self.active);
+        let manifests: Option<Vec<_>> = files.into_iter().map(|source| match source {
+            Source::Fs(path) => Algorithm::from_manifest(&path).map(|algorithm| (path, algorithm)),
+            _ => None,
+        }).collect();
+        match manifests {
+            Some(paths) if !paths.is_empty() => {
+                self.dialog = Some(Dialog::verify_checksums(paths, self.ctx_clone()));
+            }
+            _ => self.error("Select one or more CRC32 (.sfv), MD5, SHA-1 or SHA-256 checksum files."),
+        }
     }
 
     fn view_current(&mut self) {
@@ -2694,9 +3370,7 @@ impl App {
             return;
         }
         if let Some(p) = self.materialize(side, c) {
-            let id = self.next_viewer;
-            self.next_viewer += 1;
-            self.viewers.push(crate::viewer::ViewerWindow::open(id, p, &self.pal));
+            self.open_viewer(p);
         }
     }
 
@@ -2708,25 +3382,159 @@ impl App {
     }
 
     pub fn open_popup_at(&mut self, items: Vec<PopupItem>, pos: Pos2) {
+        self.open_popup_with_placement(items, PopupPlacement::Point(pos), 0);
+    }
+
+    pub(crate) fn open_tab_menu(&mut self, side: Side, index: usize, pos: Pos2) {
+        use TabAction::*;
+        let panel = &self.panels[side.index()];
+        let tab = &panel.tabs[index];
+        let item = |label: &str, action| {
+            let cmd = Cmd::TabAt(side, tab.id, action);
+            let enabled = match action {
+                Close => panel.tabs.len() > 1,
+                CloseOthers | CloseDuplicates => !panel.tabs_to_close(index, action == CloseDuplicates).is_empty(),
+                _ => true,
+            };
+            PopupItem { label: label.into(), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(), cmd: enabled.then_some(cmd), checked: false }
+        };
+        let items = vec![
+            item("Duplicate this tab", Duplicate),
+            item("Rename/Lock tab...", Rename),
+            item(if tab.locked_name.is_some() { "Unlock this tab" } else { "Lock this tab" }, ToggleLock),
+            PopupItem::separator(),
+            item("Copy tab to other panel", CopyToOther),
+            PopupItem::separator(),
+            item("Close this tab", Close),
+            item("Close other tabs", CloseOthers),
+            item("Close duplicate tabs", CloseDuplicates),
+            item("Show list of all tabs", List),
+        ];
+        self.open_popup_at(items, pos);
+    }
+
+    pub(crate) fn close_tab(&mut self, side: Side, id: u64) {
+        let panel = &mut self.panels[side.index()];
+        if let Some(index) = panel.tabs.iter().position(|t| t.id == id) {
+            panel.close_tab(index);
+            panel.remember_drive();
+            self.update_watches();
+        }
+    }
+
+    fn tab_action(&mut self, side: Side, id: u64, action: TabAction) {
+        use TabAction::*;
+        let panel = &mut self.panels[side.index()];
+        // A pending directory listing can insert a tab while the menu is open.
+        let Some(index) = panel.tabs.iter().position(|t| t.id == id) else { return };
+        let tab = &panel.tabs[index];
+        match action {
+            Activate => {
+                panel.active = index;
+                self.active = side;
+                self.focus = MainFocus::Panel;
+                self.quick = None;
+            }
+            Duplicate | CopyToOther => {
+                let loading = tab.loading.as_ref() == Some(&tab.loc);
+                let copy = tab.duplicate();
+                let (dest, after) = if action == Duplicate {
+                    (side, index)
+                } else {
+                    (side.other(), self.panels[side.other().index()].active)
+                };
+                let target = &mut self.panels[dest.index()];
+                target.insert_tab_after(after, copy, action == CopyToOther);
+                if action == CopyToOther {
+                    target.remember_drive();
+                    self.update_watches();
+                }
+                if loading {
+                    let loc = self.panels[dest.index()].tabs[after + 1].loc.clone();
+                    self.spawn_listing(dest, after + 1, loc, None, ListingTarget::Refresh);
+                }
+                return;
+            }
+            Rename => {
+                self.dialog = Some(Dialog::input(InputKind::RenameTab(side, id),
+                    "Tab name (leave blank to use the folder name):", tab.caption(), Vec::new()));
+                return;
+            }
+            ToggleLock => {
+                panel.tabs[index].locked_name = tab.locked_name.is_none().then(String::new);
+                return;
+            }
+            Close => {
+                if panel.tabs.len() > 1 && tab.locked_name.is_some() {
+                    self.dialog = Some(Dialog::Confirm {
+                        title: "Close tab".into(),
+                        text: format!("Close the locked tab \"{}\"?", tab.caption()),
+                        action: ConfirmAction::CloseTab(side, id),
+                    });
+                } else {
+                    self.close_tab(side, id);
+                }
+                return;
+            }
+            CloseOthers | CloseDuplicates => panel.close_other_tabs(index, action == CloseDuplicates),
+            List => {
+                let items = panel.tabs.iter().enumerate().map(|(i, t)| {
+                    let path = t.loc.display();
+                    let label = match t.locked_name.as_deref() {
+                        Some(name) if !name.is_empty() => format!("{name}  —  {path}"),
+                        _ => path,
+                    };
+                    PopupItem { checked: i == panel.active, ..PopupItem::new(label, "", Cmd::TabAt(side, t.id, Activate)) }
+                }).collect();
+                let pos = self.list_rects[side.index()].left_top();
+                self.open_popup_with_placement(items, PopupPlacement::Point(pos), index);
+                return;
+            }
+        }
+        panel.remember_drive();
+        self.update_watches();
+    }
+
+    pub(crate) fn open_view_mode_menu(&mut self, side: Side, pos: Pos2) {
+        self.active = side;
+        let mut selected = 0;
+        let items = [("Brief", Cmd::Brief), ("Full", Cmd::Full), ("Thumbnail View", Cmd::Thumbnails)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, cmd))| {
+                let checked = crate::ui::checked(self, &cmd) == Some(true);
+                if checked {
+                    selected = i;
+                }
+                PopupItem { checked, ..PopupItem::new(name, crate::commands::shortcut_of(&cmd).unwrap_or_default(), cmd) }
+            })
+            .collect();
+        self.open_popup_with_placement(items, PopupPlacement::Point(pos), selected);
+    }
+
+    fn open_popup_with_placement(&mut self, items: Vec<PopupItem>, placement: PopupPlacement, sel: usize) {
         if items.is_empty() {
             return;
         }
         self.quick = None;
-        self.popup = Some(PopupMenu { pos, items, sel: 0, opened: Instant::now(), menu: None });
+        self.popup = Some(PopupMenu { placement, items, sel, reveal_selection: true, opened: Instant::now(), menu: None });
     }
 
     /// Shows a main menu as a keyboard-navigable popup under its title.
-    fn open_main_menu(&mut self, index: usize) {
+    pub(crate) fn open_main_menu(&mut self, index: usize) {
+        if self.menu_focus.is_some() {
+            self.menu_focus = Some(index);
+        }
         let mut menus = crate::commands::main_menu();
         let items = if index < menus.len() { menus.swap_remove(index).1 } else { crate::commands::help_menu() };
         let items: Vec<PopupItem> = items
             .into_iter()
             .map(|it| match it.cmd {
-                None => PopupItem { label: String::new(), detail: String::new(), cmd: None },
-                Some(cmd) => {
-                    let mark = if crate::ui::checked(self, &cmd) == Some(true) { "\u{2714} " } else { "    " };
-                    PopupItem { label: format!("{mark}{}", it.label), detail: it.shortcut.to_string(), cmd: Some(cmd) }
-                }
+                None => PopupItem::separator(),
+                Some(cmd) => PopupItem {
+                    checked: crate::ui::checked(self, &cmd) == Some(true),
+                    ..PopupItem::new(it.label, it.shortcut, cmd)
+                },
             })
             .collect();
         let pos = self.menu_rects.get(index).map(|r| r.left_bottom()).unwrap_or(egui::pos2(4.0, 22.0));
@@ -2736,29 +3544,57 @@ impl App {
         }
     }
 
-    fn open_hotlist(&mut self) {
-        let side = self.active;
+    fn open_hotlist(&mut self, at: Option<Pos2>) {
         let mut items: Vec<PopupItem> = self
             .cfg
             .hotlist
             .iter()
             .map(|h| {
                 if h.path.is_empty() {
-                    PopupItem { label: String::new(), detail: String::new(), cmd: None }
+                    PopupItem::separator()
                 } else {
-                    PopupItem { label: h.name.clone(), detail: h.path.clone(), cmd: Some(Cmd::GotoPath(h.path.clone())) }
+                    PopupItem::new(&h.name, &h.path, Cmd::GotoPath(h.path.clone()))
                 }
             })
             .collect();
         if !items.is_empty() {
-            items.push(PopupItem { label: String::new(), detail: String::new(), cmd: None });
+            items.push(PopupItem::separator());
         }
         if self.atab().loc.fs_path().is_some() {
-            items.push(PopupItem { label: format!("Add current directory ({})", self.atab().loc.caption()), detail: String::new(), cmd: Some(Cmd::AddToHotlist) });
+            items.push(PopupItem::new(format!("Add current directory ({})", self.atab().loc.caption()), "", Cmd::AddToHotlist));
         }
-        items.push(PopupItem { label: "Configure...".into(), detail: String::new(), cmd: Some(Cmd::ConfigureHotlist) });
-        let _ = side;
-        self.open_popup(items);
+        items.push(PopupItem::new("Configure...", "", Cmd::ConfigureHotlist));
+        if let Some(at) = at {
+            self.open_popup_at(items, at);
+        } else {
+            self.open_popup(items);
+        }
+    }
+
+    fn open_places_menu(&mut self, side: Side) {
+        self.active = side;
+        self.focus = MainFocus::Panel;
+        if self.profile_name.is_none() {
+            // A domain display name lookup can block when disconnected.
+            self.profile_name = Some(std::env::var("USERNAME").unwrap_or_default());
+            let tx = self.bg_tx.clone();
+            let ctx = self.ctx_clone();
+            std::thread::spawn(move || {
+                if let Some(name) = win::places::display_name() {
+                    let _ = tx.send(BgMsg::ProfileName(name));
+                    ctx.request_repaint();
+                }
+            });
+        }
+        let items = win::places::entries().map(|(label, place)| {
+            let label = if place == win::places::PROFILE {
+                self.profile_name.as_deref().filter(|name| !name.is_empty()).unwrap_or(label)
+            } else {
+                label
+            };
+            PopupItem::new(label, "", Cmd::OpenPlace(side, place))
+        }).collect();
+        self.open_popup_with_placement(items, PopupPlacement::Places(side), 0);
     }
 
     fn open_history_menu(&mut self, side: Side) {
@@ -2769,7 +3605,8 @@ impl App {
             .enumerate()
             .rev()
             .map(|(i, l)| PopupItem {
-                label: if i == tab.hist_pos { format!("> {}", l.display()) } else { l.display() },
+                label: l.display(),
+                checked: i == tab.hist_pos,
                 detail: String::new(),
                 cmd: match l {
                     Location::Results { .. } => None,
@@ -2781,25 +3618,21 @@ impl App {
     }
 
     fn open_drive_menu(&mut self, side: Side) {
-        let items: Vec<PopupItem> = self
+        self.focus = MainFocus::Panel;
+        let current = self.tab(side).loc.drive_letter();
+        let selected = self.drives.iter().position(|drive| Some(drive.letter) == current)
+            .unwrap_or(if self.tab(side).loc.is_windows_network() { self.drives.len() } else { 0 });
+        let mut items: Vec<PopupItem> = self
             .drives
-            .clone()
             .iter()
-            .map(|d| {
-                let extra = self.drive_extra.get(&d.letter).cloned().unwrap_or_default();
-                PopupItem {
-                    label: format!("{}:  {}", d.letter.to_ascii_lowercase(), extra.label.unwrap_or_default()),
-                    detail: extra.space.map(|(f, _)| format!("{} free", crate::format::kilo(f))).unwrap_or_default(),
-                    cmd: Some(Cmd::GotoDrive(side, d.letter)),
-                }
-            })
+            .map(|d| PopupItem::drive(side, d.letter, self.drive_extra.get(&d.letter)))
             .collect();
+        items.push(PopupItem::new("\\  Network Neighborhood", "", Cmd::BrowseNetwork(side)));
         for d in self.drives.clone() {
             self.request_drive_info(d.letter);
         }
         self.active = side;
-        let pos = self.panel_rects[side.index()].left_top() + egui::vec2(4.0, 40.0);
-        self.open_popup_at(items, pos);
+        self.open_popup_with_placement(items, PopupPlacement::Drive(side), selected);
     }
 
     fn open_cmd_history(&mut self) {
@@ -2807,15 +3640,14 @@ impl App {
             .cfg
             .cmd_history
             .iter()
-            .map(|c| PopupItem { label: c.clone(), detail: String::new(), cmd: Some(Cmd::Run(c.clone())) })
+            .map(|c| PopupItem::new(c, "", Cmd::Run(c.clone())))
             .collect();
         if items.is_empty() {
             self.toast("Command line history is empty");
             return;
         }
-        let pos = self.list_rects[self.active.index()].left_bottom() - egui::vec2(-20.0, 20.0 * items.len().min(15) as f32 + 30.0);
-        self.cmd_history_popup = true;
-        self.open_popup_at(items, pos);
+        let selected = self.cmd_recall.as_ref().map_or(0, |(index, _)| *index).min(items.len() - 1);
+        self.open_popup_with_placement(items, PopupPlacement::CommandHistory, selected);
     }
 
     /// Explorer's context menu for the selection (or the item under the
@@ -2825,7 +3657,7 @@ impl App {
 
     /// The separate tree that has the keyboard, and the panel it follows.
     pub fn focused_tree(&self) -> Option<(usize, Side)> {
-        if !self.tree_focus {
+        if self.focus != MainFocus::Tree {
             return None;
         }
         match self.cfg.separate_tree {
@@ -2837,8 +3669,8 @@ impl App {
 
     pub fn set_separate_tree(&mut self, n: u8) {
         self.cfg.separate_tree = n.min(2);
-        if n == 0 {
-            self.tree_focus = false;
+        if n == 0 && self.focus == MainFocus::Tree {
+            self.focus = MainFocus::Panel;
         }
         for t in &mut self.trees {
             t.synced = None;
@@ -3061,7 +3893,7 @@ impl App {
             A::Delete { permanent } if !is_root => self.confirm_delete(vec![Source::Fs(p)], format!("the folder \"{name}\""), permanent),
             A::Transfer { mv } if !(mv && is_root) => {
                 let target = match &self.tab(side.other()).loc {
-                    Location::Results { .. } => return,
+                    Location::Results { .. } | Location::Network(_) | Location::Shell { .. } => return,
                     other => format!("{}*.*", other.display()),
                 };
                 self.dialog = Some(Dialog::Transfer {
@@ -3082,17 +3914,17 @@ impl App {
                 self.tree_target = Some(p);
             }
             A::Properties => win::show_properties(self.hwnd, &p),
-            A::ContextMenu(at) => {
+            A::ContextMenu { at, extended } => {
                 let Some(hwnd) = self.hwnd else { return };
                 let point = at.or_else(|| self.trees[t].cursor_pos()).unwrap_or_default();
                 let client = ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32);
-                match win::shell_context_menu(hwnd, std::slice::from_ref(&p), Some(client), win::shift_down()) {
+                match win::shell_context_menu(hwnd, std::slice::from_ref(&p), Some(client), extended) {
                     Ok(win::MenuOutcome::Rename) => self.tree_file_action(t, A::Rename, p),
                     Ok(win::MenuOutcome::Invoked) => {
                         self.reload_trees();
                         self.refresh_all();
                     }
-                    Ok(win::MenuOutcome::Cancelled) => {}
+                    Ok(win::MenuOutcome::Cancelled | win::MenuOutcome::OpenInPanel) => {}
                     Err(e) => self.toast(format!("Context menu: {e}")),
                 }
             }
@@ -3106,7 +3938,7 @@ impl App {
             A::ClipPaste => match win::get_clipboard_files() {
                 Some((files, cut)) if !files.is_empty() => {
                     self.start_job(OpRequest {
-                        kind: if cut { OpKind::Move } else { OpKind::Copy },
+                        kind: if cut { OpKind::Move } else { OpKind::Paste },
                         sources: files.into_iter().map(Source::Fs).collect(),
                         dest: Some(Dest::Dir(p)),
                         mask: "*.*".into(),
@@ -3168,48 +4000,107 @@ impl App {
         }
     }
 
-    pub fn open_context_menu(&mut self, at: Option<Pos2>) {
+    fn open_folder_context_menu(&mut self, side: Side, dir: &Path, at: Pos2, extended: bool) {
+        let Some(hwnd) = self.hwnd else { return };
+        let tab = self.tab(side);
+        let before = (tab.loc.fs_path() == Some(dir)).then(|| tab.entries.iter().map(|e| e.name.clone()).collect());
+        let client = ((at.x * self.ppp) as i32, (at.y * self.ppp) as i32);
+        match win::shell_background_menu(hwnd, dir, Some(client), extended) {
+            Ok(win::MenuOutcome::Invoked) => {
+                self.refresh_all();
+                if let Some(before) = before {
+                    self.rename_new_entry(side, &before);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.toast(format!("Context menu: {e}")),
+        }
+    }
+
+    fn open_context_menu(&mut self, at: Option<Pos2>, background: bool, extended: bool) {
         use Cmd::*;
         let side = self.active;
-        let background = std::mem::take(&mut self.context_background);
         let tab = self.atab();
-        if let (Some(hwnd), true) = (self.hwnd, matches!(tab.loc, Location::Fs(_) | Location::Results { .. })) {
-            let mut paths: Vec<PathBuf> = if background {
-                Vec::new()
-            } else {
-                self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect()
+        let point = at.unwrap_or_else(|| {
+            let list = self.list_rects[side.index()];
+            self.cursor_rects[side.index()].map_or(list.left_top(), |r| {
+                egui::pos2(r.left() + r.width().min(60.0), r.bottom())
+            })
+        });
+        let client = ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32);
+        if matches!(tab.loc, Location::Network(_) | Location::Shell { .. }) {
+            let targets = tab.context_targets(at.is_some(), background);
+            let single = match targets.as_slice() {
+                [index] => Some((*index, &tab.entries[*index])),
+                _ => None,
             };
-            // The shell menu needs items from a single folder.
-            if let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) {
-                paths.retain(|p| p.parent() == Some(parent.as_path()));
+            // A Shell view may aggregate items from unrelated folders. Never send
+            // just part of the selection to a potentially destructive command.
+            if let Some(hwnd) = self.hwnd
+                && !targets.is_empty()
+                && let Some(ids) = targets.iter().map(|&i| tab.entries[i].shell_id()).collect::<Option<Vec<_>>>()
+            {
+                let folder = single.filter(|(_, e)| tab.loc.entry_dir(e).is_some());
+                match win::places::context_menu(hwnd, &ids, client, extended, folder.is_some()) {
+                    Ok(Some(win::MenuOutcome::OpenInPanel)) => {
+                        if let Some((index, _)) = folder {
+                            self.open_entry(side, index, false);
+                        }
+                        return;
+                    }
+                    Ok(Some(win::MenuOutcome::Invoked)) => return self.refresh_all(),
+                    Ok(Some(_)) => return,
+                    Err(e) => return self.error(format!("Context menu: {e}")),
+                    Ok(None) => {}
+                }
             }
-            let rh = crate::ui::row_height(self);
-            let point = at.unwrap_or_else(|| {
-                let r = self.list_rects[side.index()];
-                let row = tab.cursor.saturating_sub(tab.top) as f32;
-                egui::pos2(r.left() + 60.0, r.top() + (row + 1.0) * rh)
-            });
-            let client = ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32);
-            let extended = win::shift_down();
+            let mut items = Vec::new();
+            if let Some((index, entry)) = single
+                && index == tab.cursor
+                && !matches!(&tab.loc, Location::Shell { name, .. } if name == win::places::RECYCLE_BIN)
+                && (tab.loc.entry_dir(entry).is_some() || entry.full_path.is_some() || (!entry.is_dir && entry.shell_id().is_some()))
+            {
+                items.push(PopupItem::new("Open", "Enter", Open));
+            }
+            if targets.len() > 1 {
+                items.push(PopupItem::new("Copy Selected Names To Clipboard", "", CopyNames));
+            }
+            items.push(PopupItem::new("Refresh", "F2", Reread));
+            self.open_popup_at(items, point);
+            return;
+        }
+        if let (Some(hwnd), true) = (self.hwnd, matches!(tab.loc, Location::Fs(_) | Location::Results { .. })) {
+            let targets = tab.context_targets(at.is_some(), background);
+            let paths: Vec<_> = targets.iter().filter_map(|&i| tab.loc.child_path(&tab.entries[i])).collect();
+            if paths.len() != targets.len() || paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
+                // Search results and branch views can span multiple physical directories.
+                self.open_popup_at(vec![
+                    PopupItem::new("Copy Selected Names To Clipboard", "", CopyNames),
+                    PopupItem::new("Copy Names With Path To Clipboard", "", CopyFullNames),
+                    PopupItem::new("Refresh", "F2", Reread),
+                ], point);
+                return;
+            }
             if paths.is_empty() {
                 // Nothing selected, or a click beside the files: the folder's
                 // own menu, as on the empty area in Explorer (New, Properties...).
                 let Some(dir) = tab.loc.fs_path().map(Path::to_path_buf) else { return };
-                let before: HashSet<String> = tab.entries.iter().map(|e| e.name.clone()).collect();
-                match win::shell_background_menu(hwnd, &dir, Some(client), extended) {
-                    Ok(win::MenuOutcome::Invoked) => {
-                        self.refresh_all();
-                        self.rename_new_entry(side, &before);
-                    }
-                    Ok(_) => {}
-                    Err(e) => self.toast(format!("Context menu: {e}")),
-                }
+                self.open_folder_context_menu(side, &dir, point, extended);
                 return;
             }
             match win::shell_context_menu(hwnd, &paths, Some(client), extended) {
-                Ok(win::MenuOutcome::Rename) => self.start_rename(),
+                Ok(win::MenuOutcome::Rename) => {
+                    if let [index] = targets.as_slice() {
+                        self.atab_mut().set_cursor(*index);
+                        if matches!(self.atab().loc, Location::Fs(_)) {
+                            self.rename_cursor_entry();
+                        } else {
+                            self.start_rename();
+                        }
+                    }
+                }
                 Ok(win::MenuOutcome::Invoked) => self.refresh_all(),
-                Ok(win::MenuOutcome::Cancelled) => {}
+                Ok(win::MenuOutcome::Cancelled | win::MenuOutcome::OpenInPanel) => {}
                 Err(e) => self.toast(format!("Context menu: {e}")),
             }
             return;
@@ -3217,7 +4108,7 @@ impl App {
         let on_file = tab.cursor_entry().is_some_and(|e| !e.is_parent);
         let fs = matches!(tab.loc, Location::Fs(_));
         let mut items = Vec::new();
-        let mut add = |label: &str, detail: &str, cmd: Cmd| items.push(PopupItem { label: label.into(), detail: detail.into(), cmd: Some(cmd) });
+        let mut add = |label: &str, detail: &str, cmd: Cmd| items.push(PopupItem::new(label, detail, cmd));
         if on_file {
             add("Open", "Enter", Open);
             add("View", "F3", View);
@@ -3236,11 +4127,7 @@ impl App {
             add("Open command prompt here", "", OpenTerminal);
         }
         add("Properties", "Alt+Enter", Properties);
-        let pos = at.unwrap_or_else(|| {
-            let r = self.list_rects[self.active.index()];
-            r.left_top() + egui::vec2(40.0, 20.0)
-        });
-        self.open_popup_at(items, pos);
+        self.open_popup_at(items, point);
     }
 }
 
@@ -3264,14 +4151,20 @@ impl eframe::App for App {
             }
         });
         self.poll_background(&ctx);
-        self.handle_input(&ctx);
+        self.handle_input(&ctx, &win::take_raw_keys());
         self.bar_hits.clear();
         crate::ui::draw(self, ui);
         crate::dialogs::draw(self, &ctx);
         crate::ui::draw_popup(self, &ctx);
         // Viewer windows.
         let pal = self.pal.clone();
-        self.viewers.retain(|v| v.show(&ctx, &pal));
+        self.viewers.retain_mut(|v| v.show(&ctx, &pal));
+        if self.dialog.is_none()
+            && let Some((id, (path, error))) = self.viewers.iter().find_map(|v| v.take_open_error().map(|error| (v.viewport_id(), error)))
+        {
+            self.viewer_open_error(path, error, Some(id));
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
         // Search window.
         if let Some(s) = self.search.take() {
             for action in s.show(&ctx, &pal) {
@@ -3279,6 +4172,10 @@ impl eframe::App for App {
                 match action {
                     A::None => {}
                     A::Close => s.hide(&ctx),
+                    A::PresetsChanged(presets) => {
+                        self.cfg.search_presets = presets;
+                        self.save_config();
+                    }
                     A::GoTo(p) => {
                         if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
                             let name = name.to_string_lossy().into_owned();
@@ -3293,9 +4190,10 @@ impl eframe::App for App {
                         s.hide(&ctx);
                     }
                     A::View(p) => {
-                        let id = self.next_viewer;
-                        self.next_viewer += 1;
-                        self.viewers.push(crate::viewer::ViewerWindow::open(id, p, &pal));
+                        self.open_viewer(p);
+                        if self.dialog.is_some() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        }
                     }
                 }
             }
@@ -3322,6 +4220,11 @@ impl eframe::App for App {
         for cmd in pending {
             self.exec(&ctx, cmd);
         }
+        // Publish the final target, including mouse clicks and commands from this frame.
+        if self.focus != MainFocus::CommandLine {
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("cmdline")));
+        }
+        win::PANEL_KEYS.store(self.file_keys_active(&ctx), Ordering::Relaxed);
         if !self.steps.is_empty() {
             // Keep frames coming while a test script runs.
             ctx.request_repaint_after(self.step_at.saturating_duration_since(Instant::now()).max(Duration::from_millis(15)));
@@ -3347,6 +4250,14 @@ impl eframe::App for App {
 }
 
 // ---- free helpers ------------------------------------------------------------------------
+
+// A metadata denial must reach the same listing check as Enter on a directory.
+fn directory_candidate(path: &Path) -> bool {
+    match path.metadata() {
+        Ok(meta) => meta.is_dir(),
+        Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
+    }
+}
 
 /// Keys that type a character into the quick search box rather than run a command.
 fn is_typing_key(key: Key) -> bool {
@@ -3386,12 +4297,15 @@ fn letter_of(key: Key) -> Option<char> {
 /// Splits a command line into the program and the raw argument string.
 pub fn split_program(line: &str) -> (String, &str) {
     let line = line.trim();
-    if let Some(rest) = line.strip_prefix('"') {
-        if let Some(end) = rest.find('"') {
-            return (rest[..end].to_string(), rest[end + 1..].trim_start());
-        }
+    let quotes = line.bytes().take_while(|&b| b == b'"').count();
+    let (opening, rest) = line.split_at(quotes);
+    if !opening.is_empty()
+        && let Some((program, tail)) = rest.split_once('"')
+        && let Some(args) = tail.strip_prefix(&opening[1..])
+    {
+        return (program.to_string(), args.trim_start());
     }
-    match line.find(' ') {
+    match line.find(char::is_whitespace) {
         Some(i) => (line[..i].to_string(), line[i + 1..].trim_start()),
         None => (line.to_string(), ""),
     }
@@ -3439,89 +4353,21 @@ pub fn parse_target(text: &str, src_dir: Option<&Path>, n_sources: usize) -> Res
     }
 }
 
-fn compare_files(a: &Path, b: &Path) -> std::io::Result<Option<u64>> {
-    use std::io::Read;
-    let mut fa = std::io::BufReader::new(std::fs::File::open(a)?);
-    let mut fb = std::io::BufReader::new(std::fs::File::open(b)?);
-    let (mut ba, mut bb) = (vec![0u8; 65536], vec![0u8; 65536]);
-    let mut offset = 0u64;
-    loop {
-        let na = read_full(&mut fa, &mut ba)?;
-        let nb = read_full(&mut fb, &mut bb)?;
-        let n = na.min(nb);
-        if let Some(i) = (0..n).find(|&i| ba[i] != bb[i]) {
-            return Ok(Some(offset + i as u64));
-        }
-        if na != nb {
-            return Ok(Some(offset + n as u64));
-        }
-        if na == 0 {
-            return Ok(None);
-        }
-        offset += na as u64;
-    }
-    fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
-        let mut n = 0;
-        while n < buf.len() {
-            let k = r.read(&mut buf[n..])?;
-            if k == 0 {
-                break;
-            }
-            n += k;
-        }
-        Ok(n)
-    }
-}
-
-fn sha256_file(p: &Path) -> std::io::Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::Read;
-    let mut f = std::fs::File::open(p)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 pub fn fxhash(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
 fn save_png(path: &Path, img: &egui::ColorImage) -> image::ImageResult<()> {
-    let [w, h] = img.size;
+    let [w, h] = img.resolution();
     let mut buf = Vec::with_capacity(w * h * 4);
-    for c in &img.pixels {
+    for c in img.pixels() {
         buf.extend_from_slice(&c.to_srgba_unmultiplied());
     }
     image::save_buffer(path, &buf, w as u32, h as u32, image::ColorType::Rgba8)
 }
 
-/// Fonts: Segoe UI (as Total Commander on Windows 11) with egui's defaults as
-/// fallback, Consolas for the viewer.
-pub fn setup_fonts(ctx: &egui::Context, size: f32) {
-    use egui::{FontData, FontDefinitions, FontFamily, FontId, TextStyle};
-    let mut fonts = FontDefinitions::default();
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into());
-    let load = |file: &str| std::fs::read(Path::new(&windir).join("Fonts").join(file)).ok();
-    if let Some(bytes) = load("segoeui.ttf") {
-        fonts.font_data.insert("segoe".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "segoe".into());
-    }
-    if let Some(bytes) = load("seguisym.ttf") {
-        fonts.font_data.insert("segoe-symbol".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Proportional).or_default().push("segoe-symbol".into());
-    }
-    if let Some(bytes) = load("consola.ttf") {
-        fonts.font_data.insert("consolas".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "consolas".into());
-    }
-    ctx.set_fonts(fonts);
+pub fn setup_font_style(ctx: &egui::Context, size: f32) {
+    use egui::{FontId, TextStyle};
     ctx.all_styles_mut(|style| {
         style.text_styles = [
             (TextStyle::Small, FontId::proportional(size - 2.0)),
@@ -3543,6 +4389,200 @@ pub fn setup_fonts(ctx: &egui::Context, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_context_menu_handles_releases_consumed_by_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), separate_tree: 1, ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+
+        for tree_focus in [false, true] {
+            app.focus = if tree_focus { MainFocus::Tree } else { MainFocus::Panel };
+            for (key, modifiers, extended) in [
+                (Key::Menu, Modifiers::NONE, false),
+                (Key::Menu, Modifiers::SHIFT, true),
+                (Key::F10, Modifiers::SHIFT, true),
+            ] {
+                let key_event = |pressed| Event::Key {
+                    key, physical_key: Some(key), pressed, repeat: false, modifiers: if pressed { modifiers } else { Modifiers::NONE },
+                };
+                let press = vec![
+                    Event::ModifiersChanged(modifiers),
+                    key_event(true),
+                    key_event(true),
+                    Event::ModifiersChanged(Modifiers::NONE),
+                ];
+                // The shell consumes the first release. The next press must still open exactly one menu.
+                let mut next_press = press.clone();
+                next_press.push(key_event(false));
+                for events in [press, next_press] {
+                    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| {
+                        app.handle_input(&ctx, &[]);
+                    }).textures_delta.clear();
+
+                    if tree_focus {
+                        assert_eq!(std::mem::take(&mut app.tree_actions), [TreeAction::ContextMenu { at: None, extended }]);
+                        assert!(app.pending.is_empty());
+                    } else {
+                        assert_eq!(std::mem::take(&mut app.pending), [Cmd::ContextMenu { extended }]);
+                        assert!(app.tree_actions.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_drive_menu_updates_when_an_inactive_drive_is_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        app.drives = ['D', 'E'].map(|letter| win::DriveInfo { letter, kind: win::DriveKind::Fixed }).to_vec();
+        app.tab_mut(Side::Left).loc = Location::Fs(r"D:\folder".into());
+        // Simulate requests still in flight at the moment the popup opens.
+        app.drive_requested.extend(['D', 'E'].map(|letter| (letter, Instant::now())));
+        app.open_drive_menu(Side::Left);
+        let popup = app.popup.as_ref().unwrap();
+        let opened = popup.opened;
+        assert_eq!(popup.sel, 0);
+        assert_eq!(popup.items[1].label.trim_end(), "e:");
+
+        app.bg_tx.send(BgMsg::DriveInfo { letter: 'E', label: Some("Works".into()), space: Some((1024, 4096)) }).unwrap();
+        app.poll_background(&ctx);
+
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.opened, opened);
+        assert_eq!(popup.sel, 0);
+        assert_eq!(popup.items[1].label, "e:  Works");
+        assert_eq!(popup.items[1].detail, "1 k free");
+        assert_eq!(popup.items[1].cmd, Some(Cmd::GotoDrive(Side::Left, 'E')));
+        assert_eq!(app.atab().loc.drive_letter(), Some('D'));
+    }
+
+    #[test]
+    fn bare_alt_focuses_menu_and_keeps_arrows_out_of_the_file_panel() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file.txt"), b"test").unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let render = |app: &mut App, keys: &[Key], raw: &[win::RawKey]| {
+            let events = keys.iter().flat_map(|&key| [true, false].map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+            })).collect();
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                app.handle_input(&ctx, raw);
+                crate::ui::draw(app, ui);
+                crate::ui::draw_popup(app, &ctx);
+                for cmd in std::mem::take(&mut app.pending) {
+                    app.exec(&ctx, cmd);
+                }
+            }).textures_delta.clear();
+        };
+        render(&mut app, &[], &[]);
+        let original_cursor = app.atab().cursor;
+        render(&mut app, &[], &[win::RawKey::MENU_TOGGLE]);
+        assert_eq!(app.menu_focus, Some(0));
+        assert!(app.popup.is_none());
+
+        render(&mut app, &[Key::ArrowRight], &[]);
+        assert_eq!(app.menu_focus, Some(1));
+        assert!(app.popup.is_none());
+        render(&mut app, &[Key::ArrowDown], &[]);
+        assert_eq!(app.popup.as_ref().and_then(|popup| popup.menu), Some(1));
+        render(&mut app, &[Key::ArrowRight], &[]);
+        assert_eq!(app.popup.as_ref().and_then(|popup| popup.menu), Some(2));
+        render(&mut app, &[Key::Escape], &[]);
+        assert!(app.menu_focus.is_none());
+        assert!(app.popup.is_none());
+        assert_eq!(app.atab().cursor, original_cursor);
+
+        render(&mut app, &[Key::F10], &[]);
+        assert_eq!(app.menu_focus, Some(0));
+        render(&mut app, &[], &[win::RawKey::MENU_TOGGLE]);
+        assert!(app.menu_focus.is_none());
+        render(&mut app, &[Key::ArrowDown], &[]);
+        assert_ne!(app.atab().cursor, original_cursor);
+    }
+
+    #[test]
+    fn native_keypad_and_clipboard_shortcuts_follow_focus_not_text_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let keys = [win::VK_NUM_PLUS, win::VK_NUM_MINUS, win::VK_NUM_STAR, win::VK_NUM_SLASH, 0x43, 0x58, 0x56]
+            .map(|vk| win::RawKey { vk, ctrl: matches!(vk, 0x43 | 0x58 | 0x56), shift: false, alt: false });
+        app.focus = MainFocus::CommandLine;
+        ctx.run_ui(Default::default(), |ui| {
+            assert!(!app.file_keys_active(&ctx));
+            app.handle_input(&ctx, &keys);
+            crate::ui::draw(&mut app, ui);
+        }).textures_delta.clear();
+        assert!(app.pending.is_empty());
+        assert_eq!(app.cmdline, "+-*/");
+        app.focus = MainFocus::Panel;
+        ctx.run_ui(Default::default(), |_| {
+            assert!(app.file_keys_active(&ctx));
+            app.handle_input(&ctx, &keys);
+        }).textures_delta.clear();
+        assert_eq!(app.pending, [Cmd::SelectGroup, Cmd::UnselectGroup, Cmd::InvertSelection, Cmd::RestoreSelection,
+                                 Cmd::ClipCopy, Cmd::ClipCut, Cmd::ClipPaste]);
+    }
+
+    #[test]
+    fn native_shift_delete_opens_permanent_confirmation_in_the_file_panel() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, b"Keep me until confirmed").unwrap();
+        let mut cfg = Config {
+            file: dir.path().join("mcommander.ini"),
+            use_recycle_bin: true,
+            confirm_delete: true,
+            ..Default::default()
+        };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let index = app.atab().index_of("keep.txt").unwrap();
+        app.atab_mut().set_cursor(index);
+        let shift_delete = win::RawKey { vk: VK_DELETE.0, ctrl: false, shift: true, alt: false };
+        let press = |app: &mut App| {
+            ctx.run_ui(Default::default(), |_| app.handle_input(&ctx, &[shift_delete])).textures_delta.clear();
+        };
+
+        app.focus = MainFocus::CommandLine;
+        press(&mut app);
+        assert!(app.pending.is_empty());
+
+        app.focus = MainFocus::Panel;
+        press(&mut app);
+        assert_eq!(app.pending.as_slice(), &[Cmd::DeleteNow]);
+        for cmd in std::mem::take(&mut app.pending) {
+            app.exec(&ctx, cmd);
+        }
+        assert!(matches!(&app.dialog, Some(Dialog::Confirm { title, action: ConfirmAction::Delete(_, false), .. }) if title == "Permanently delete"));
+        assert!(app.jobs.is_empty());
+        assert!(path.is_file());
+    }
 
     #[test]
     fn program_splitting() {
@@ -3589,11 +4629,4 @@ mod tests {
         assert_eq!(compare_files(&a, &b).unwrap(), Some(11));
     }
 
-    #[test]
-    fn sha256_known_value() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("x");
-        std::fs::write(&p, b"abc").unwrap();
-        assert_eq!(sha256_file(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-    }
 }

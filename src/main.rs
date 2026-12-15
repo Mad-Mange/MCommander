@@ -5,13 +5,16 @@ mod app;
 mod archive;
 mod bar_ui;
 mod buttonbar;
+mod checksum;
 mod commands;
 mod config;
 mod dialogs;
+mod fonts;
 mod format;
 mod icons;
 mod ini;
 mod mask;
+mod menu;
 mod ops;
 mod paint_icons;
 mod panel;
@@ -22,6 +25,7 @@ mod rename;
 mod search;
 mod septree;
 mod sync;
+mod text_edit;
 mod theme;
 mod thumbs;
 mod tree;
@@ -145,7 +149,11 @@ fn parse_args() -> Result<(Options, Option<[f32; 2]>), String> {
             opts.config = PathBuf::from(arg[3..].trim_matches('"'));
         } else if let Some(v) = arg.strip_prefix("--size=") {
             let (w, h) = v.split_once('x').ok_or("bad --size")?;
-            size = Some([w.parse().map_err(|_| "bad --size")?, h.parse().map_err(|_| "bad --size")?]);
+            let dimensions: [f32; 2] = [w.parse().map_err(|_| "bad --size")?, h.parse().map_err(|_| "bad --size")?];
+            if dimensions.iter().any(|d| !d.is_finite() || *d <= 0.0) {
+                return Err("bad --size".into());
+            }
+            size = Some(dimensions);
         } else if let Some(v) = arg.strip_prefix("--keys=") {
             for tok in v.split(',').filter(|t| !t.trim().is_empty()) {
                 opts.steps.push_back(parse_step(tok).ok_or_else(|| format!("unknown key step: {tok}"))?);
@@ -173,6 +181,9 @@ fn window_icon() -> Option<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    if let Some(result) = win::admin_listing::helper(std::env::args_os().skip(1)) {
+        std::process::exit(result.err().map_or(0, |e| e.raw_os_error().unwrap_or(1)));
+    }
     // The release build has no console, so record panics for diagnosis.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -193,30 +204,32 @@ fn main() -> eframe::Result {
         }
     };
     let cfg = config::Config::load(opts.config.clone());
+    let saved = cfg.window.filter(|_| size.is_none());
+    let center = saved.is_none();
+    let maximized = cfg.maximized && size.is_none();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("MCommander (x64) {}", env!("CARGO_PKG_VERSION")))
         .with_app_id("MCommander")
+        .with_inner_size(size.or(saved.map(|[_, _, w, h]| [w, h])).unwrap_or([1100.0, 820.0]))
         .with_min_inner_size([640.0, 420.0]);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
-    let mut centered = true;
-    if let Some(s) = size {
-        viewport = viewport.with_inner_size(s);
-    } else if let Some([x, y, w, h]) = cfg.window {
-        viewport = viewport.with_position([x, y]).with_inner_size([w, h]);
-        centered = false;
-    } else {
-        viewport = viewport.with_inner_size([1100.0, 820.0]);
+    if let Some([x, y, _, _]) = saved {
+        viewport = viewport.with_position([x, y]);
     }
-    if cfg.maximized && size.is_none() {
-        viewport = viewport.with_maximized(true);
-    }
-    let native = eframe::NativeOptions { viewport, centered, ..Default::default() };
+    let native = eframe::NativeOptions { viewport, centered: center, ..Default::default() };
     eframe::run_native(
         "MCommander",
         native,
         Box::new(move |cc| {
+            if let Some(hwnd) = win::hwnd_of(cc) {
+                win::fit_startup_window(hwnd, center);
+            }
+            // Validate the normal bounds before maximizing, so Restore stays on screen.
+            if maximized {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
             let _ = CTX.set(cc.egui_ctx.clone());
             Ok(Box::new(app::App::new(cc, cfg, opts)))
         }),

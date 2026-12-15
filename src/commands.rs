@@ -5,6 +5,19 @@ use crate::panel::Side;
 use crate::vfs::SortColumn;
 use egui::{Key, Modifiers};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAction {
+    Activate,
+    Duplicate,
+    Rename,
+    ToggleLock,
+    CopyToOther,
+    Close,
+    CloseOthers,
+    CloseDuplicates,
+    List,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     // Cursor
@@ -31,10 +44,13 @@ pub enum Cmd {
     HistoryBack,
     HistoryForward,
     HistoryMenu,
+    PlacesMenu(Side),
+    OpenPlace(Side, crate::win::places::Place),
     DriveMenu(Side),
     GotoDrive(Side, char),
     GotoPath(String),
     NetworkDrives,
+    BrowseNetwork(Side),
     MapNetworkDrive,
     DisconnectNetworkDrive,
     /// Saved FTP/SFTP connections (Ctrl+F).
@@ -68,8 +84,8 @@ pub enum Cmd {
     QuickFilterToggle,
     BranchView,
     NewTab,
-    CloseTab,
-    CloseAllTabs,
+    CurrentTab(TabAction),
+    TabAt(Side, u64, TabAction),
     NextTab,
     PrevTab,
     OpenDirInNewTab,
@@ -112,6 +128,7 @@ pub enum Cmd {
     MkDir,
     Delete,
     DeleteNow,
+    RecycleBinMenu(egui::Pos2),
     Pack,
     Unpack,
     TestArchive,
@@ -123,22 +140,30 @@ pub enum Cmd {
     Search,
     CompareContent,
     Checksum,
+    VerifyChecksums,
     Hotlist,
+    HotlistAt { side: Side, at: egui::Pos2 },
     AddToHotlist,
     ConfigureHotlist,
     ClipCopy,
     ClipCut,
     ClipPaste,
-    ContextMenu,
+    ContextMenu { extended: bool },
+    PointerContextMenu { at: egui::Pos2, background: bool, extended: bool },
+    FolderContextMenu { side: Side, dir: std::path::PathBuf, at: egui::Pos2, extended: bool },
     OpenTerminal,
     OpenExplorer,
     OpenDesktop,
     // Command line
     CmdHistory,
+    PrevCommand,
+    NextCommand,
+    ExecuteCommandLine { keep_open: bool },
     CmdAddName,
     CmdAddPath,
     CmdCopyPath,
     FocusCmdLine,
+    FocusPanel,
     // Application
     Options,
     ToggleTheme,
@@ -157,6 +182,8 @@ pub enum Cmd {
     DeleteBarButton(crate::buttonbar::BarKind, usize),
     /// Show or hide a button bar.
     ToggleBar(crate::buttonbar::BarKind),
+    /// Set the left file panel's share of the available width, in percent.
+    SetPanelSplit(u8),
     /// Open main menu number n (0 = Files ... 7 = Help) as a keyboard menu.
     MenuOpen(usize),
 }
@@ -250,6 +277,7 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_FtpNew", 551, FtpNew, "New FTP/SFTP connection"),
             c("cm_FtpDisconnect", 552, FtpDisconnect, "Disconnect from server"),
             c("cm_CRCcreate", 564, Checksum, "Create checksum files"),
+            c("cm_CRCcheck", 565, VerifyChecksums, "Verify checksum files"),
             c("cm_GoToPreviousDir", 570, HistoryBack, "Back"),
             c("cm_GoToNextDir", 571, HistoryForward, "Forward"),
             c("cm_DirectoryHistory", 572, HistoryMenu, "Directory history"),
@@ -271,6 +299,8 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_GoToRoot", 2001, Root, "Go to root directory"),
             c("cm_GoToParent", 2002, Parent, "Go to parent directory"),
             c("cm_GoToDir", 2003, Open, "Open directory or archive"),
+            c("cm_NextCommand", 2005, NextCommand, "Next command line"),
+            c("cm_PrevCommand", 2006, PrevCommand, "Previous command line"),
             c("cm_CutToClipboard", 2007, ClipCut, "Cut files to the clipboard"),
             c("cm_CopyToClipboard", 2008, ClipCopy, "Copy files to the clipboard"),
             c("cm_PasteFromClipboard", 2009, ClipPaste, "Paste files from the clipboard"),
@@ -285,17 +315,22 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_CopyFileDetailsToClip", 2036, CopyDetails, "Copy names with all details to the clipboard"),
             c("cm_OpenDesktop", 2121, OpenDesktop, "Desktop folder"),
             c("cm_MultiRenameFiles", 2400, MultiRename, "Multi-Rename Tool"),
-            c("cm_ContextMenu", 2500, ContextMenu, "Context menu"),
+            c("cm_ContextMenu", 2500, ContextMenu { extended: false }, "Context menu"),
             c("cm_VisButtonBar", 2901, ToggleBar(crate::buttonbar::BarKind::Main), "Show/hide button bar"),
             c("cm_EditNewFile", 2931, EditNew, "Create and edit a new file"),
             c("cm_VisButtonBar2", 2944, ToggleBar(crate::buttonbar::BarKind::Vertical), "Show/hide vertical button bar"),
             c("cm_SwitchDarkMode", 2950, ToggleTheme, "Dark <-> normal"),
             c("cm_OpenNewTab", 3001, NewTab, "New folder tab"),
-            c("cm_OpenDirInNewTab", 3003, OpenDirInNewTab, "Open directory in a new tab"),
+            c("cm_OpenNewTabBg", 3002, CurrentTab(TabAction::Duplicate), "Duplicate this tab"),
+            c("cm_OpenNewTabOther", 3027, CurrentTab(TabAction::CopyToOther), "Copy tab to other panel"),
+            c("cm_OpenDirInNewTab", 3003, OpenDirInNewTab, "Open directory in a background tab"),
             c("cm_SwitchToNextTab", 3005, NextTab, "Next tab"),
             c("cm_SwitchToPreviousTab", 3006, PrevTab, "Previous tab"),
-            c("cm_CloseCurrentTab", 3007, CloseTab, "Close tab"),
-            c("cm_CloseAllTabs", 3008, CloseAllTabs, "Close all tabs"),
+            c("cm_CloseCurrentTab", 3007, CurrentTab(TabAction::Close), "Close this tab"),
+            c("cm_CloseAllTabs", 3008, CurrentTab(TabAction::CloseOthers), "Close other tabs"),
+            c("cm_CloseDuplicateTabs", 3017, CurrentTab(TabAction::CloseDuplicates), "Close duplicate tabs"),
+            c("cm_RenameTab", 3024, CurrentTab(TabAction::Rename), "Rename/Lock tab"),
+            c("cm_ToggleLockCurrentTab", 3010, CurrentTab(TabAction::ToggleLock), "Lock/unlock tab"),
             c("cm_ShowQuickSearch", 2915, ShowQuickSearch, "Show the name search box"),
             c("cm_QuickSearch", 3018, QuickSearchNoFilter, "Name search box, quick filter off"),
             c("cm_QuickFilter", 3019, QuickFilter, "Name search box, quick filter on"),
@@ -345,11 +380,11 @@ pub const MENU_COUNT: usize = 8;
 /// Context needed to resolve keys whose meaning depends on the command line.
 #[derive(Clone, Copy, Debug)]
 pub struct KeyCtx {
-    pub cmdline_empty: bool,
+    pub editing: bool,
     pub brief: bool,
 }
 
-/// Maps a key press to a command (file panel focused, no dialog open).
+/// Resolve main-window shortcuts. Unmapped editing keys stay with TextEdit.
 pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
     use Cmd::*;
     let none = !m.ctrl && !m.alt && !m.shift;
@@ -358,7 +393,18 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
     let ctrl_shift = m.ctrl && m.shift && !m.alt;
     let alt = m.alt && !m.ctrl && !m.shift;
     let alt_shift = m.alt && m.shift && !m.ctrl;
-    let empty = kc.cmdline_empty;
+    if kc.editing && !m.alt {
+        match key {
+            Key::ArrowUp | Key::ArrowDown if ctrl => return Some(CmdHistory),
+            Key::ArrowUp if shift => return Some(PrevCommand),
+            Key::ArrowDown if shift => return Some(NextCommand),
+            Key::Enter if none || shift => return Some(ExecuteCommandLine { keep_open: shift }),
+            Key::Tab | Key::ArrowUp | Key::ArrowDown if none => return Some(FocusPanel),
+            Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::ArrowLeft | Key::ArrowRight
+            | Key::Backspace | Key::Delete | Key::Insert | Key::Space | Key::A | Key::W | Key::T => return None,
+            _ => {}
+        }
+    }
     Some(match key {
         Key::ArrowUp if none => Up,
         Key::ArrowDown if none => Down,
@@ -366,23 +412,23 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::ArrowDown if shift => SelectDown,
         Key::PageUp if none => PageUp,
         Key::PageDown if none => PageDown,
-        Key::Home if none && empty => Home,
-        Key::End if none && empty => End,
-        Key::ArrowLeft if none && empty && kc.brief => Left,
-        Key::ArrowRight if none && empty && kc.brief => Right,
-        Key::ArrowRight if none && empty => FocusCmdLine,
+        Key::Home if none => Home,
+        Key::End if none => End,
+        Key::ArrowLeft if none && kc.brief => Left,
+        Key::ArrowRight if none && kc.brief => Right,
+        Key::ArrowLeft | Key::ArrowRight if none || shift => FocusCmdLine,
         Key::Tab if none => SwitchPanel,
         Key::Tab if shift => ToggleTreeFocus,
         Key::F8 if ctrl_shift => SwitchSeparateTree,
         Key::Tab if ctrl => NextTab,
         Key::Tab if ctrl_shift => PrevTab,
-        Key::Enter if none && empty => Open,
-        Key::Enter if shift && empty => OpenShell,
+        Key::Enter if none => Open,
+        Key::Enter if shift => OpenShell,
         Key::Enter if ctrl => CmdAddName,
         Key::Enter if ctrl_shift => CmdAddPath,
         Key::Enter if alt => Properties,
         Key::Enter if alt_shift => AllDirSizes,
-        Key::Backspace if none && empty => Parent,
+        Key::Backspace if none => Parent,
         Key::PageUp if ctrl => Parent,
         Key::PageDown if ctrl => Open,
         Key::Backslash if ctrl => Root,
@@ -392,11 +438,13 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::ArrowDown if ctrl => CmdHistory,
         Key::ArrowLeft if alt => HistoryBack,
         Key::ArrowRight if alt => HistoryForward,
+        Key::BrowserBack if none => HistoryBack,
+        Key::BrowserForward if none => HistoryForward,
         Key::ArrowDown if alt => HistoryMenu,
         Key::Insert if none => Select,
-        Key::Space if none && empty => SelectSpace,
-        Key::Delete if none && empty => Delete,
-        Key::Delete if shift && empty => DeleteNow,
+        Key::Space if none => SelectSpace,
+        Key::Delete if none => Delete,
+        Key::Delete if shift => DeleteNow,
         Key::F1 if none => KeyboardHelp,
         Key::F2 if none => Reread,
         Key::F3 if none => View,
@@ -410,7 +458,8 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F5 if shift => CopySame,
         Key::F6 if shift => Rename,
         Key::F8 if shift => DeleteNow,
-        Key::F10 if shift => ContextMenu,
+        Key::Menu if none || shift => ContextMenu { extended: shift },
+        Key::F10 if shift => ContextMenu { extended: true },
         Key::F1 if alt => DriveMenu(Side::Left),
         Key::F2 if alt => DriveMenu(Side::Right),
         Key::F5 if alt => Pack,
@@ -419,7 +468,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F7 if alt => Search,
         Key::F8 if alt => CmdHistory,
         Key::F10 if alt => CdTree,
-        Key::F9 | Key::F10 if none => MenuOpen(0),
+        Key::F9 if none => MenuOpen(0),
         Key::F1 if ctrl => Brief,
         Key::F2 if ctrl => Full,
         Key::F1 if ctrl_shift => Thumbnails,
@@ -432,8 +481,10 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F11 if ctrl => ShowPrograms,
         Key::F12 if ctrl => ShowCustom,
         Key::A if ctrl => SelectAll,
+        Key::A if ctrl_shift => CurrentTab(TabAction::List),
         Key::B if ctrl => BranchView,
         Key::D if ctrl => Hotlist,
+        Key::E if ctrl => PrevCommand,
         Key::F if ctrl => FtpConnect,
         Key::F if ctrl_shift => FtpDisconnect,
         Key::N if ctrl => FtpNew,
@@ -446,9 +497,10 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::S if ctrl => QuickFilter,
         Key::S if ctrl_shift => QuickFilterLast,
         Key::T if ctrl => NewTab,
+        Key::T if ctrl_shift => CurrentTab(TabAction::Duplicate),
         Key::U if ctrl => Exchange,
-        Key::W if ctrl => CloseTab,
-        Key::W if ctrl_shift => CloseAllTabs,
+        Key::W if ctrl => CurrentTab(TabAction::Close),
+        Key::W if ctrl_shift => CurrentTab(TabAction::CloseOthers),
         _ => return None,
     })
 }
@@ -481,7 +533,8 @@ pub fn main_menu() -> Vec<(&'static str, Vec<MenuItem>)> {
                 item("Calculate Occupied Space...", "Ctrl+L", OccupiedSpace),
                 item("Multi-Rename Tool...", "Ctrl+M", MultiRename),
                 SEP,
-                item("Create Checksum File(s) (SHA-256)...", "", Checksum),
+                item("Create Checksum File(s)...", "", Checksum),
+                item("Verify Checksums (from checksum files)", "", VerifyChecksums),
                 SEP,
                 item("Quit", "Alt+F4", Exit),
             ],
@@ -607,9 +660,16 @@ pub fn shortcut_of(cmd: &Cmd) -> Option<&'static str> {
         Rename => "Shift+F6",
         CopySame => "Shift+F5",
         EditNew => "Shift+F4",
-        ContextMenu => "Shift+F10",
+        ContextMenu { extended: false } => "Menu",
+        ContextMenu { extended: true } => "Shift+Menu / Shift+F10",
         NewTab => "Ctrl+T",
-        CloseTab => "Ctrl+W",
+        CurrentTab(action) | TabAt(_, _, action) => return match action {
+            TabAction::Duplicate => Some("Ctrl+Shift+T"),
+            TabAction::Close => Some("Ctrl+W"),
+            TabAction::CloseOthers => Some("Ctrl+Shift+W"),
+            TabAction::List => Some("Ctrl+Shift+A"),
+            _ => None,
+        },
         _ => "",
     };
     if !fkey.is_empty() {
@@ -630,14 +690,16 @@ pub fn help_menu() -> Vec<MenuItem> {
 
 /// Text for the F1 keyboard reference dialog.
 pub const KEYBOARD_HELP: &[(&str, &str)] = &[
-    ("F9 / F10, Alt+F/M/C/N/W/O/S/H", "Open the main menu (arrows to navigate)"),
+    ("Alt / F10", "Focus the main menu (arrow keys to navigate)"),
+    ("F9, Alt+F/M/C/N/W/O/S/H", "Open a main menu"),
     ("F2 / Ctrl+R", "Reread source window"),
     ("F3", "View file (Lister)"),
     ("F4", "Edit file"),
     ("F5 / Shift+F5", "Copy / copy in same directory"),
     ("F6 / Shift+F6", "Move or rename / rename in place"),
     ("F7", "Create directory"),
-    ("F8, Del", "Delete (recycle bin); Shift: delete permanently"),
+    ("F8 / Del", "Delete (hold Shift when confirming to bypass the recycle bin)"),
+    ("Shift+F8 / Shift+Del", "Delete permanently"),
     ("Alt+F1 / Alt+F2", "Change left / right drive"),
     ("Alt+F5 / Alt+F9", "Pack / unpack"),
     ("Alt+F7", "Find files"),
@@ -646,11 +708,12 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Alt+Left / Right / Down", "Directory history back / forward / list"),
     ("Shift+F2", "Compare directories"),
     ("Shift+F4", "Create new text file and edit"),
-    ("Shift+F10", "Context menu"),
-    ("Tab", "Switch between panels"),
+    ("Menu", "Context menu for the focused list or text field"),
+    ("Shift+Menu / Shift+F10", "Extended file menu or text editing menu"),
+    ("Tab", "Return from the command line or switch panels"),
     ("Shift+Tab", "Switch between the file list and its separate tree"),
     ("Ctrl+Shift+F8", "Separate tree: one, two, none"),
-    ("In a separate tree", "Arrows move and open/close, Enter or a click opens the folder in the panel, Num +/- open/close, letters search, F5/F6/F8/Shift+F6/F7, Alt+Enter, Shift+F10, Ctrl+C/X/V act on the folder"),
+    ("In a separate tree", "Arrows move and open/close, Enter or a click opens the folder in the panel, Num +/- open/close, letters search, F5/F6/F8/Shift+F6/F7, Alt+Enter, Menu, Shift+Menu/Shift+F10, Ctrl+C/X/V act on the folder"),
     ("Insert / Space", "Select file (Space also counts directory size)"),
     ("Num + / Num - / Num *", "Select group / unselect group / invert"),
     ("Ctrl+Num + / Ctrl+Num -", "Select all / unselect all"),
@@ -666,7 +729,7 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+F10 / F11 / F12", "All files / programs / custom filter"),
     ("Ctrl+A", "Select all"),
     ("Ctrl+B", "Branch view (all files in subdirectories)"),
-    ("Ctrl+C / X / V", "Copy / cut / paste files via clipboard"),
+    ("Ctrl+C / X / V", "Copy / cut / paste files or selected text"),
     ("Ctrl+D", "Directory hotlist"),
     ("Ctrl+F", "Connect to an FTP/FTPS/SFTP server (saved connections)"),
     ("Ctrl+N", "New FTP/FTPS/SFTP connection (host name or URL)"),
@@ -678,15 +741,23 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+Q", "Quick view panel"),
     ("Ctrl+S", "Quick search with filter (Ctrl+S in the box: filter on/off)"),
     ("Ctrl+Shift+S", "Quick search with the last filter"),
-    ("Ctrl+T / Ctrl+W", "New tab / close tab"),
+    ("Ctrl+T / Ctrl+W", "Panel: new / close tab. Command line: delete next / previous word"),
     ("Ctrl+Tab", "Next tab"),
+    ("Ctrl+Shift+T", "Duplicate the current tab in the background"),
+    ("Ctrl+Shift+W", "Close other unlocked tabs in this panel"),
+    ("Ctrl+Shift+A", "Show all tabs in this panel"),
     ("Ctrl+U", "Exchange panels"),
-    ("Ctrl+Up", "Open directory under cursor in new tab"),
-    ("Ctrl+Enter", "Copy file name to command line"),
+    ("Ctrl+Up", "Panel: open the folder under the cursor (or current folder for a file) in a background tab. Command line: open history"),
+    ("Ctrl+Enter / Ctrl+Shift+Enter", "Append file name / full path to command line"),
     ("Alt+Enter", "Properties"),
     ("Alt+Shift+Enter", "Calculate size of all directories"),
     ("Ctrl+Alt+Letters", "Quick search (configurable)"),
-    ("Enter (command line)", "Run command; cd/md/rd handled internally"),
+    ("Shift+Left / Right", "Focus the command line from any file view"),
+    ("Command line", "Up / Down returns to the list without moving the cursor. Esc also clears the draft. Num +, -, *, / type symbols."),
+    ("Shift+Up / Down", "Recall older / newer commands and select the entire text without opening history"),
+    ("Ctrl+E", "Recall the previous command"),
+    ("Ctrl+Up / Down in history", "Preview the selected command with all text selected. Enter accepts it. Esc restores the draft."),
+    ("Enter (command line)", "Run command (cd/md/rd handled internally)"),
     ("Click on the path line", "A folder: go there; elsewhere: type or paste a path (Enter)"),
     ("Right mouse button", "Select / unselect; drag to select several; hold for the context menu"),
     ("Shift+right click", "Select everything from the last clicked file"),
@@ -697,7 +768,7 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
 mod tests {
     use super::*;
 
-    const CTX: KeyCtx = KeyCtx { cmdline_empty: true, brief: false };
+    const CTX: KeyCtx = KeyCtx { editing: false, brief: false };
 
     #[test]
     fn function_keys() {
@@ -722,13 +793,16 @@ mod tests {
 
     #[test]
     fn command_line_dependent_keys() {
-        let typing = KeyCtx { cmdline_empty: false, brief: false };
+        let typing = KeyCtx { editing: true, brief: false };
         assert_eq!(map_key(Key::Enter, Modifiers::NONE, CTX), Some(Cmd::Open));
-        assert_eq!(map_key(Key::Enter, Modifiers::NONE, typing), None);
+        assert_eq!(map_key(Key::Enter, Modifiers::NONE, typing), Some(Cmd::ExecuteCommandLine { keep_open: false }));
         assert_eq!(map_key(Key::Backspace, Modifiers::NONE, typing), None);
         assert_eq!(map_key(Key::Space, Modifiers::NONE, typing), None);
-        assert_eq!(map_key(Key::ArrowUp, Modifiers::NONE, typing), Some(Cmd::Up));
-        let brief = KeyCtx { cmdline_empty: true, brief: true };
+        for (key, movement) in [(Key::ArrowUp, Cmd::Up), (Key::ArrowDown, Cmd::Down)] {
+            assert_eq!(map_key(key, Modifiers::NONE, typing), Some(Cmd::FocusPanel));
+            assert_eq!(map_key(key, Modifiers::NONE, CTX), Some(movement));
+        }
+        let brief = KeyCtx { editing: false, brief: true };
         assert_eq!(map_key(Key::ArrowRight, Modifiers::NONE, brief), Some(Cmd::Right));
     }
 
