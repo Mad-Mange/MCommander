@@ -3362,6 +3362,54 @@ mod tests {
     }
 
     #[test]
+    fn options_scroll_in_a_short_window_and_expand_after_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let short = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 420.0));
+        let tall = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 900.0));
+        let render = |app: &mut App, screen, events| {
+            let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.75);
+            render_frame(app, &ctx, input)
+        };
+        let label_rect = |frame: &egui::FullOutput, screen, label| {
+            painted_text(frame, screen)
+                .find(|(text, clip)| text.galley.text() == label && clip.contains(text.pos + text.galley.size() * 0.5))
+                .map(|(text, clip)| (text.pos + text.galley.size() * 0.5, clip))
+        };
+
+        app.exec(&ctx, Cmd::Options);
+        render(&mut app, short, vec![]);
+        let frame = render(&mut app, short, vec![]);
+        let (title, _) = label_rect(&frame, short, "Options").expect("The title must fit in the window");
+        let (display, _) = label_rect(&frame, short, "Display").expect("The first settings group must fit");
+        assert!(display.y - title.y > 18.0, "The title must stay above the settings");
+        let (theme, fields_clip) = label_rect(&frame, short, "Theme").unwrap();
+        let (ok, _) = label_rect(&frame, short, "OK").unwrap();
+        assert!(ok.y - fields_clip.bottom() < 36.0, "The buttons must follow the scroll area");
+        assert!(label_rect(&frame, short, "Cancel").is_some());
+        assert!(label_rect(&frame, short, "Command prompt").is_none());
+
+        render(&mut app, short, vec![
+            egui::Event::PointerMoved(theme),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -2500.0), phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let frame = render(&mut app, short, vec![]);
+        assert!(label_rect(&frame, short, "Command prompt").is_some());
+        assert!(label_rect(&frame, short, "OK").unwrap().0.distance(ok) < 4.0);
+
+        render(&mut app, tall, vec![]);
+        let frame = render(&mut app, tall, vec![]);
+        assert!(label_rect(&frame, tall, "Theme").is_some());
+        let (prompt, _) = label_rect(&frame, tall, "Command prompt").unwrap();
+        let (ok, _) = label_rect(&frame, tall, "OK").unwrap();
+        assert!(ok.y - prompt.y < 75.0, "The buttons must follow the settings without a large gap");
+    }
+
+    #[test]
     fn command_line_cd_opens_a_unc_computer_in_the_active_panel() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _ctx) = test_app(dir.path(), ViewMode::Brief);

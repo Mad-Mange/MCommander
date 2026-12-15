@@ -156,10 +156,14 @@ impl Dialog {
     }
 }
 
+fn modal_frame(ctx: &Context) -> egui::Frame {
+    egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin::same(14))
+}
+
 /// Shows a modal with a title; returns the inner value and whether Escape
 /// was pressed.
 pub(crate) fn modal<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, width: f32, add: impl FnOnce(&mut Ui) -> R) -> (R, bool) {
-    let frame = egui::Frame::window(&ctx.global_style()).fill(pal.face).inner_margin(egui::Margin::same(14));
+    let frame = modal_frame(ctx).fill(pal.face);
     let modal = egui::Modal::new(egui::Id::unique(id)).frame(frame);
     if !egui::Popup::is_any_open(ctx)
         && let Some(focused) = ctx.memory(|m| m.focused())
@@ -177,8 +181,11 @@ pub(crate) fn modal<R>(ctx: &Context, id: &str, title: &str, pal: &Palette, widt
     (resp.inner, esc)
 }
 
+const ACTION_HEIGHT: f32 = 24.0;
+const ACTION_TOP_SPACE: f32 = 10.0;
+
 pub(crate) fn action_button<'a>(ui: &Ui, label: &'a str, width: f32, default: bool) -> egui::Button<'a> {
-    let button = egui::Button::new(label).min_size(egui::vec2(width, 24.0));
+    let button = egui::Button::new(label).min_size(egui::vec2(width, ACTION_HEIGHT));
     if default {
         button.stroke(egui::Stroke::new(1.5, ui.visuals().widgets.active.bg_stroke.color))
     } else {
@@ -225,7 +232,7 @@ fn button_choices(ui: &mut Ui, labels: &[&str], width: f32, default: Option<usiz
 }
 
 fn clicked_button(ui: &mut Ui, labels: &[&str], default: Option<usize>) -> Option<(usize, egui::Response)> {
-    ui.add_space(10.0);
+    ui.add_space(ACTION_TOP_SPACE);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| button_choices(ui, labels, 84.0, default)).inner
 }
 
@@ -1047,13 +1054,30 @@ fn apply_attributes(st: &AttrState) -> Result<usize, String> {
 }
 
 fn options_ui(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) -> Option<usize> {
-    let max_height = (ui.ctx().content_rect().height() - 112.0).max(64.0);
-    egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
-        options_fields(ui, cfg, font_error);
-        ui.add_space(4.0);
-        ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
+    let frame_height = modal_frame(ui.ctx()).total_margin().sum().y;
+    let window_clearance = 12.0;
+    let footer_height = ACTION_TOP_SPACE + ACTION_HEIGHT + ui.spacing().item_spacing.y;
+    let remaining = ui.available_rect_before_wrap();
+    let title_height = remaining.top() - ui.min_rect().top();
+    // The modal Area starts with its previous size, which may be stale after a resize.
+    let fields_height = (ui.ctx().content_rect().height()
+        - frame_height - window_clearance - title_height - footer_height).max(0.0);
+    let fields = egui::Rect::from_min_size(remaining.min, egui::vec2(remaining.width(), fields_height));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(fields), |ui| {
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.bar_width = 8.0;
+        scroll.foreground_color = true;
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                options_fields(ui, cfg, font_error);
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("Settings file: {}", cfg.file.display())).weak().small());
+            });
     });
-    buttons(ui, &["OK", "Cancel"], Some(0))
+    let footer = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(remaining.width(), footer_height));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| buttons(ui, &["OK", "Cancel"], Some(0))).inner
 }
 
 fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>) {
