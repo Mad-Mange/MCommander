@@ -572,12 +572,29 @@ pub fn resolve_input_path(base: &Path, input: &str) -> PathBuf {
     clean_path(&p)
 }
 
-/// Cleans up a path pasted into the path line: drops the quotes of
-/// Explorer's "Copy as path" and a trailing file mask such as `*.*`.
-pub fn strip_path_mask(input: &str) -> &str {
-    let s = input.trim().trim_matches('"').trim();
+/// A wildcard in the last component is a file filter. An empty path
+/// means the current tab, including virtual folders and search results.
+pub fn split_path_mask(input: &str) -> (&str, Option<&str>) {
+    let s = input.trim();
+    let s = s.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(s).trim();
     let last = s.rfind(['\\', '/']).map_or(0, |i| i + 1);
-    if s[last..].contains(['*', '?']) { &s[..last] } else { s }
+    let tail = s[last..].trim();
+    if tail.contains(['*', '?', '|']) {
+        (&s[..last], Some(tail))
+    } else {
+        (s, None)
+    }
+}
+
+/// Only a standalone first component is shorthand for the Windows profile.
+pub fn profile_path(input: &str) -> Option<Result<PathBuf, &'static str>> {
+    let tail = input.trim().trim_matches('"').strip_prefix('~')?;
+    if !tail.is_empty() && !tail.starts_with(['\\', '/']) {
+        return None;
+    }
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|p| p.is_absolute());
+    Some(home.map(|p| resolve_input_path(&p, tail.trim_start_matches(['\\', '/'])))
+        .ok_or("Could not locate the Windows user profile."))
 }
 
 /// Splits a path that leads into an archive (`d:\x\a.zip\sub`) into the
@@ -731,10 +748,20 @@ mod tests {
 
     #[test]
     fn pasted_paths() {
-        assert_eq!(strip_path_mask(r#"  "c:\Users\me\Downloads"  "#), r"c:\Users\me\Downloads");
-        assert_eq!(strip_path_mask(r"c:\Users\me\Downloads\*.*"), r"c:\Users\me\Downloads\");
-        assert_eq!(strip_path_mask(r"d:\src\*.rs"), r"d:\src\");
-        assert_eq!(strip_path_mask("sftp://me@nas/home/me/"), "sftp://me@nas/home/me/");
+        assert_eq!(split_path_mask(r#"  "c:\Users\me\Downloads"  "#), (r"c:\Users\me\Downloads", None));
+        assert_eq!(split_path_mask(r"c:\Users\me\Downloads\*.*"), (r"c:\Users\me\Downloads\", Some("*.*")));
+        assert_eq!(split_path_mask(r#""d:\my src\*.rs""#), (r"d:\my src\", Some("*.rs")));
+        assert_eq!(split_path_mask("?a.*"), ("", Some("?a.*")));
+        assert_eq!(split_path_mask(r"..\*.txt;*.md | old*"), (r"..\", Some("*.txt;*.md | old*")));
+        assert_eq!(split_path_mask(r"\\server\share\*.exe"), (r"\\server\share\", Some("*.exe")));
+        assert_eq!(split_path_mask(r"\\?\D:\src\file.txt"), (r"\\?\D:\src\file.txt", None));
+        assert_eq!(split_path_mask("sftp://me@nas/home/me/"), ("sftp://me@nas/home/me/", None));
+        assert_eq!(split_path_mask("sftp://me@nas/home/me/*.rs"), ("sftp://me@nas/home/me/", Some("*.rs")));
+        assert!(profile_path("~file.txt").is_none());
+        assert!(profile_path(r".\~").is_none());
+        let home = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert_eq!(profile_path(r"~\Документы").unwrap().unwrap(), home.join("Документы"));
+        assert_eq!(profile_path("~/src/..").unwrap().unwrap(), home);
 
         let dir = tempfile::tempdir().unwrap();
         let zip = dir.path().join("a.zip");

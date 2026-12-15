@@ -602,12 +602,10 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let active = app.active == side;
     ui.painter().rect_filled(rect, 0.0, if active { pal.header_active } else { pal.header_inactive });
     let tab = app.tab(side);
-    let filter = match &tab.filter {
-        FileFilter::All => "*.*".to_string(),
+    let mut suffix = match &tab.filter {
         FileFilter::Programs => "*.exe *.com *.bat *.cmd ...".to_string(),
-        FileFilter::Custom(m) => m.clone(),
+        filter => filter.mask().to_owned(),
     };
-    let mut suffix = filter;
     if tab.branch {
         suffix.push_str("  [branch view]");
     }
@@ -658,11 +656,15 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     let hover = resp.hover_pos();
     let mut target = None;
     let mut x = text_rect.left();
-    for (shown, jump) in parts {
+    let suffix_index = parts.len() - 1;
+    let mut edit_mask = false;
+    for (index, (shown, jump)) in parts.into_iter().enumerate() {
         let galley = painter.layout_no_wrap(shown, fnt.clone(), pal.header_text);
         let w = galley.size().x;
-        if let (Some(t), Some(p)) = (jump.filter(|t| *t != disp), hover) {
-            if p.x >= x && p.x < x + w {
+        if hover.is_some_and(|p| p.x >= x && p.x < x + w) {
+            if index == suffix_index {
+                edit_mask = true;
+            } else if let Some(t) = jump.filter(|t| *t != disp) {
                 painter.hline(x..=(x + w - 4.0), rect.bottom() - 2.0, Stroke::new(1.0, pal.header_text));
                 target = Some(t);
             }
@@ -685,7 +687,11 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
             Some(t) => app.pending.push(Cmd::GotoPath(t)),
             None => {
                 app.quick = None;
-                app.path_edit = Some(PathEdit { side, text: disp, init: true });
+                let mut text = disp;
+                if edit_mask {
+                    text.push_str(app.tab(side).filter.mask());
+                }
+                app.path_edit = Some(PathEdit { side, text, edit_mask, init: true });
             }
         }
     }
@@ -734,7 +740,12 @@ fn path_edit_field(app: &mut App, ui: &mut Ui, text_rect: Rect, side: Side) {
     let Some(pe) = app.path_edit.as_mut() else { return };
     if !blocked {
         // Requested on two frames: egui refuses focus on the frame a dialog closes.
-        crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut pe.init), 0, pe.text.chars().count());
+        let from = if pe.edit_mask {
+            pe.text.rfind(['\\', '/']).map_or(0, |i| pe.text[..=i].chars().count())
+        } else {
+            0
+        };
+        crate::dialogs::focus_select_modal(ui, id, std::mem::take(&mut pe.init), from, pe.text.chars().count());
     }
     let edit = egui::TextEdit::singleline(&mut pe.text).font(fnt.clone()).margin(egui::Margin::symmetric(3, 0));
     let resp = ui.put(edit_rect, crate::text_edit::custom(edit).id(id).menu_enabled(!blocked));
@@ -748,7 +759,13 @@ fn path_edit_field(app: &mut App, ui: &mut Ui, text_rect: Rect, side: Side) {
     let enter = lost && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
     if enter || ok.clicked() {
         let text = pe.text.clone();
-        if app.goto_typed_path(side, &text) {
+        let suffix = if pe.edit_mask { text.strip_prefix(&app.tab(side).loc.display()) } else { None };
+        let input = match suffix {
+            Some("") => "*.*",
+            Some(s) if s == "~" || s.starts_with("~\\") || s.starts_with("~/") => s,
+            _ => &text,
+        };
+        if app.goto_typed_path(side, input) {
             app.path_edit = None;
         } else if let Some(pe) = app.path_edit.as_mut() {
             pe.init = true;
@@ -3066,11 +3083,11 @@ mod tests {
             draw_frame(app, &ctx, vec![])
         };
         for (dir, code) in [(path.as_path(), 3), (std::path::Path::new(r"\\server\share\dir"), 5)] {
-            fail(&mut app, dir, code, ListingTarget::Navigate);
+            fail(&mut app, dir, code, ListingTarget::Navigate(None));
             assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
             app.dialog = None;
         }
-        let frame = fail(&mut app, &path, 5, ListingTarget::Navigate);
+        let frame = fail(&mut app, &path, 5, ListingTarget::Navigate(None));
         if !crate::win::admin_listing::can_retry(&path) {
             assert!(matches!(app.dialog, Some(Dialog::Message { error: true, .. })));
             return;
@@ -3080,7 +3097,7 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(app.atab().loc, before);
 
-        for target in [ListingTarget::Navigate, ListingTarget::NewTab { activate: true }] {
+        for target in [ListingTarget::Navigate(None), ListingTarget::NewTab { activate: true, filter: None }] {
             fail(&mut app, &path, 5, target);
             let Some(Dialog::AdminFolder { retry, result: None }) = app.dialog.take() else { panic!("Expected folder retry") };
             app.finish_folder_retry(&retry, Ok(None));
@@ -3090,11 +3107,12 @@ mod tests {
             assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
             assert_eq!(app.atab().loc, before);
         }
-        fail(&mut app, &path, 5, ListingTarget::NewTab { activate: true });
+        fail(&mut app, &path, 5, ListingTarget::NewTab { activate: true, filter: Some(FileFilter::from_mask("*.txt")) });
         let Some(Dialog::AdminFolder { retry, .. }) = app.dialog.take() else { panic!("Expected folder retry") };
         let entries = crate::vfs::list_fs(&path, app.list_opts()).unwrap();
         app.finish_folder_retry(&retry, Ok(Some(entries)));
         assert_eq!(app.atab().loc, Location::fs(&path));
+        assert_eq!(app.atab().filter.mask(), "*.txt");
         assert_eq!(app.atab().cursor_entry().unwrap().name, "файл.txt");
         assert_eq!(app.panels[app.active.index()].tabs[0].loc, before);
     }
@@ -3595,6 +3613,96 @@ mod tests {
     }
 
     #[test]
+    fn path_header_selects_the_mask_and_filters_only_the_clicked_panel() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Мои файлы");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        for file in ["ba.txt", "a.txt", "test.exe"] {
+            std::fs::write(root.join(file), b"").unwrap();
+        }
+        let (mut app, ctx) = test_app(&root, ViewMode::Brief);
+        let click_mask = |app: &mut App, label: &str| {
+            let frame = draw_frame(app, &ctx, vec![]);
+            let pos = dialog_label(&frame, label);
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, pointer_button(pos, pressed, Modifiers::NONE));
+            }
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![]);
+            let id = egui::Id::unique(("path-edit", app.active.index()));
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            let field = &app.path_edit.as_ref().unwrap().text;
+            assert_eq!(field, &format!("{}{label}", app.atab().loc.display()));
+            assert_eq!(state.cursor.char_range().unwrap().slice_str(field), label);
+        };
+        draw_frame(&mut app, &ctx, vec![]);
+        click_mask(&mut app, "*.*");
+        let side = app.active;
+        draw_frame(&mut app, &ctx, vec![Event::Text("?a.*".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert!(app.path_edit.is_none());
+        assert_eq!(app.atab().filter, FileFilter::Custom("?a.*".into()));
+        assert!(app.atab().index_of("src").is_some() && app.atab().entries[0].is_parent);
+        assert!(app.atab().index_of("ba.txt").is_some() && app.atab().index_of("a.txt").is_none());
+        assert!(app.tab(side.other()).index_of("a.txt").is_some());
+        click_mask(&mut app, "?a.*");
+        draw_frame(&mut app, &ctx, dialog_key(Key::Backspace));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().filter, FileFilter::All);
+        assert!(app.atab().index_of("test.exe").is_some());
+    }
+
+    #[test]
+    fn path_header_accepts_masks_relative_paths_and_the_user_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Моя папка");
+        std::fs::create_dir(&sub).unwrap();
+        for file in ["app.EXE", "other.txt", "skip.txt"] {
+            std::fs::write(sub.join(file), b"").unwrap();
+        }
+        let (mut app, _ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = app.active;
+        assert!(app.goto_typed_path(side, r".\Моя папка\*.exe"));
+        assert_eq!(app.atab().loc, Location::fs(&sub));
+        assert!(app.atab().index_of("app.EXE").is_some() && app.atab().index_of("other.txt").is_none());
+        let history = app.atab().history.clone();
+        assert!(app.goto_typed_path(side, "*.txt;*.exe | skip*"));
+        assert_eq!(app.atab().history, history);
+        assert!(app.atab().index_of("other.txt").is_some() && app.atab().index_of("skip.txt").is_none());
+        assert!(!app.goto_typed_path(side, r"missing\*.rs"));
+        assert_eq!(app.atab().loc, Location::fs(&sub));
+        assert_eq!(app.atab().filter.mask(), "*.txt;*.exe | skip*");
+        app.dialog = None;
+        assert!(app.goto_typed_path(side, "*"));
+        assert_eq!(app.atab().filter, FileFilter::All);
+        assert!(app.goto_typed_path(side, "."));
+        assert_eq!(app.atab().loc, Location::fs(&sub));
+        assert!(app.goto_typed_path(side, ".."));
+        assert_eq!(app.atab().loc, Location::fs(dir.path()));
+        assert!(app.goto_typed_path(side, "~"));
+        assert_eq!(app.atab().loc, Location::fs(std::env::var_os("USERPROFILE").unwrap()));
+        assert!(app.goto_typed_path(side, r"~\*.md"));
+        assert_eq!(app.atab().filter.mask(), "*.md");
+    }
+
+    #[test]
+    fn path_header_applies_the_mask_to_the_new_tab_when_the_source_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("release")).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = app.active;
+        app.atab_mut().locked_name = Some("locked".into());
+        assert!(app.goto_typed_path(side, "*.txt"));
+        assert!(app.goto_typed_path(side, r"release\*.exe"));
+        assert_eq!(app.panels[side.index()].tabs[0].filter.mask(), "*.txt");
+        assert_eq!(app.atab().filter.mask(), "*.exe");
+        app.exec(&ctx, Cmd::ShowAll);
+        assert_eq!(app.atab().filter, FileFilter::All);
+    }
+
+    #[test]
     fn path_menu_escape_restores_the_selected_path_without_navigation() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
@@ -3603,7 +3711,7 @@ mod tests {
         let id = egui::Id::unique(("path-edit", side.index()));
         let original = app.atab().loc.clone();
         let path = "другой путь";
-        app.path_edit = Some(PathEdit { side, text: path.into(), init: true });
+        app.path_edit = Some(PathEdit { side, text: path.into(), edit_mask: false, init: true });
         for events in [vec![], vec![], dialog_key(Key::Menu), vec![]] {
             draw_frame(&mut app, &ctx, events);
         }
@@ -3986,7 +4094,7 @@ mod tests {
             let active_id = app.atab().id;
             app.bg_tx.send(BgMsg::Listed {
                 tab_id, generation, loc: loc.clone(), listing: Ok((Vec::new(), None)),
-                focus: None, target: ListingTarget::NewTab { activate: false }, opts: app.list_opts(),
+                focus: None, target: ListingTarget::NewTab { activate: false, filter: None }, opts: app.list_opts(),
             }).unwrap();
             draw_frame(&mut app, &ctx, vec![]);
             assert_eq!(app.atab().id, active_id);

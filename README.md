@@ -110,6 +110,8 @@ Typing goes to the command line at the bottom (`cd`, `md`, `rd` and drive change
 
 Use <kbd>Shift</kbd>+<kbd>Right</kbd> to focus the command line in any file view. <kbd>Up</kbd> or <kbd>Down</kbd> returns to the file list and preserves the draft.
 
+Click beside the path in a panel header and press **Enter** after typing a path or a mask. Use `~` for your Windows profile, `~\Downloads` for a subfolder, or `..\release\*.exe` to navigate and filter in one step. Click the mask itself to replace just that part. A mask such as `?a.*` or `*.txt;*.md | draft*` filters files in the current tab and keeps folders visible. Use `*.*` or **Ctrl+F10** to show all files again.
+
 Right-click a folder tab to duplicate, rename, lock, copy or close it. Use <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> to duplicate a tab in the background or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> to list all tabs in the current panel. Closing other tabs or duplicates keeps locked tabs open.
 
 ## Settings

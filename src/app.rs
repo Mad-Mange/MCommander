@@ -49,6 +49,8 @@ pub struct InlineRename {
 pub struct PathEdit {
     pub side: Side,
     pub text: String,
+    /// Clicks on the mask select just that suffix in the full path.
+    pub edit_mask: bool,
     /// Focus the field and select its text on the next frame.
     pub init: bool,
 }
@@ -132,10 +134,10 @@ pub struct DriveExtra {
     pub space: Option<(u64, u64)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum ListingTarget {
-    Navigate,
-    NewTab { activate: bool },
+    Navigate(Option<FileFilter>),
+    NewTab { activate: bool, filter: Option<FileFilter> },
     History(usize),
     Refresh,
     Reread,
@@ -400,7 +402,7 @@ impl App {
                 let loc = app.panels[side.index()].tabs[i].loc.clone();
                 if app.is_slow(&loc) {
                     // Network or removable drive: don't block startup.
-                    app.spawn_listing(side, i, loc, None, ListingTarget::Navigate);
+                    app.spawn_listing(side, i, loc, None, ListingTarget::Navigate(None));
                     continue;
                 }
                 let tab = &mut app.panels[side.index()].tabs[i];
@@ -586,9 +588,9 @@ impl App {
                     tab.set_cursor(i);
                 }
                 error.filter(|_| target == ListingTarget::Reread)
-            } else if let ListingTarget::NewTab { activate } = target {
+            } else if let ListingTarget::NewTab { activate, ref filter } = target {
                 let mut new_tab = Tab::new(loc.clone(), tab.sort, tab.view);
-                match new_tab.finish_go(loc, listing, focus.as_deref()) {
+                match new_tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()) {
                     Ok(()) => {
                         panel.insert_tab_after(index, new_tab, activate);
                         None
@@ -596,10 +598,10 @@ impl App {
                     Err(e) => Some(e),
                 }
             } else {
-                let result = if let ListingTarget::History(pos) = target {
-                    tab.finish_history(pos, loc, listing, focus.as_deref())
-                } else {
-                    tab.finish_go(loc, listing, focus.as_deref())
+                let result = match &target {
+                    ListingTarget::History(pos) => tab.finish_history(*pos, loc, listing, focus.as_deref()),
+                    ListingTarget::Navigate(filter) => tab.finish_go(loc, listing, focus.as_deref(), filter.as_ref()),
+                    _ => unreachable!(),
                 };
                 match result {
                     Ok(()) => None,
@@ -654,35 +656,38 @@ impl App {
         };
         let loc = Location::Fs(retry.path.clone());
         tab.loading = Some(loc.clone());
-        self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target, self.list_opts());
+        self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target.clone(), self.list_opts());
     }
 
-    fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>, activate: bool) {
+    fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>, activate: bool, filter: Option<FileFilter>) {
         let index = self.panels[side.index()].active;
-        let target = ListingTarget::NewTab { activate };
         if self.is_slow(&loc) {
-            self.spawn_listing(side, index, loc, focus.map(str::to_owned), target);
+            self.spawn_listing(side, index, loc, focus.map(str::to_owned), ListingTarget::NewTab { activate, filter });
             return;
         }
         let tab = self.tab(side);
         let mut next = Tab::new(loc.clone(), tab.sort, tab.view);
-        match next.go(loc, focus, self.list_opts(), &mut self.zips) {
+        match next.go_filtered(loc, focus, self.list_opts(), &mut self.zips, filter.as_ref()) {
             Ok(()) => {
                 let panel = &mut self.panels[side.index()];
                 panel.insert_tab_after(index, next, activate);
                 panel.remember_drive();
                 self.update_watches();
             }
-            Err(e) => self.listing_error(side, e, focus, target),
+            Err(e) => self.listing_error(side, e, focus, ListingTarget::NewTab { activate, filter }),
         }
     }
 
     pub fn go(&mut self, side: Side, loc: Location, focus: Option<&str>) {
+        self.go_filtered(side, loc, focus, None);
+    }
+
+    pub(crate) fn go_filtered(&mut self, side: Side, loc: Location, focus: Option<&str>, filter: Option<FileFilter>) {
         let lo = self.list_opts();
         let tab = self.tab(side);
         let network = matches!(loc, Location::Network(_));
         if tab.locked_name.is_some() && loc != tab.loc && !network {
-            self.open_new_tab(side, loc, focus, true);
+            self.open_new_tab(side, loc, focus, true, filter);
             return;
         }
         if self.is_slow(&loc) {
@@ -697,9 +702,9 @@ impl App {
             if network && (panel.tab().loc != loc || panel.tab().entries.is_empty()) {
                 // Start in the requested view while Windows discovers resources.
                 let entries = crate::panel::network_entries(None, []);
-                let _ = panel.tab_mut().finish_go(loc.clone(), Ok((entries, None)), None);
+                let _ = panel.tab_mut().finish_go(loc.clone(), Ok((entries, None)), None, filter.as_ref());
             }
-            let target = if network { ListingTarget::Refresh } else { ListingTarget::Navigate };
+            let target = if network { ListingTarget::Refresh } else { ListingTarget::Navigate(filter) };
             self.spawn_listing(side, self.panels[side.index()].active, loc, focus.map(str::to_string), target);
             if network {
                 self.update_watches();
@@ -707,8 +712,8 @@ impl App {
             return;
         }
         let tab = self.panels[side.index()].tab_mut();
-        if let Err(e) = tab.go(loc, focus, lo, &mut self.zips) {
-            self.listing_error(side, e, focus, ListingTarget::Navigate);
+        if let Err(e) = tab.go_filtered(loc, focus, lo, &mut self.zips, filter.as_ref()) {
+            self.listing_error(side, e, focus, ListingTarget::Navigate(filter));
             return;
         }
         if self.rename.as_ref().is_some_and(|r| r.side == side) {
@@ -1832,15 +1837,14 @@ impl App {
         } else {
             None
         };
-        if cd_arg.is_some_and(|arg| arg.trim_matches('"') == "~") {
-            if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from).filter(|path| path.is_absolute()) {
-                self.go(side, Location::fs(home), None);
-            } else {
-                self.error("Could not locate the Windows user profile.");
+        if let Some(home) = cd_arg.and_then(vfs::profile_path) {
+            match home {
+                Ok(path) => self.go(side, Location::fs(path), None),
+                Err(message) => self.error(message),
             }
             return;
         }
-        if cd_arg.is_some_and(|arg| self.goto_network_path(side, arg)) {
+        if cd_arg.is_some_and(|arg| self.goto_network_path(side, arg, None)) {
             return;
         }
         let Some(cwd) = self.atab().loc.host_dir() else {
@@ -1911,15 +1915,27 @@ impl App {
         }
     }
 
-    /// Opens a path typed or pasted into the path line: a folder, a folder in
-    /// an archive, a file (the cursor goes to it) or a server URL. Returns
-    /// false when it can't be opened, so the field stays open like in TC.
+    /// Accepts a path, a file mask, or both. A synchronous error leaves the editor open.
     pub fn goto_typed_path(&mut self, side: Side, input: &str) -> bool {
-        let text = vfs::strip_path_mask(input);
-        if text.is_empty() {
+        let (text, mask) = vfs::split_path_mask(input);
+        self.active = side;
+        let filter = mask.map(FileFilter::from_mask);
+        if text.is_empty() || (filter.is_some() && text == self.tab(side).loc.display()) {
+            if let Some(filter) = filter {
+                self.tab_mut(side).filter = filter;
+                self.refresh(side);
+            }
             return true;
         }
-        self.active = side;
+        if let Some(home) = vfs::profile_path(text) {
+            return match home {
+                Ok(path) => self.open_typed_path(side, path, filter),
+                Err(message) => {
+                    self.error(message);
+                    false
+                }
+            };
+        }
         if let Some((conn, dir)) = self.tab(side).loc.remote().map(|(c, d)| (c.clone(), d.to_string())) {
             // A path on the same server, with or without its URL prefix.
             let prefix = conn.url_prefix();
@@ -1930,12 +1946,12 @@ impl App {
             };
             if let Some(rest) = rest {
                 let path = crate::remote::normalize(&rest.replace('\\', "/"), &dir);
-                self.go(side, Location::Remote { conn, path }, None);
+                self.go_filtered(side, Location::Remote { conn, path }, None, filter);
                 return true;
             }
         }
         if text.contains("://") {
-            return match self.connect_url(text) {
+            return match self.connect_url(text, filter) {
                 Ok(()) => true,
                 Err(e) => {
                     self.error(e);
@@ -1943,32 +1959,38 @@ impl App {
                 }
             };
         }
-        let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-        if self.goto_network_path(side, text) {
+        if self.goto_network_path(side, text, filter.as_ref()) {
             return true;
         }
-        let target = vfs::resolve_input_path(&base, text);
-        if directory_candidate(&target) {
-            self.go(side, Location::fs(target), None);
+        let base = self.tab(side).loc.host_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+        self.open_typed_path(side, vfs::resolve_input_path(&base, text), filter)
+    }
+
+    fn open_typed_path(&mut self, side: Side, target: PathBuf, filter: Option<FileFilter>) -> bool {
+        // A mask already identifies a directory. Avoid probing slow folders on the UI thread.
+        let defer = filter.is_some() && self.is_slow(&Location::Fs(target.clone()))
+            && !target.iter().any(|name| crate::archive::is_archive_name(&name.to_string_lossy()));
+        if defer || directory_candidate(&target) {
+            self.go_filtered(side, Location::fs(target), None, filter);
         } else if let Some((archive, inner)) = vfs::split_archive_path(&target) {
-            self.go(side, Location::Archive { archive, inner }, None);
-        } else if let (true, Some(dir), Some(name)) = (target.is_file(), target.parent(), target.file_name()) {
+            self.go_filtered(side, Location::Archive { archive, inner }, None, filter);
+        } else if let (true, Some(dir), Some(name)) = (filter.is_none() && target.is_file(), target.parent(), target.file_name()) {
             let name = name.to_string_lossy().into_owned();
             self.go(side, Location::fs(dir.to_path_buf()), Some(&name));
         } else {
             self.error(format!("Directory not found:\n{}", target.display()));
             return false;
         }
-        true
+        self.dialog.is_none()
     }
 
-    fn goto_network_path(&mut self, side: Side, input: &str) -> bool {
+    fn goto_network_path(&mut self, side: Side, input: &str, filter: Option<&FileFilter>) -> bool {
         let current = &self.tab(side).loc;
         let Some(target) = current.network_target(input) else { return false };
         if matches!(target, Location::Network(None)) {
             self.go_parent(side);
         } else if !input.is_empty() {
-            self.go(side, target, None);
+            self.go_filtered(side, target, None, filter.cloned());
         }
         true
     }
@@ -2313,7 +2335,7 @@ impl App {
                     Some(e) if e.is_dir && !e.is_parent => t.loc.child_dir(&e.name),
                     _ => t.loc.clone(),
                 };
-                self.open_new_tab(side, loc, None, false);
+                self.open_new_tab(side, loc, None, false, None);
             }
             CurrentTab(action) => self.tab_action(side, self.atab().id, action),
             TabAt(side, id, action) => self.tab_action(side, id, action),

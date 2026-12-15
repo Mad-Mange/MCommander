@@ -1054,7 +1054,7 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
         }
         InputKind::CustomFilter => {
             Config::push_history(&mut app.cfg.select_history, &value);
-            app.atab_mut().filter = if value.trim().is_empty() || value.trim() == "*.*" { FileFilter::All } else { FileFilter::Custom(value) };
+            app.atab_mut().filter = FileFilter::from_mask(&value);
             app.refresh(side);
         }
         InputKind::QuickFilter => {

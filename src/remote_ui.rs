@@ -6,7 +6,7 @@
 use crate::app::{App, BgMsg};
 use crate::dialogs::{ConfirmAction, Dialog, action_button, buttons, default_enter, enter, modal};
 use crate::ops::{Dest, OpKind, OpRequest, Source};
-use crate::panel::{Panel, Side};
+use crate::panel::{FileFilter, Panel, Side};
 use crate::remote::sites::{self, Site};
 use crate::remote::{self, CertInfo, ConnParams, ConnectError, Connection, HostKeyInfo, Protocol, RemoteFs, Secret, Trust, TrustStore};
 use crate::vfs::Location;
@@ -29,6 +29,7 @@ pub struct ConnectRequest {
     pub accepted: Vec<String>,
     /// Made with Ctrl+N (offer to save it when disconnecting).
     pub adhoc: bool,
+    pub filter: Option<FileFilter>,
 }
 
 /// What to do once a server file has been downloaded to a temporary folder.
@@ -179,7 +180,7 @@ impl App {
                     self.adhoc_conns.insert(conn.id);
                 }
                 self.active = req.side;
-                self.go(req.side, Location::Remote { conn, path: home }, None);
+                self.go_filtered(req.side, Location::Remote { conn, path: home }, None, req.filter);
             }
             Err(ConnectError::HostKey(info)) => self.dialog = Some(Dialog::HostKey { req: Box::new(req), info }),
             Err(ConnectError::Certificate(info)) => self.dialog = Some(Dialog::Certificate { req: Box::new(req), info }),
@@ -201,14 +202,15 @@ impl App {
             store_password: false,
             accepted: Vec::new(),
             adhoc: false,
+            filter: None,
         };
         self.start_connect(req);
     }
 
-    pub fn connect_url(&mut self, text: &str) -> Result<(), String> {
+    pub fn connect_url(&mut self, text: &str, filter: Option<FileFilter>) -> Result<(), String> {
         let params = remote::parse_url(text)?;
         crate::config::Config::push_history(&mut self.cfg.ftp_history, text.trim());
-        let req = ConnectRequest { side: self.active, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true };
+        let req = ConnectRequest { side: self.active, name: params.host.clone(), params, site: None, store_password: false, accepted: Vec::new(), adhoc: true, filter };
         self.start_connect(req);
         Ok(())
     }
@@ -515,7 +517,7 @@ pub fn draw_dialog(app: &mut App, ctx: &Context, dialog: &mut Dialog) -> bool {
             match (r, esc) {
                 (Some(0), _) => {
                     let t = text.clone();
-                    match app.connect_url(&t) {
+                    match app.connect_url(&t, None) {
                         Ok(()) => false,
                         Err(e) => {
                             *error = Some(e);

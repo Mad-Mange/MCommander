@@ -29,11 +29,31 @@ impl Side {
 }
 
 /// Which files the panel shows (Ctrl+F10/F11/F12).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileFilter {
     All,
     Programs,
     Custom(String),
+}
+
+impl FileFilter {
+    const PROGRAMS: &'static str = "*.exe;*.com;*.bat;*.cmd;*.ps1;*.msi;*.lnk";
+
+    pub fn from_mask(mask: &str) -> Self {
+        match mask.trim() {
+            "" | "*" | "*.*" => Self::All,
+            Self::PROGRAMS => Self::Programs,
+            mask => Self::Custom(mask.to_owned()),
+        }
+    }
+
+    pub fn mask(&self) -> &str {
+        match self {
+            Self::All => "*.*",
+            Self::Programs => Self::PROGRAMS,
+            Self::Custom(mask) => mask,
+        }
+    }
 }
 
 /// Caches opened ZIP indexes by path and modification time.
@@ -247,11 +267,7 @@ impl Tab {
     }
 
     fn apply(&mut self, mut entries: Vec<FileEntry>) {
-        let filter = match &self.filter {
-            FileFilter::All => None,
-            FileFilter::Programs => Some(MaskSet::parse("*.exe;*.com;*.bat;*.cmd;*.ps1;*.msi;*.lnk")),
-            FileFilter::Custom(m) => Some(MaskSet::parse(m)),
-        };
+        let filter = (self.filter != FileFilter::All).then(|| MaskSet::parse(self.filter.mask()));
         let quick = self.quick_filter.as_deref().filter(|q| !q.is_empty()).map(MaskSet::parse_loose);
         if filter.is_some() || quick.is_some() {
             entries.retain(|e| {
@@ -269,14 +285,18 @@ impl Tab {
 
     /// Changes to a new location. On failure the tab stays where it was.
     pub fn go(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache) -> Result<(), ListingError> {
+        self.go_filtered(loc, focus, opts, zips, None)
+    }
+
+    pub fn go_filtered(&mut self, loc: Location, focus: Option<&str>, opts: ListOptions, zips: &mut ArchiveCache, filter: Option<&FileFilter>) -> Result<(), ListingError> {
         let branch = self.branch && loc == self.loc;
         let listing = self.read(&loc, branch, opts, zips);
         self.loading = None;
-        self.finish_go(loc, listing, focus)
+        self.finish_go(loc, listing, focus, filter)
     }
 
     /// Applies the result of reading `loc` for a navigation.
-    pub fn finish_go(&mut self, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), ListingError> {
+    pub fn finish_go(&mut self, loc: Location, listing: Listing, focus: Option<&str>, filter: Option<&FileFilter>) -> Result<(), ListingError> {
         match listing {
             Ok((entries, zip)) => {
                 if loc != self.loc {
@@ -296,6 +316,10 @@ impl Tab {
                     self.hist_pos = self.history.len() - 1;
                 }
                 self.loc = loc;
+                // Commit the path and its mask together, only after a successful read.
+                if let Some(filter) = filter {
+                    self.filter.clone_from(filter);
+                }
                 self.apply(entries);
                 self.cursor = focus.and_then(|f| self.index_of(f)).unwrap_or(0);
                 self.top = 0;
@@ -556,7 +580,7 @@ impl Tab {
 
     pub fn finish_history(&mut self, pos: usize, loc: Location, listing: Listing, focus: Option<&str>) -> Result<(), ListingError> {
         let hist = std::mem::take(&mut self.history);
-        let result = self.finish_go(loc, listing, focus);
+        let result = self.finish_go(loc, listing, focus, None);
         self.history = hist;
         result?;
         self.hist_pos = pos;
