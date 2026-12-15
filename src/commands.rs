@@ -5,6 +5,19 @@ use crate::panel::Side;
 use crate::vfs::SortColumn;
 use egui::{Key, Modifiers};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabAction {
+    Activate,
+    Duplicate,
+    Rename,
+    ToggleLock,
+    CopyToOther,
+    Close,
+    CloseOthers,
+    CloseDuplicates,
+    List,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     // Cursor
@@ -60,8 +73,8 @@ pub enum Cmd {
     QuickFilter,
     BranchView,
     NewTab,
-    CloseTab,
-    CloseAllTabs,
+    CurrentTab(TabAction),
+    TabAt(Side, u64, TabAction),
     NextTab,
     PrevTab,
     OpenDirInNewTab,
@@ -295,11 +308,16 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_VisButtonBar2", 2944, ToggleBar(crate::buttonbar::BarKind::Vertical), "Show/hide vertical button bar"),
             c("cm_SwitchDarkMode", 2950, ToggleTheme, "Dark <-> normal"),
             c("cm_OpenNewTab", 3001, NewTab, "New folder tab"),
-            c("cm_OpenDirInNewTab", 3003, OpenDirInNewTab, "Open directory in a new tab"),
+            c("cm_OpenNewTabBg", 3002, CurrentTab(TabAction::Duplicate), "Duplicate this tab"),
+            c("cm_OpenNewTabOther", 3027, CurrentTab(TabAction::CopyToOther), "Copy tab to other panel"),
+            c("cm_OpenDirInNewTab", 3003, OpenDirInNewTab, "Open directory in a background tab"),
             c("cm_SwitchToNextTab", 3005, NextTab, "Next tab"),
             c("cm_SwitchToPreviousTab", 3006, PrevTab, "Previous tab"),
-            c("cm_CloseCurrentTab", 3007, CloseTab, "Close tab"),
-            c("cm_CloseAllTabs", 3008, CloseAllTabs, "Close all tabs"),
+            c("cm_CloseCurrentTab", 3007, CurrentTab(TabAction::Close), "Close this tab"),
+            c("cm_CloseAllTabs", 3008, CurrentTab(TabAction::CloseOthers), "Close other tabs"),
+            c("cm_CloseDuplicateTabs", 3017, CurrentTab(TabAction::CloseDuplicates), "Close duplicate tabs"),
+            c("cm_RenameTab", 3024, CurrentTab(TabAction::Rename), "Rename/Lock tab"),
+            c("cm_ToggleLockCurrentTab", 3010, CurrentTab(TabAction::ToggleLock), "Lock/unlock tab"),
             c("cm_QuickFilter", 3019, QuickFilter, "Quick filter"),
             c("cm_AddFileNameToCmdline", 3021, CmdAddName, "Copy file name to the command line"),
             c("cm_AddPathAndFileNameToCmdline", 3022, CmdAddPath, "Copy path and file name to the command line"),
@@ -448,6 +466,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::F11 if ctrl => ShowPrograms,
         Key::F12 if ctrl => ShowCustom,
         Key::A if ctrl => SelectAll,
+        Key::A if ctrl_shift => CurrentTab(TabAction::List),
         Key::B if ctrl => BranchView,
         Key::D if ctrl => Hotlist,
         Key::E if ctrl => PrevCommand,
@@ -462,9 +481,10 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::R if ctrl => Reread,
         Key::S if ctrl => QuickFilter,
         Key::T if ctrl => NewTab,
+        Key::T if ctrl_shift => CurrentTab(TabAction::Duplicate),
         Key::U if ctrl => Exchange,
-        Key::W if ctrl => CloseTab,
-        Key::W if ctrl_shift => CloseAllTabs,
+        Key::W if ctrl => CurrentTab(TabAction::Close),
+        Key::W if ctrl_shift => CurrentTab(TabAction::CloseOthers),
         _ => return None,
     })
 }
@@ -626,7 +646,13 @@ pub fn shortcut_of(cmd: &Cmd) -> Option<&'static str> {
         ContextMenu { extended: false } => "Menu",
         ContextMenu { extended: true } => "Shift+Menu / Shift+F10",
         NewTab => "Ctrl+T",
-        CloseTab => "Ctrl+W",
+        CurrentTab(action) | TabAt(_, _, action) => return match action {
+            TabAction::Duplicate => Some("Ctrl+Shift+T"),
+            TabAction::Close => Some("Ctrl+W"),
+            TabAction::CloseOthers => Some("Ctrl+Shift+W"),
+            TabAction::List => Some("Ctrl+Shift+A"),
+            _ => None,
+        },
         _ => "",
     };
     if !fkey.is_empty() {
@@ -699,8 +725,11 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+S", "Quick filter"),
     ("Ctrl+T / Ctrl+W", "Panel: new / close tab. Command line: delete next / previous word"),
     ("Ctrl+Tab", "Next tab"),
+    ("Ctrl+Shift+T", "Duplicate the current tab in the background"),
+    ("Ctrl+Shift+W", "Close other unlocked tabs in this panel"),
+    ("Ctrl+Shift+A", "Show all tabs in this panel"),
     ("Ctrl+U", "Exchange panels"),
-    ("Ctrl+Up", "Panel: open folder in a new tab. Command line: open history"),
+    ("Ctrl+Up", "Panel: open the folder under the cursor (or current folder for a file) in a background tab. Command line: open history"),
     ("Ctrl+Enter / Ctrl+Shift+Enter", "Append file name / full path to command line"),
     ("Alt+Enter", "Properties"),
     ("Alt+Shift+Enter", "Calculate size of all directories"),

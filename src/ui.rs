@@ -1,7 +1,7 @@
 //! Main window layout and the custom-drawn file panels.
 
 use crate::app::{App, DragState, MainFocus, PathEdit, PopupPlacement, Preview};
-use crate::commands::{self, Cmd};
+use crate::commands::{self, Cmd, TabAction};
 use crate::config::ViewMode;
 use crate::format;
 use crate::paint_icons::{self, Icon};
@@ -389,7 +389,7 @@ fn draw_half(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
     info_line(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), INFO_H)), side);
     y += INFO_H;
-    if app.panels[side.index()].tabs.len() > 1 {
+    if app.panels[side.index()].tabs.len() > 1 || app.tab(side).locked_name.is_some() {
         tab_bar(app, ui, Rect::from_min_size(pos2(rect.left(), y), vec2(rect.width(), TABS_H)), side);
         y += TABS_H;
     }
@@ -566,43 +566,34 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
 fn tab_bar(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     let pal = app.pal.clone();
     let panel_active = app.panels[side.index()].active;
-    let captions: Vec<(String, bool)> = app.panels[side.index()].tabs.iter().map(|t| (t.caption(), t.locked)).collect();
+    let count = app.panels[side.index()].tabs.len();
+    // Keep the active tab visible even when selected from the full list.
+    let available = (rect.width() - 3.0).max(1.0);
+    let visible = count.min((available / 41.0).floor() as usize).max(1);
+    let start = (panel_active + 1).saturating_sub(visible);
+    let max_width = (available / visible as f32 - 1.0).clamp(1.0, 180.0);
     let mut x = rect.left() + 2.0;
-    for (i, (cap, locked)) in captions.into_iter().enumerate() {
-        let text = if locked { format!("\u{1F512}{cap}") } else { cap };
+    for i in start..start + visible {
+        let tab = &app.panels[side.index()].tabs[i];
+        let cap = tab.caption();
+        let text = if tab.locked_name.is_some() { format!("\u{1F512}{cap}") } else { cap };
         let galley = ui.painter().layout_no_wrap(text, font(app), pal.text);
-        let w = (galley.size().x + 16.0).clamp(40.0, 180.0);
+        let w = (galley.size().x + 16.0).max(40.0).min(max_width);
         let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, rect.height() - 2.0));
         let resp = ui.interact(r, egui::Id::unique(("tab", side.index(), i)), Sense::click());
         let fill = if i == panel_active { pal.tab_active } else if resp.hovered() { pal.hover } else { pal.tab_inactive };
         ui.painter().rect(r, egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 }, fill, Stroke::new(1.0, pal.border), StrokeKind::Inside);
         ui.painter().with_clip_rect(r.shrink(2.0)).galley(pos2(r.left() + 8.0, r.center().y - galley.size().y / 2.0), galley, pal.text);
-        if resp.clicked() {
-            app.panels[side.index()].active = i;
-            app.active = side;
-        }
         if resp.middle_clicked() || resp.double_clicked() {
-            app.panels[side.index()].active = i;
-            app.active = side;
-            app.pending.push(Cmd::CloseTab);
+            app.pending.push(Cmd::TabAt(side, tab.id, TabAction::Close));
+        } else if resp.clicked() {
+            app.pending.push(Cmd::TabAt(side, tab.id, TabAction::Activate));
+        } else if resp.secondary_clicked() {
+            app.open_tab_menu(side, i, resp.interact_pointer_pos().unwrap_or(r.left_bottom()));
+        } else if resp.hovered() && app.popup.is_none() {
+            resp.on_hover_text(tab.loc.display());
         }
-        resp.context_menu(|ui| {
-            if ui.button(if locked { "Unlock tab" } else { "Lock tab" }).clicked() {
-                let t = &mut app.panels[side.index()].tabs[i];
-                t.locked = !t.locked;
-                ui.close();
-            }
-            if ui.button("Close tab").clicked() {
-                app.panels[side.index()].active = i;
-                app.active = side;
-                app.pending.push(Cmd::CloseTab);
-                ui.close();
-            }
-        });
         x += w + 1.0;
-        if x > rect.right() - 20.0 {
-            break;
-        }
     }
 }
 
@@ -3040,7 +3031,7 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(app.atab().loc, before);
 
-        for target in [ListingTarget::Navigate, ListingTarget::NewTab] {
+        for target in [ListingTarget::Navigate, ListingTarget::NewTab { activate: true }] {
             fail(&mut app, &path, 5, target);
             let Some(Dialog::AdminFolder { retry, result: None }) = app.dialog.take() else { panic!("Expected folder retry") };
             app.finish_folder_retry(&retry, Ok(None));
@@ -3050,7 +3041,7 @@ mod tests {
             assert!(matches!(app.dialog.take(), Some(Dialog::Message { error: true, .. })));
             assert_eq!(app.atab().loc, before);
         }
-        fail(&mut app, &path, 5, ListingTarget::NewTab);
+        fail(&mut app, &path, 5, ListingTarget::NewTab { activate: true });
         let Some(Dialog::AdminFolder { retry, .. }) = app.dialog.take() else { panic!("Expected folder retry") };
         let entries = crate::vfs::list_fs(&path, app.list_opts()).unwrap();
         app.finish_folder_retry(&retry, Ok(Some(entries)));
@@ -3898,6 +3889,81 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_up_opens_a_folder_or_the_current_directory_in_a_background_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        let file = dir.path().join("file.txt");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(&file, b"test").unwrap();
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        for side in [Side::Left, Side::Right] {
+            for (name, expected) in [("child", child.as_path()), ("file.txt", dir.path())] {
+                let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+                app.active = side;
+                let cursor = app.atab().index_of(name).unwrap();
+                app.atab_mut().set_cursor(cursor);
+                draw_frame(&mut app, &ctx, vec![egui::Event::Text("draft".into())]);
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowUp));
+                draw_frame(&mut app, &ctx, modified_key(Key::ArrowUp, ctrl));
+                let panel = &app.panels[side.index()];
+                assert_eq!(panel.tabs.len(), 2);
+                assert_eq!(panel.active, 0);
+                assert_eq!(panel.tab().loc, Location::fs(dir.path()));
+                assert_eq!(panel.tab().cursor, cursor);
+                assert_eq!(panel.tabs[1].loc, Location::fs(expected));
+                assert_eq!(app.panels[side.other().index()].tabs.len(), 1);
+                assert_eq!(app.focus, MainFocus::Panel);
+                assert_eq!(app.cmdline, "draft");
+                draw_frame(&mut app, &ctx, modified_key(Key::Tab, ctrl));
+                assert_eq!(app.panels[side.index()].active, 1);
+                assert_eq!(app.atab().loc, Location::fs(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn background_listing_keeps_the_active_tab_even_after_switching_tabs() {
+        use crate::app::{BgMsg, ListingTarget};
+        let dir = tempfile::tempdir().unwrap();
+        for switch in [false, true] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+            let loc = Location::Network(Some("Office".into()));
+            let source = app.atab_mut();
+            source.loading = Some(loc.clone());
+            let (tab_id, generation) = (source.id, source.listing_generation);
+            if switch {
+                app.exec(&ctx, Cmd::NewTab);
+            }
+            let active_id = app.atab().id;
+            app.bg_tx.send(BgMsg::Listed {
+                tab_id, generation, loc: loc.clone(), listing: Ok((Vec::new(), None)),
+                focus: None, target: ListingTarget::NewTab { activate: false }, opts: app.list_opts(),
+            }).unwrap();
+            draw_frame(&mut app, &ctx, vec![]);
+            assert_eq!(app.atab().id, active_id);
+            assert_eq!(app.panels[app.active.index()].tabs[1].loc, loc);
+        }
+    }
+
+    #[test]
+    fn ctrl_up_resolves_folder_and_file_locations_in_search_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("nested");
+        let child = folder.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let file = folder.join("item.txt");
+        std::fs::write(&file, b"test").unwrap();
+        let results = Location::Results { title: "Search".into(), items: std::sync::Arc::new(vec![child.clone(), file]) };
+        for (name, expected) in [("child", child), ("item.txt", folder)] {
+            let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+            app.go(app.active, results.clone(), Some(name));
+            draw_frame(&mut app, &ctx, modified_key(Key::ArrowUp, egui::Modifiers::CTRL | egui::Modifiers::COMMAND));
+            assert_eq!(app.atab().loc, results);
+            assert_eq!(app.panels[app.active.index()].tabs[1].loc, Location::fs(expected));
+        }
+    }
+
+    #[test]
     fn command_line_editing_shortcuts_never_change_tabs_or_delete_files() {
         use egui::{Event, Modifiers};
         let dir = tempfile::tempdir().unwrap();
@@ -4382,6 +4448,118 @@ mod tests {
         let popup = app.popup.as_ref().unwrap();
         assert_eq!(popup.items[6].label, "80/20");
         assert_eq!(popup.items.last().unwrap().label, "Hide vertical button bar");
+    }
+
+    #[test]
+    fn tab_menu_targets_the_clicked_tab_and_keeps_background_duplicates_inactive() {
+        use egui::{Event, Modifiers, PointerButton};
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("child");
+        std::fs::create_dir(&sub).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let side = Side::Left;
+        app.active = side;
+        app.exec(&ctx, Cmd::NewTab);
+        app.go(side, Location::fs(&sub), None);
+        app.exec(&ctx, Cmd::PrevTab);
+        app.active = Side::Right;
+        let click_tab = |app: &mut App| {
+            draw_frame(app, &ctx, vec![]);
+            let pos = ctx.read_response(egui::Id::unique(("tab", side.index(), 1_usize))).unwrap().rect.center();
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        click_tab(&mut app);
+        let popup = app.popup.as_ref().unwrap();
+        assert_eq!(popup.items[0].detail, "Ctrl+Shift+T");
+        assert_eq!(popup.items.iter().filter(|i| !i.label.is_empty()).count(), 8);
+        assert!(popup.items.iter().find(|i| i.label == "Close duplicate tabs").unwrap().cmd.is_none());
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        let panel = &app.panels[side.index()];
+        assert_eq!(panel.active, 0);
+        assert_eq!(panel.tabs.len(), 3);
+        assert_eq!(panel.tabs[2].loc, Location::fs(&sub));
+        assert_ne!(panel.tabs[1].id, panel.tabs[2].id);
+        assert_eq!(app.active, Side::Right);
+        click_tab(&mut app);
+        assert!(app.popup.as_ref().unwrap().items.iter().any(|i| matches!(i.cmd, Some(Cmd::TabAt(_, _, TabAction::CloseDuplicates)))));
+        for _ in 0..3 {
+            draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+        }
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.tab(Side::Right).loc, Location::fs(&sub));
+        assert_eq!(app.panels[Side::Right.index()].tabs.len(), 2);
+        assert_eq!(app.tab(side).loc, Location::fs(dir.path()));
+    }
+
+    #[test]
+    fn tab_shortcuts_and_bulk_closing_preserve_the_target_and_locked_tabs() {
+        use egui::Modifiers;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        let side = app.active;
+        let original = app.atab().id;
+        let press = |app: &mut App, key| {
+            draw_frame(app, &ctx, modified_key(key, Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT));
+        };
+        press(&mut app, Key::T);
+        press(&mut app, Key::T);
+        assert_eq!(app.atab().id, original);
+        let panel = &app.panels[side.index()];
+        let keep = panel.tabs[1].id;
+        let locked = panel.tabs[2].id;
+        app.exec(&ctx, Cmd::TabAt(side, locked, TabAction::ToggleLock));
+        app.exec(&ctx, Cmd::TabAt(side, keep, TabAction::CloseDuplicates));
+        assert_eq!(app.atab().id, keep);
+        press(&mut app, Key::T);
+        press(&mut app, Key::W);
+        assert_eq!(app.panels[side.index()].tabs.len(), 2);
+        press(&mut app, Key::A);
+        assert_eq!(app.popup.as_ref().unwrap().items.len(), 2);
+        draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().id, locked);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::Close));
+        assert!(matches!(app.dialog, Some(crate::dialogs::Dialog::Confirm { .. })));
+        draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        assert_eq!(app.atab().id, locked);
+        app.exec(&ctx, Cmd::TabAt(side, keep, TabAction::Close));
+        assert_eq!(app.atab().id, locked);
+        assert_eq!(app.panels[side.index()].active, 0);
+        draw_frame(&mut app, &ctx, vec![]);
+        assert!(ctx.read_response(egui::Id::unique(("tab", side.index(), 0_usize))).is_some());
+    }
+
+    #[test]
+    fn rename_tab_changes_only_its_caption_and_locks_the_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Full);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::Rename));
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![]);
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("Проекты".into())]);
+        draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+        assert_eq!(app.atab().caption(), "Проекты");
+        app.go(app.active, Location::fs(&child), None);
+        let panel = &app.panels[app.active.index()];
+        assert_eq!(panel.tabs.len(), 2);
+        assert_eq!(panel.tabs[0].loc, Location::fs(dir.path()));
+        assert_eq!(panel.tab().loc, Location::fs(&child));
+        app.save_config();
+        let cfg = crate::config::Config::load(dir.path().join("mcommander.ini"));
+        let opts = crate::app::Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let saved = App::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), cfg, opts);
+        let restored = &saved.panels[app.active.index()].tabs[0];
+        assert_eq!(restored.loc, Location::fs(dir.path()));
+        assert_eq!(restored.caption(), "Проекты");
+        app.exec(&ctx, Cmd::PrevTab);
+        app.exec(&ctx, Cmd::CurrentTab(TabAction::ToggleLock));
+        assert_eq!(app.atab().caption(), app.atab().loc.caption());
     }
 
     #[test]

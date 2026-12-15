@@ -183,7 +183,8 @@ pub struct Tab {
     /// Visible columns in brief and thumbnails view (1 in full view).
     pub grid_cols: usize,
     pub loaded_at: Instant,
-    pub locked: bool,
+    /// A locked tab uses the folder caption when the stored name is empty.
+    pub locked_name: Option<String>,
 }
 
 impl Tab {
@@ -211,8 +212,25 @@ impl Tab {
             page_rows: 20,
             grid_cols: 1,
             loaded_at: Instant::now(),
-            locked: false,
+            locked_name: None,
         }
+    }
+
+    /// Copy the visible listing without another network request or shared selection.
+    pub fn duplicate(&self) -> Tab {
+        let mut copy = Tab::new(self.loc.clone(), self.sort, self.view);
+        copy.entries = self.entries.iter().cloned().map(|mut entry| {
+            entry.selected = false;
+            entry
+        }).collect();
+        copy.cursor = self.cursor;
+        copy.top = self.top;
+        copy.filter = self.filter.clone();
+        copy.quick_filter = self.quick_filter.clone();
+        copy.branch = self.branch;
+        copy.zip = self.zip.clone();
+        copy.error = self.error.clone();
+        copy
     }
 
     fn read(&self, loc: &Location, branch: bool, opts: ListOptions, zips: &mut ArchiveCache) -> Listing {
@@ -546,7 +564,7 @@ impl Tab {
     }
 
     pub fn caption(&self) -> String {
-        self.loc.caption()
+        self.locked_name.as_ref().filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| self.loc.caption())
     }
 }
 
@@ -575,6 +593,56 @@ impl Panel {
 
     pub fn tab_mut(&mut self) -> &mut Tab {
         &mut self.tabs[self.active]
+    }
+
+    pub fn insert_tab_after(&mut self, source: usize, tab: Tab, activate: bool) {
+        self.tabs.insert(source + 1, tab);
+        // A slow listing may finish after the user has switched to another tab.
+        if self.active > source || (activate && self.active == source) {
+            self.active += 1;
+        }
+    }
+
+    pub fn close_tab(&mut self, index: usize) {
+        if self.tabs.len() > 1 {
+            self.tabs.remove(index);
+            if self.active > index || self.active == self.tabs.len() {
+                self.active -= 1;
+            }
+        }
+    }
+
+    pub fn tabs_to_close(&self, keep: usize, duplicates_only: bool) -> HashSet<u64> {
+        let keep_id = self.tabs[keep].id;
+        let protected = |t: &Tab| t.id == keep_id || t.locked_name.is_some();
+        let candidates = self.tabs.iter().filter(|t| !protected(t));
+        if !duplicates_only {
+            return candidates.map(|t| t.id).collect();
+        }
+
+        // Prefer protected tabs, then the active tab, then the first remaining copy.
+        let mut seen: Vec<_> = self.tabs.iter().filter(|t| protected(t)).map(|t| &t.loc).collect();
+        let mut close = HashSet::new();
+        let active = self.tab();
+        for tab in std::iter::once(active).filter(|t| !protected(t))
+            .chain(candidates.filter(|t| t.id != active.id))
+        {
+            if seen.contains(&&tab.loc) {
+                close.insert(tab.id);
+            } else {
+                seen.push(&tab.loc);
+            }
+        }
+        close
+    }
+
+    pub fn close_other_tabs(&mut self, keep: usize, duplicates_only: bool) {
+        let close = self.tabs_to_close(keep, duplicates_only);
+        let keep_id = self.tabs[keep].id;
+        let active_id = self.tab().id;
+        self.tabs.retain(|t| !close.contains(&t.id));
+        self.active = self.tabs.iter().position(|t| t.id == active_id)
+            .unwrap_or_else(|| self.tabs.iter().position(|t| t.id == keep_id).unwrap());
     }
 
     /// The last local directory this tab showed (to return to after a

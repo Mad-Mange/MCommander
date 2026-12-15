@@ -5,7 +5,7 @@ use crate::checksum::Algorithm;
 use crate::config::{Config, HotlistEntry, QuickSearchMode, ThemeMode};
 use crate::{fonts, format};
 use crate::ops::{Decision, OpKind, OpRequest, Source};
-use crate::panel::FileFilter;
+use crate::panel::{FileFilter, Side};
 use crate::theme::Palette;
 use egui::{Align, Context, Key, Layout, RichText, Ui};
 use std::path::PathBuf;
@@ -29,6 +29,7 @@ fn archive_suffix(name: &str) -> &str {
 }
 
 pub enum ConfirmAction {
+    CloseTab(Side, u64),
     Delete(Vec<Source>, bool),
     /// Add a connection made with Ctrl+N to the saved list.
     SaveSite(Box<crate::remote::sites::Site>),
@@ -38,6 +39,7 @@ pub enum ConfirmAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputKind {
+    RenameTab(Side, u64),
     MkDir,
     NewFile,
     /// Rename the folder `App::tree_target` (from a separate tree).
@@ -508,6 +510,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
             match (r, esc) {
                 (Some((0, permanent)), false) => {
                     match action {
+                        ConfirmAction::CloseTab(side, id) => app.close_tab(*side, *id),
                         ConfirmAction::Delete(sources, recycle) => {
                             let req = OpRequest { kind: OpKind::Delete { recycle: *recycle && !permanent }, sources: std::mem::take(sources), dest: None, mask: String::new() };
                             app.start_job(req);
@@ -532,6 +535,7 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 InputKind::MkDir | InputKind::TreeMkDir => "New folder",
                 InputKind::NewFile => "Edit new file",
                 InputKind::TreeRename => "Rename folder",
+                InputKind::RenameTab(..) => "Rename/Lock tab",
                 InputKind::SelectGroup { select: true, .. } => "Select",
                 InputKind::SelectGroup { select: false, .. } => "Unselect",
                 InputKind::CustomFilter => "Custom file filter",
@@ -956,6 +960,11 @@ fn checksum_dialog(ctx: &Context, pal: &Palette, state: &mut ChecksumDialog) -> 
 fn finish_input(app: &mut App, kind: InputKind, value: String) {
     let side = app.active;
     match kind {
+        InputKind::RenameTab(side, id) => {
+            if let Some(tab) = app.panels[side.index()].tabs.iter_mut().find(|t| t.id == id) {
+                tab.locked_name = Some(value.trim().replace(['\r', '\n'], " "));
+            }
+        }
         InputKind::MkDir => {
             let name = value.trim().to_string();
             if name.is_empty() {

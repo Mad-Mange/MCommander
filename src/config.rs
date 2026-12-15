@@ -56,6 +56,7 @@ pub enum ViewMode {
 #[derive(Clone, Debug)]
 pub struct PanelConfig {
     pub tabs: Vec<String>,
+    pub locked_tabs: std::collections::HashMap<usize, String>,
     pub active_tab: usize,
     pub sort: SortSpec,
     pub view: ViewMode,
@@ -63,7 +64,7 @@ pub struct PanelConfig {
 
 impl PanelConfig {
     fn new(path: String) -> Self {
-        PanelConfig { tabs: vec![path], active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
+        PanelConfig { tabs: vec![path], locked_tabs: Default::default(), active_tab: 0, sort: SortSpec::default(), view: ViewMode::Full }
     }
 }
 
@@ -252,6 +253,7 @@ impl Config {
             }
             let active_tab = (ini.get_i64(sec, "activetab").unwrap_or(0).max(0) as usize).min(tabs.len() - 1);
             PanelConfig {
+                locked_tabs: (0..tabs.len()).filter_map(|i| ini.get(sec, &format!("locked{i}")).map(|name| (i, name.to_owned()))).collect(),
                 tabs,
                 active_tab,
                 sort: ini.get(sec, "sort").map(sort_from_ini).unwrap_or_default(),
@@ -403,6 +405,9 @@ impl Config {
         for (sec, p) in [("Left", &self.left), ("Right", &self.right)] {
             for (i, t) in p.tabs.iter().enumerate() {
                 ini.set(sec, &format!("tab{i}"), t);
+                if let Some(name) = p.locked_tabs.get(&i) {
+                    ini.set(sec, &format!("locked{i}"), name);
+                }
             }
             ini.set(sec, "activetab", p.active_tab);
             ini.set(sec, "sort", sort_to_ini(p.sort));
@@ -519,6 +524,7 @@ impl Config {
             if !tabs.is_empty() {
                 target.active_tab = active.min(tabs.len() - 1);
                 target.tabs = tabs;
+                target.locked_tabs.clear();
             }
             let col = match ini.get_i64(sec, "sortorder").unwrap_or(0) {
                 1 => SortColumn::Ext,
@@ -693,6 +699,8 @@ PopupDelay=800
         c.quick_search = QuickSearchMode::Alt;
         c.left.tabs = vec!["c:\\".into(), "d:\\x\\".into()];
         c.left.active_tab = 1;
+        c.left.locked_tabs.insert(0, String::new());
+        c.left.locked_tabs.insert(1, "Проекты".into());
         c.left.sort = SortSpec { column: SortColumn::Size, reverse: true };
         c.right.view = ViewMode::Brief;
         c.hotlist.push(HotlistEntry { name: "Src".into(), path: "d:\\src".into() });
@@ -707,6 +715,7 @@ PopupDelay=800
         assert_eq!(back.font_size, c.font_size);
         assert_eq!(back.quick_search, QuickSearchMode::Alt);
         assert_eq!(back.left.tabs, c.left.tabs);
+        assert_eq!(back.left.locked_tabs, c.left.locked_tabs);
         assert_eq!(back.left.active_tab, 1);
         assert_eq!(back.left.sort, c.left.sort);
         assert_eq!(back.right.view, ViewMode::Brief);

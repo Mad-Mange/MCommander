@@ -1,6 +1,6 @@
 //! Application state, input routing and command execution.
 
-use crate::commands::{Cmd, KeyCtx, map_key};
+use crate::commands::{Cmd, KeyCtx, TabAction, map_key};
 use crate::checksum::Algorithm;
 use crate::config::{Config, QuickSearchMode, ThemeMode, ViewMode};
 use crate::dialogs::{ConfirmAction, Dialog, InputKind};
@@ -126,7 +126,7 @@ pub struct DriveExtra {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ListingTarget {
     Navigate,
-    NewTab,
+    NewTab { activate: bool },
     History(usize),
     Refresh,
     Reread,
@@ -300,7 +300,12 @@ impl App {
             let mut tabs: Vec<Tab> = pc
                 .tabs
                 .iter()
-                .map(|p| Tab::new(Location::fs(p), pc.sort, pc.view))
+                .enumerate()
+                .map(|(i, p)| {
+                    let mut tab = Tab::new(Location::fs(p), pc.sort, pc.view);
+                    tab.locked_name = pc.locked_tabs.get(&i).cloned();
+                    tab
+                })
                 .collect();
             if let Some(p) = override_path {
                 let i = pc.active_tab.min(tabs.len() - 1);
@@ -395,6 +400,7 @@ impl App {
                     let parents = loc.fs_path().into_iter().flat_map(|p| p.ancestors().skip(1));
                     for parent in parents.chain(std::iter::once(Path::new("C:\\"))) {
                         if tab.go(Location::fs(parent), None, lo, &mut app.zips).is_ok() {
+                            tab.locked_name = None;
                             break;
                         }
                     }
@@ -520,7 +526,8 @@ impl App {
         };
         let opts = self.list_opts();
         let tab = &mut self.panels[side.index()].tabs[index];
-        let branch = tab.branch && loc == tab.loc && target != ListingTarget::NewTab;
+        let new_tab = matches!(target, ListingTarget::NewTab { .. });
+        let branch = tab.branch && loc == tab.loc && !new_tab;
         tab.loading = Some(loc.clone());
         tab.listing_generation = tab.listing_generation.wrapping_add(1);
         let generation = tab.listing_generation;
@@ -534,7 +541,7 @@ impl App {
                 Location::Network(host) => {
                     let mapped: Vec<String> = mapped.into_iter().filter_map(win::mapped_drive_path).collect();
                     let entries = crate::panel::network_entries(host.as_deref(), mapped.iter().map(String::as_str));
-                    if entries.len() > 1 {
+                    if !new_tab && entries.len() > 1 {
                         let _ = tx.send(BgMsg::NetworkSeed { tab_id, generation, entries });
                         ctx.request_repaint();
                     }
@@ -570,14 +577,11 @@ impl App {
                     tab.set_cursor(i);
                 }
                 error.filter(|_| target == ListingTarget::Reread)
-            } else if target == ListingTarget::NewTab {
+            } else if let ListingTarget::NewTab { activate } = target {
                 let mut new_tab = Tab::new(loc.clone(), tab.sort, tab.view);
                 match new_tab.finish_go(loc, listing, focus.as_deref()) {
                     Ok(()) => {
-                        panel.tabs.insert(index + 1, new_tab);
-                        if panel.active >= index {
-                            panel.active += 1;
-                        }
+                        panel.insert_tab_after(index, new_tab, activate);
                         None
                     }
                     Err(e) => Some(e),
@@ -594,6 +598,7 @@ impl App {
                         if tab.entries.is_empty() {
                             // Nothing shown yet (startup): fall back to the system drive.
                             let _ = tab.go(Location::fs("C:\\"), None, lo, &mut self.zips);
+                            tab.locked_name = None;
                         }
                         Some(e)
                     }
@@ -643,10 +648,11 @@ impl App {
         self.finish_listing((retry.tab_id, retry.generation), loc, Ok((entries, None)), retry.focus.clone(), retry.target, self.list_opts());
     }
 
-    fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>) {
+    fn open_new_tab(&mut self, side: Side, loc: Location, focus: Option<&str>, activate: bool) {
         let index = self.panels[side.index()].active;
+        let target = ListingTarget::NewTab { activate };
         if self.is_slow(&loc) {
-            self.spawn_listing(side, index, loc, focus.map(str::to_owned), ListingTarget::NewTab);
+            self.spawn_listing(side, index, loc, focus.map(str::to_owned), target);
             return;
         }
         let tab = self.tab(side);
@@ -654,12 +660,11 @@ impl App {
         match next.go(loc, focus, self.list_opts(), &mut self.zips) {
             Ok(()) => {
                 let panel = &mut self.panels[side.index()];
-                panel.tabs.insert(index + 1, next);
-                panel.active = index + 1;
+                panel.insert_tab_after(index, next, activate);
                 panel.remember_drive();
                 self.update_watches();
             }
-            Err(e) => self.listing_error(side, e, focus, ListingTarget::NewTab),
+            Err(e) => self.listing_error(side, e, focus, target),
         }
     }
 
@@ -667,8 +672,8 @@ impl App {
         let lo = self.list_opts();
         let tab = self.tab(side);
         let network = matches!(loc, Location::Network(_));
-        if tab.locked && loc != tab.loc && !network {
-            self.open_new_tab(side, loc, focus);
+        if tab.locked_name.is_some() && loc != tab.loc && !network {
+            self.open_new_tab(side, loc, focus, true);
             return;
         }
         if self.is_slow(&loc) {
@@ -676,10 +681,9 @@ impl App {
                 self.rename = None;
             }
             let panel = &mut self.panels[side.index()];
-            if panel.tab().locked && panel.tab().loc != loc {
+            if panel.tab().locked_name.is_some() && panel.tab().loc != loc {
                 let tab = Tab::new(loc.clone(), panel.tab().sort, panel.tab().view);
-                panel.tabs.insert(panel.active + 1, tab);
-                panel.active += 1;
+                panel.insert_tab_after(panel.active, tab, true);
             }
             if network && (panel.tab().loc != loc || panel.tab().entries.is_empty()) {
                 // Start in the requested view while Windows discovers resources.
@@ -883,6 +887,10 @@ impl App {
             }
             (pos as usize, tab.history[pos as usize].clone())
         };
+        if self.tab(side).locked_name.is_some() {
+            self.go(side, target.1, None);
+            return;
+        }
         if self.is_slow(&target.1) {
             // Read in the background; the history is restored afterwards.
             let index = self.panels[side.index()].active;
@@ -2032,6 +2040,11 @@ impl App {
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
                 })
                 .collect();
+            // Only filesystem tabs are restored at their original location.
+            pc.locked_tabs = panel.tabs.iter().enumerate()
+                .filter(|(_, t)| matches!(t.loc, Location::Fs(_)))
+                .filter_map(|(i, t)| t.locked_name.clone().map(|name| (i, name)))
+                .collect();
             pc.active_tab = panel.active;
             pc.sort = panel.tab().sort;
             pc.view = panel.tab().view;
@@ -2277,31 +2290,24 @@ impl App {
                     }).collect();
                 }
                 let p = &mut self.panels[side.index()];
-                p.tabs.insert(p.active + 1, nt);
-                p.active += 1;
+                p.insert_tab_after(p.active, nt, true);
             }
             OpenDirInNewTab => {
                 let t = self.atab();
                 let loc = match t.cursor_entry() {
+                    // Search results can come from different directories.
+                    Some(e) if matches!(t.loc, Location::Results { .. }) => {
+                        let path = e.full_path.as_deref();
+                        let Some(folder) = (if e.is_dir { path } else { path.and_then(Path::parent) }) else { return };
+                        Location::fs(folder)
+                    }
                     Some(e) if e.is_dir && !e.is_parent => t.loc.child_dir(&e.name),
                     _ => t.loc.clone(),
                 };
-                self.open_new_tab(side, loc, None);
+                self.open_new_tab(side, loc, None, false);
             }
-            CloseTab => {
-                let p = &mut self.panels[side.index()];
-                if p.tabs.len() > 1 {
-                    p.tabs.remove(p.active);
-                    p.active = p.active.min(p.tabs.len() - 1);
-                    self.update_watches();
-                }
-            }
-            CloseAllTabs => {
-                let p = &mut self.panels[side.index()];
-                let keep = p.tabs.remove(p.active);
-                p.tabs = vec![keep];
-                p.active = 0;
-            }
+            CurrentTab(action) => self.tab_action(side, self.atab().id, action),
+            TabAt(side, id, action) => self.tab_action(side, id, action),
             NextTab | PrevTab => {
                 let p = &mut self.panels[side.index()];
                 let n = p.tabs.len();
@@ -3135,6 +3141,118 @@ impl App {
 
     pub fn open_popup_at(&mut self, items: Vec<PopupItem>, pos: Pos2) {
         self.open_popup_with_placement(items, PopupPlacement::Point(pos), 0);
+    }
+
+    pub(crate) fn open_tab_menu(&mut self, side: Side, index: usize, pos: Pos2) {
+        use TabAction::*;
+        let panel = &self.panels[side.index()];
+        let tab = &panel.tabs[index];
+        let item = |label: &str, action| {
+            let cmd = Cmd::TabAt(side, tab.id, action);
+            let enabled = match action {
+                Close => panel.tabs.len() > 1,
+                CloseOthers | CloseDuplicates => !panel.tabs_to_close(index, action == CloseDuplicates).is_empty(),
+                _ => true,
+            };
+            PopupItem { label: label.into(), detail: crate::commands::shortcut_of(&cmd).unwrap_or_default().into(), cmd: enabled.then_some(cmd) }
+        };
+        let separator = || PopupItem { label: String::new(), detail: String::new(), cmd: None };
+        let items = vec![
+            item("Duplicate this tab", Duplicate),
+            item("Rename/Lock tab...", Rename),
+            item(if tab.locked_name.is_some() { "Unlock this tab" } else { "Lock this tab" }, ToggleLock),
+            separator(),
+            item("Copy tab to other panel", CopyToOther),
+            separator(),
+            item("Close this tab", Close),
+            item("Close other tabs", CloseOthers),
+            item("Close duplicate tabs", CloseDuplicates),
+            item("Show list of all tabs", List),
+        ];
+        self.open_popup_at(items, pos);
+    }
+
+    pub(crate) fn close_tab(&mut self, side: Side, id: u64) {
+        let panel = &mut self.panels[side.index()];
+        if let Some(index) = panel.tabs.iter().position(|t| t.id == id) {
+            panel.close_tab(index);
+            panel.remember_drive();
+            self.update_watches();
+        }
+    }
+
+    fn tab_action(&mut self, side: Side, id: u64, action: TabAction) {
+        use TabAction::*;
+        let panel = &mut self.panels[side.index()];
+        // A pending directory listing can insert a tab while the menu is open.
+        let Some(index) = panel.tabs.iter().position(|t| t.id == id) else { return };
+        let tab = &panel.tabs[index];
+        match action {
+            Activate => {
+                panel.active = index;
+                self.active = side;
+                self.focus = MainFocus::Panel;
+                self.quick = None;
+            }
+            Duplicate | CopyToOther => {
+                let loading = tab.loading.as_ref() == Some(&tab.loc);
+                let copy = tab.duplicate();
+                let (dest, after) = if action == Duplicate {
+                    (side, index)
+                } else {
+                    (side.other(), self.panels[side.other().index()].active)
+                };
+                let target = &mut self.panels[dest.index()];
+                target.insert_tab_after(after, copy, action == CopyToOther);
+                if action == CopyToOther {
+                    target.remember_drive();
+                    self.update_watches();
+                }
+                if loading {
+                    let loc = self.panels[dest.index()].tabs[after + 1].loc.clone();
+                    self.spawn_listing(dest, after + 1, loc, None, ListingTarget::Refresh);
+                }
+                return;
+            }
+            Rename => {
+                self.dialog = Some(Dialog::input(InputKind::RenameTab(side, id),
+                    "Tab name (leave blank to use the folder name):", tab.caption(), Vec::new()));
+                return;
+            }
+            ToggleLock => {
+                panel.tabs[index].locked_name = tab.locked_name.is_none().then(String::new);
+                return;
+            }
+            Close => {
+                if panel.tabs.len() > 1 && tab.locked_name.is_some() {
+                    self.dialog = Some(Dialog::Confirm {
+                        title: "Close tab".into(),
+                        text: format!("Close the locked tab \"{}\"?", tab.caption()),
+                        action: ConfirmAction::CloseTab(side, id),
+                    });
+                } else {
+                    self.close_tab(side, id);
+                }
+                return;
+            }
+            CloseOthers | CloseDuplicates => panel.close_other_tabs(index, action == CloseDuplicates),
+            List => {
+                let items = panel.tabs.iter().enumerate().map(|(i, t)| {
+                    let mark = if i == panel.active { "✔ " } else { "    " };
+                    let path = t.loc.display();
+                    let label = match t.locked_name.as_deref() {
+                        Some(name) if !name.is_empty() => format!("{mark}{name}  —  {path}"),
+                        _ => format!("{mark}{path}"),
+                    };
+                    PopupItem { label, detail: String::new(), cmd: Some(Cmd::TabAt(side, t.id, Activate)) }
+                }).collect();
+                let pos = self.list_rects[side.index()].left_top();
+                self.open_popup_with_placement(items, PopupPlacement::Point(pos), index);
+                return;
+            }
+        }
+        panel.remember_drive();
+        self.update_watches();
     }
 
     pub(crate) fn open_view_mode_menu(&mut self, side: Side, pos: Pos2) {
