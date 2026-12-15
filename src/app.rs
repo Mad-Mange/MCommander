@@ -109,6 +109,7 @@ impl PopupItem {
 pub(crate) enum PopupPlacement {
     Point(Pos2),
     Drive(Side),
+    Places(Side),
     CommandHistory,
 }
 
@@ -153,6 +154,7 @@ pub struct FolderRetry {
 }
 
 pub enum BgMsg {
+    ProfileName(String),
     DirSize { side: Side, loc: Location, name: String, size: u64 },
     DriveInfo { letter: char, label: Option<String>, space: Option<(u64, u64)> },
     Occupied { bytes: u64, files: u64, dirs: u64 },
@@ -242,6 +244,7 @@ pub struct App {
     pub drives: Vec<win::DriveInfo>,
     drives_at: Instant,
     pub drive_extra: HashMap<char, DriveExtra>,
+    profile_name: Option<String>,
     drive_requested: HashMap<char, Instant>,
     pub bg_tx: Sender<BgMsg>,
     bg_rx: Receiver<BgMsg>,
@@ -252,6 +255,7 @@ pub struct App {
     pub preview: Option<(PathBuf, Preview)>,
     pub panel_rects: [egui::Rect; 2],
     pub list_rects: [egui::Rect; 2],
+    pub cursor_rects: [Option<egui::Rect>; 2],
     pub dark: bool,
     applied_dark: Option<bool>,
     pub steps: VecDeque<Step>,
@@ -361,6 +365,7 @@ impl App {
             drives: win::drives(),
             drives_at: Instant::now(),
             drive_extra: HashMap::new(),
+            profile_name: None,
             drive_requested: HashMap::new(),
             bg_tx,
             bg_rx,
@@ -371,6 +376,7 @@ impl App {
             preview: None,
             panel_rects: [egui::Rect::NOTHING; 2],
             list_rects: [egui::Rect::NOTHING; 2],
+            cursor_rects: [None; 2],
             dark: false,
             applied_dark: None,
             steps: opts.steps,
@@ -514,7 +520,7 @@ impl App {
     /// Locations whose listing may take long (network shares, removable and
     /// optical drives); these are read on a worker thread.
     pub fn is_slow(&self, loc: &Location) -> bool {
-        if matches!(loc, Location::Remote { .. }) || loc.is_windows_network() {
+        if matches!(loc, Location::Remote { .. } | Location::Shell { .. }) || loc.is_windows_network() {
             return true;
         }
         let Location::Fs(_) = loc else { return false };
@@ -527,7 +533,7 @@ impl App {
 
     /// Reads `loc` for tab `index` of `side` in the background.
     fn spawn_listing(&mut self, side: Side, index: usize, loc: Location, focus: Option<String>, target: ListingTarget) {
-        if !matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Network(_)) {
+        if !matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Network(_) | Location::Shell { .. }) {
             return;
         }
         let mapped: Vec<char> = if matches!(loc, Location::Network(_)) {
@@ -549,6 +555,7 @@ impl App {
             let listing = match &loc {
                 Location::Remote { conn, path } => crate::panel::read_remote(conn, path, opts),
                 Location::Fs(path) => crate::panel::read_fs(path, branch, opts),
+                Location::Shell { .. } => crate::panel::read_shell(&loc, opts),
                 Location::Network(host) => {
                     let mapped: Vec<String> = mapped.into_iter().filter_map(win::mapped_drive_path).collect();
                     let entries = crate::panel::network_entries(host.as_deref(), mapped.iter().map(String::as_str));
@@ -575,7 +582,7 @@ impl App {
             if tab.listing_generation != generation || tab.loading.as_ref() != Some(&loc) {
                 return; // Cancelled or superseded by another navigation.
             }
-            if opts != lo && matches!(loc, Location::Fs(_) | Location::Remote { .. }) {
+            if opts != lo && matches!(loc, Location::Fs(_) | Location::Remote { .. } | Location::Shell { .. }) {
                 self.spawn_listing(side, index, loc, focus, target);
                 return;
             }
@@ -811,19 +818,16 @@ impl App {
             self.go_parent(side);
             return;
         }
+        if let Some(next) = loc.entry_dir(&entry) {
+            self.go(side, next, None);
+            return;
+        }
         if let Some(full) = &entry.full_path {
-            // Search results / branch view.
-            if entry.is_dir {
-                self.go(side, Location::fs(full), None);
-            } else if force_archive || crate::archive::is_archive_name(&entry.name) {
+            if force_archive || crate::archive::is_archive_name(&entry.name) {
                 self.go(side, Location::Archive { archive: full.clone(), inner: String::new() }, None);
             } else {
                 self.shell_open(full);
             }
-            return;
-        }
-        if entry.is_dir {
-            self.go(side, loc.child_dir(&entry.name), None);
             return;
         }
         match &loc {
@@ -841,6 +845,18 @@ impl App {
                 }
             }
             Location::Remote { .. } => self.fetch_then(side, index, "open"),
+            Location::Shell { name, .. } if name == win::places::RECYCLE_BIN => {
+                self.toast("Use the context menu to restore or permanently delete this item.");
+            }
+            Location::Shell { .. } => {
+                if let Some(id) = entry.shell_id().filter(|_| !entry.is_dir) {
+                    if let Err(e) = id.open(self.hwnd.unwrap_or_default()) {
+                        self.error(format!("{}: {e}", entry.name));
+                    }
+                } else {
+                    self.toast("Windows cannot open this item.");
+                }
+            }
             Location::Results { .. } | Location::Network(_) => {}
         }
     }
@@ -884,9 +900,15 @@ impl App {
             self.refresh(side);
             return;
         }
-        if let Some((up, name)) = self.tab(side).loc.parent() {
+        let tab = self.tab(side);
+        let previous = tab.hist_pos.checked_sub(1).and_then(|pos| tab.history.get(pos));
+        if let Some(up @ Location::Shell { .. }) = previous
+            && (tab.loc.parent().is_some_and(|(p, _)| p == *up) || tab.loc.fs_path().is_some_and(|p| p.parent().is_none()))
+        {
+            self.history_step(side, -1);
+        } else if let Some((up, name)) = self.tab(side).loc.parent() {
             self.go(side, up, Some(&name));
-        } else if matches!(self.tab(side).loc, Location::Results { .. } | Location::Network(None)) {
+        } else if matches!(self.tab(side).loc, Location::Results { .. } | Location::Network(None) | Location::Shell { .. }) {
             self.history_step(side, -1);
         }
     }
@@ -970,7 +992,7 @@ impl App {
                         size: e.size,
                         modified: e.modified,
                     }),
-                    Location::Results { .. } | Location::Network(_) => None,
+                    Location::Results { .. } | Location::Network(_) | Location::Shell { .. } => None,
                 }
             })
             .collect()
@@ -1134,6 +1156,15 @@ impl App {
     fn poll_background(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
+                BgMsg::ProfileName(name) => {
+                    if let Some(popup) = &mut self.popup
+                        && let PopupPlacement::Places(side) = popup.placement
+                        && let Some(item) = popup.items.iter_mut().find(|item| item.cmd == Some(Cmd::OpenPlace(side, win::places::PROFILE)))
+                    {
+                        item.label.clone_from(&name);
+                    }
+                    self.profile_name = Some(name);
+                }
                 BgMsg::DirSize { side, loc, name, size } => {
                     let tab = self.tab_mut(side);
                     if tab.loc == loc {
@@ -1920,7 +1951,7 @@ impl App {
         let (text, mask) = vfs::split_path_mask(input);
         self.active = side;
         let filter = mask.map(FileFilter::from_mask);
-        if text.is_empty() || (filter.is_some() && text == self.tab(side).loc.display()) {
+        if text.is_empty() || ((filter.is_some() || matches!(self.tab(side).loc, Location::Shell { .. })) && text == self.tab(side).loc.display()) {
             if let Some(filter) = filter {
                 self.tab_mut(side).filter = filter;
                 self.refresh(side);
@@ -2065,7 +2096,7 @@ impl App {
                 .map(|t| match &t.loc {
                     Location::Fs(p) => p.to_string_lossy().into_owned(),
                     // Server connections aren't restored; keep the last local folder.
-                    Location::Remote { .. } | Location::Network(_) => Panel::last_local(t)
+                    Location::Remote { .. } | Location::Network(_) | Location::Shell { .. } => Panel::last_local(t)
                         .and_then(|l| l.fs_path().map(|p| p.to_string_lossy().into_owned()))
                         .unwrap_or_else(|| "C:\\".into()),
                     other => other.host_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| "C:\\".into()),
@@ -2186,10 +2217,7 @@ impl App {
                 // current one) in the given panel.
                 let tab = self.atab();
                 let loc = match tab.cursor_entry() {
-                    Some(e) if e.is_dir && !e.is_parent && target != side => match &e.full_path {
-                        Some(p) => Location::fs(p),
-                        None => tab.loc.child_dir(&e.name),
-                    },
+                    Some(e) if e.is_dir && !e.is_parent && target != side => tab.loc.entry_dir(e).unwrap_or_else(|| tab.loc.clone()),
                     Some(e) if e.is_parent && target != side => tab.loc.parent().map(|(l, _)| l).unwrap_or(tab.loc.clone()),
                     _ => tab.loc.clone(),
                 };
@@ -2213,6 +2241,22 @@ impl App {
             HistoryBack => self.history_step(side, -1),
             HistoryForward => self.history_step(side, 1),
             HistoryMenu => self.open_history_menu(side),
+            PlacesMenu(s) => self.open_places_menu(s),
+            OpenPlace(s, place) => {
+                use win::places::Place;
+                self.active = s;
+                self.focus = MainFocus::Panel;
+                match place {
+                    Place::Folder(id) => match win::places::folder_path(&id) {
+                        Ok(path) => self.go(s, Location::fs(path), None),
+                        Err(message) => self.error(message),
+                    },
+                    Place::Network => self.exec(ctx, BrowseNetwork(s)),
+                    Place::Shell(name) => self.go(s, Location::Shell {
+                        title: win::places::title(place).into(), name: name.into(), parent: None,
+                    }, None),
+                }
+            }
             DriveMenu(s) => self.open_drive_menu(s),
             GotoDrive(s, letter) => self.goto_drive(s, letter),
             BrowseNetwork(s) => {
@@ -2332,7 +2376,7 @@ impl App {
                         let Some(folder) = (if e.is_dir { path } else { path.and_then(Path::parent) }) else { return };
                         Location::fs(folder)
                     }
-                    Some(e) if e.is_dir && !e.is_parent => t.loc.child_dir(&e.name),
+                    Some(e) if e.is_dir && !e.is_parent => t.loc.entry_dir(e).unwrap_or_else(|| t.loc.clone()),
                     _ => t.loc.clone(),
                 };
                 self.open_new_tab(side, loc, None, false, None);
@@ -2447,7 +2491,7 @@ impl App {
             Copy | Move | CopySame => self.transfer_dialog(cmd == Move, cmd == CopySame),
             Rename => self.start_rename(),
             MkDir => {
-                if matches!(self.atab().loc, Location::Results { .. } | Location::Network(_)) {
+                if matches!(self.atab().loc, Location::Results { .. } | Location::Network(_) | Location::Shell { .. }) {
                     return;
                 }
                 self.dialog = Some(Dialog::input(InputKind::MkDir, "New folder (directory):", String::new(), Vec::new()));
@@ -2571,14 +2615,7 @@ impl App {
                     let _ = win::spawn_detached("explorer.exe", &format!("\"{}\"", dir.display()), None);
                 }
             }
-            OpenDesktop => {
-                if let Some(home) = std::env::var_os("USERPROFILE") {
-                    let candidates = [PathBuf::from(&home).join("Desktop"), PathBuf::from(&home).join("OneDrive").join("Desktop"), PathBuf::from(&home).join("OneDrive").join("Skrivbord")];
-                    if let Some(d) = candidates.into_iter().find(|p| p.is_dir()) {
-                        self.go(side, Location::fs(d), None);
-                    }
-                }
-            }
+            OpenDesktop => self.exec(ctx, OpenPlace(side, win::places::DESKTOP)),
             CmdHistory | CmdAddName | CmdAddPath | CmdCopyPath if !self.cfg.show_cmdline => {}
             CmdHistory => {
                 self.focus_command_line(ctx);
@@ -2725,6 +2762,9 @@ impl App {
 
     fn transfer_dialog(&mut self, mv: bool, same_dir: bool) {
         let side = self.active;
+        if same_dir && matches!(self.atab().loc, Location::Shell { .. }) {
+            return;
+        }
         let sources = self.sources(side);
         if sources.is_empty() {
             return;
@@ -2736,6 +2776,7 @@ impl App {
         } else {
             match &self.tab(side.other()).loc {
                 Location::Results { .. } | Location::Network(_) => self.atab().loc.display(),
+                Location::Shell { .. } => return,
                 other => other.display(),
             }
         };
@@ -2815,7 +2856,6 @@ impl App {
     }
 
     fn rename_current(&mut self, allow_dialog: bool) {
-        let side = self.active;
         let tab = self.atab();
         if !matches!(tab.loc, Location::Fs(_) | Location::Remote { .. }) || tab.entries.iter().filter(|e| e.selected).nth(1).is_some() {
             if allow_dialog {
@@ -2823,6 +2863,12 @@ impl App {
             }
             return;
         }
+        self.rename_cursor_entry();
+    }
+
+    fn rename_cursor_entry(&mut self) {
+        let side = self.active;
+        let tab = self.tab(side);
         let Some(e) = tab.cursor_entry().filter(|e| !e.is_parent && e.full_path.is_none()) else { return };
         self.rename = Some(InlineRename { side, index: tab.cursor, original: e.name.clone(), text: e.name.clone(), init: true });
     }
@@ -3365,6 +3411,32 @@ impl App {
         self.open_popup(items);
     }
 
+    fn open_places_menu(&mut self, side: Side) {
+        self.active = side;
+        self.focus = MainFocus::Panel;
+        if self.profile_name.is_none() {
+            // A domain display name lookup can block when disconnected.
+            self.profile_name = Some(std::env::var("USERNAME").unwrap_or_default());
+            let tx = self.bg_tx.clone();
+            let ctx = self.ctx_clone();
+            std::thread::spawn(move || {
+                if let Some(name) = win::places::display_name() {
+                    let _ = tx.send(BgMsg::ProfileName(name));
+                    ctx.request_repaint();
+                }
+            });
+        }
+        let items = win::places::entries().map(|(label, place)| {
+            let label = if place == win::places::PROFILE {
+                self.profile_name.as_deref().filter(|name| !name.is_empty()).unwrap_or(label)
+            } else {
+                label
+            };
+            PopupItem::new(label, "", Cmd::OpenPlace(side, place))
+        }).collect();
+        self.open_popup_with_placement(items, PopupPlacement::Places(side), 0);
+    }
+
     fn open_history_menu(&mut self, side: Side) {
         let tab = self.tab(side);
         let items: Vec<PopupItem> = tab
@@ -3661,7 +3733,7 @@ impl App {
             A::Delete { permanent } if !is_root => self.confirm_delete(vec![Source::Fs(p)], format!("the folder \"{name}\""), permanent),
             A::Transfer { mv } if !(mv && is_root) => {
                 let target = match &self.tab(side.other()).loc {
-                    Location::Results { .. } | Location::Network(_) => return,
+                    Location::Results { .. } | Location::Network(_) | Location::Shell { .. } => return,
                     other => format!("{}*.*", other.display()),
                 };
                 self.dialog = Some(Dialog::Transfer {
@@ -3692,7 +3764,7 @@ impl App {
                         self.reload_trees();
                         self.refresh_all();
                     }
-                    Ok(win::MenuOutcome::Cancelled) => {}
+                    Ok(win::MenuOutcome::Cancelled | win::MenuOutcome::OpenInPanel) => {}
                     Err(e) => self.toast(format!("Context menu: {e}")),
                 }
             }
@@ -3772,33 +3844,66 @@ impl App {
         use Cmd::*;
         let side = self.active;
         let tab = self.atab();
-        if matches!(tab.loc, Location::Network(_)) {
-            self.open_popup(vec![
-                PopupItem::new("Open", "Enter", Open),
-                PopupItem::new("Refresh", "F2", Reread),
-            ]);
+        let point = at.unwrap_or_else(|| {
+            let list = self.list_rects[side.index()];
+            self.cursor_rects[side.index()].map_or(list.left_top(), |r| {
+                egui::pos2(r.left() + r.width().min(60.0), r.bottom())
+            })
+        });
+        let client = ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32);
+        if matches!(tab.loc, Location::Network(_) | Location::Shell { .. }) {
+            let targets = tab.context_targets(at.is_some(), background);
+            let single = match targets.as_slice() {
+                [index] => Some((*index, &tab.entries[*index])),
+                _ => None,
+            };
+            // A Shell view may aggregate items from unrelated folders. Never send
+            // just part of the selection to a potentially destructive command.
+            if let Some(hwnd) = self.hwnd
+                && !targets.is_empty()
+                && let Some(ids) = targets.iter().map(|&i| tab.entries[i].shell_id()).collect::<Option<Vec<_>>>()
+            {
+                let folder = single.filter(|(_, e)| tab.loc.entry_dir(e).is_some());
+                match win::places::context_menu(hwnd, &ids, client, extended, folder.is_some()) {
+                    Ok(Some(win::MenuOutcome::OpenInPanel)) => {
+                        if let Some((index, _)) = folder {
+                            self.open_entry(side, index, false);
+                        }
+                        return;
+                    }
+                    Ok(Some(win::MenuOutcome::Invoked)) => return self.refresh_all(),
+                    Ok(Some(_)) => return,
+                    Err(e) => return self.error(format!("Context menu: {e}")),
+                    Ok(None) => {}
+                }
+            }
+            let mut items = Vec::new();
+            if let Some((index, entry)) = single
+                && index == tab.cursor
+                && !matches!(&tab.loc, Location::Shell { name, .. } if name == win::places::RECYCLE_BIN)
+                && (tab.loc.entry_dir(entry).is_some() || entry.full_path.is_some() || (!entry.is_dir && entry.shell_id().is_some()))
+            {
+                items.push(PopupItem::new("Open", "Enter", Open));
+            }
+            if targets.len() > 1 {
+                items.push(PopupItem::new("Copy Selected Names To Clipboard", "", CopyNames));
+            }
+            items.push(PopupItem::new("Refresh", "F2", Reread));
+            self.open_popup_at(items, point);
             return;
         }
         if let (Some(hwnd), true) = (self.hwnd, matches!(tab.loc, Location::Fs(_) | Location::Results { .. })) {
-            // A shifted click on an unmarked row targets that row without clearing other marks.
-            let mut paths: Vec<PathBuf> = if background {
-                Vec::new()
-            } else if extended && at.is_some() && let Some(entry) = tab.cursor_entry().filter(|e| !e.is_parent && !e.selected) {
-                tab.loc.child_path(entry).into_iter().collect()
-            } else {
-                self.sources(side).into_iter().filter_map(|s| if let Source::Fs(p) = s { Some(p) } else { None }).collect()
-            };
-            // The shell menu needs items from a single folder.
-            if let Some(parent) = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf) {
-                paths.retain(|p| p.parent() == Some(parent.as_path()));
+            let targets = tab.context_targets(at.is_some(), background);
+            let paths: Vec<_> = targets.iter().filter_map(|&i| tab.loc.child_path(&tab.entries[i])).collect();
+            if paths.len() != targets.len() || paths.windows(2).any(|p| p[0].parent() != p[1].parent()) {
+                // Search results and branch views can span multiple physical directories.
+                self.open_popup_at(vec![
+                    PopupItem::new("Copy Selected Names To Clipboard", "", CopyNames),
+                    PopupItem::new("Copy Names With Path To Clipboard", "", CopyFullNames),
+                    PopupItem::new("Refresh", "F2", Reread),
+                ], point);
+                return;
             }
-            let rh = crate::ui::file_row_height(self);
-            let point = at.unwrap_or_else(|| {
-                let r = self.list_rects[side.index()];
-                let row = tab.cursor.saturating_sub(tab.top) as f32;
-                egui::pos2(r.left() + 60.0, r.top() + (row + 1.0) * rh)
-            });
-            let client = ((point.x * self.ppp) as i32, (point.y * self.ppp) as i32);
             if paths.is_empty() {
                 // Nothing selected, or a click beside the files: the folder's
                 // own menu, as on the empty area in Explorer (New, Properties...).
@@ -3815,9 +3920,18 @@ impl App {
                 return;
             }
             match win::shell_context_menu(hwnd, &paths, Some(client), extended) {
-                Ok(win::MenuOutcome::Rename) => self.start_rename(),
+                Ok(win::MenuOutcome::Rename) => {
+                    if let [index] = targets.as_slice() {
+                        self.atab_mut().set_cursor(*index);
+                        if matches!(self.atab().loc, Location::Fs(_)) {
+                            self.rename_cursor_entry();
+                        } else {
+                            self.start_rename();
+                        }
+                    }
+                }
                 Ok(win::MenuOutcome::Invoked) => self.refresh_all(),
-                Ok(win::MenuOutcome::Cancelled) => {}
+                Ok(win::MenuOutcome::Cancelled | win::MenuOutcome::OpenInPanel) => {}
                 Err(e) => self.toast(format!("Context menu: {e}")),
             }
             return;
@@ -3844,11 +3958,7 @@ impl App {
             add("Open command prompt here", "", OpenTerminal);
         }
         add("Properties", "Alt+Enter", Properties);
-        let pos = at.unwrap_or_else(|| {
-            let r = self.list_rects[self.active.index()];
-            r.left_top() + egui::vec2(40.0, 20.0)
-        });
-        self.open_popup_at(items, pos);
+        self.open_popup_at(items, point);
     }
 }
 

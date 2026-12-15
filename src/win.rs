@@ -4,6 +4,7 @@
 pub mod admin_listing;
 pub mod file_operation;
 mod menu_site;
+pub mod places;
 
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -41,6 +42,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MEASUREITEM, WM_MENUCHAR, WM_RBUTTONDOWN, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 use windows::core::PCWSTR;
+
+const WINDOWS_EPOCH_OFFSET: std::time::Duration = std::time::Duration::from_secs(11_644_473_600);
+
+fn time_from_ticks(ticks: u64) -> Option<std::time::SystemTime> {
+    (std::time::UNIX_EPOCH - WINDOWS_EPOCH_OFFSET)
+        .checked_add(std::time::Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100))
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -111,7 +119,7 @@ pub fn mapped_drive_path(letter: char) -> Option<String> {
 }
 
 /// Lists network folders exposed by Windows Shell. Call on a listing thread.
-pub fn shell_network_folders(host: Option<&str>) -> Result<Vec<String>, String> {
+pub fn shell_network_folders(host: Option<&str>) -> Result<Vec<(String, Option<places::ShellId>)>, String> {
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_HIDDEN};
     use windows::Win32::UI::Shell::{
@@ -121,7 +129,7 @@ pub fn shell_network_folders(host: Option<&str>) -> Result<Vec<String>, String> 
 
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().map_err(|e| e.message())?;
-        let result = (|| -> windows::core::Result<Vec<String>> {
+        let result = (|| -> windows::core::Result<_> {
             let folder: IShellItem = match host {
                 Some(host) => SHCreateItemFromParsingName(pcwstr(&wide(&format!(r"\\{host}"))), None)?,
                 None => SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)?,
@@ -138,7 +146,9 @@ pub fn shell_network_folders(host: Option<&str>) -> Result<Vec<String>, String> 
                 if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH).or_else(|_| item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)) {
                     let path = name.to_string();
                     CoTaskMemFree(Some(name.0.cast()));
-                    paths.extend(path.ok());
+                    if let Ok(path) = path {
+                        paths.push((path, places::ShellId::from_item(&item).ok()));
+                    }
                 }
             }
             Ok(paths)
@@ -1020,6 +1030,7 @@ fn forward_menu_msg(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT>
 pub enum MenuOutcome {
     Cancelled,
     Invoked,
+    OpenInPanel,
     /// The user picked "Rename"; the file manager renames inline itself.
     Rename,
 }
@@ -1098,7 +1109,7 @@ pub fn shell_context_menu(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32,
     }
     with_shell_items(paths, |folder, children| unsafe {
         let cm: IContextMenu = folder.GetUIObjectOf(hwnd, children, None)?;
-        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN)
+        track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false)
     })
 }
 
@@ -1107,13 +1118,13 @@ pub fn shell_context_menu(hwnd: HWND, paths: &[PathBuf], client_pt: Option<(i32,
 pub fn shell_background_menu(hwnd: HWND, dir: &Path, client_pt: Option<(i32, i32)>, extended: bool) -> Result<MenuOutcome, String> {
     use windows::Win32::UI::Shell::CMF_CANRENAME;
     let (cm, _site) = folder_background_menu(hwnd, dir)?;
-    unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN) }.map_err(|e| e.message())
+    unsafe { track_shell_menu(hwnd, &cm, client_pt, shell_menu_flags(extended) | CMF_CANRENAME, TPM_TOPALIGN, false) }.map_err(|e| e.message())
 }
 
 /// Shows the Windows Recycle Bin menu above the Delete button.
 pub fn shell_recycle_bin_menu(hwnd: HWND, client_pt: (i32, i32), extended: bool) -> Result<(), String> {
     let cm = recycle_bin_menu(hwnd).map_err(|e| e.message())?;
-    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN) }.map(|_| ()).map_err(|e| e.message())
+    unsafe { track_shell_menu(hwnd, &cm, Some(client_pt), shell_menu_flags(extended), TPM_BOTTOMALIGN, false) }.map(|_| ()).map_err(|e| e.message())
 }
 
 fn recycle_bin_menu(hwnd: HWND) -> windows::core::Result<windows::Win32::UI::Shell::IContextMenu> {
@@ -1158,6 +1169,7 @@ fn shell_menu_flags(extended: bool) -> u32 {
 /// runs the chosen command.
 unsafe fn track_shell_menu(
     hwnd: HWND, cm: &windows::Win32::UI::Shell::IContextMenu, client_pt: Option<(i32, i32)>, flags: u32, alignment: TRACK_POPUP_MENU_FLAGS,
+    open_in_panel: bool,
 ) -> windows::core::Result<MenuOutcome> {
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::UI::Shell::{
@@ -1189,11 +1201,14 @@ unsafe fn track_shell_menu(
         let outcome = if cmd > 0 {
             let id = (cmd - 1) as usize;
             let mut verb = [0u16; 64];
-            let is_rename = cm.GetCommandString(id, GCS_VERBW, None, PSTR(verb.as_mut_ptr() as *mut u8), verb.len() as u32).is_ok() && {
-                let len = verb.iter().position(|&c| c == 0).unwrap_or(0);
-                String::from_utf16_lossy(&verb[..len]).eq_ignore_ascii_case("rename")
+            let verb = if cm.GetCommandString(id, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).is_ok() {
+                String::from_utf16_lossy(&verb).trim_end_matches('\0').to_ascii_lowercase()
+            } else {
+                String::new()
             };
-            if is_rename {
+            if open_in_panel && matches!(verb.as_str(), "open" | "explore") {
+                MenuOutcome::OpenInPanel
+            } else if verb == "rename" {
                 MenuOutcome::Rename
             } else {
                 let info = CMINVOKECOMMANDINFOEX {

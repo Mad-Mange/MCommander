@@ -44,6 +44,8 @@ pub enum Cmd {
     HistoryBack,
     HistoryForward,
     HistoryMenu,
+    PlacesMenu(Side),
+    OpenPlace(Side, crate::win::places::Place),
     DriveMenu(Side),
     GotoDrive(Side, char),
     GotoPath(String),

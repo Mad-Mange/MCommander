@@ -132,10 +132,45 @@ pub fn read_remote(conn: &crate::remote::Connection, path: &str, opts: ListOptio
     Ok((out, None))
 }
 
+pub fn read_shell(loc: &Location, opts: ListOptions) -> Listing {
+    use crate::format::ATTR_DIRECTORY;
+    use std::os::windows::fs::MetadataExt;
+    let Location::Shell { name, title, .. } = loc else { unreachable!() };
+    let parent = Arc::new(loc.clone());
+    let mut entries = vec![FileEntry::parent_entry(None, ATTR_DIRECTORY)];
+    crate::win::places::enumerate(name, opts.show_hidden, |item| {
+        let mut path = item.path;
+        // A drive root is a navigation link, never a candidate for Delete or Move.
+        let navigation = if path.as_ref().is_some_and(|p| p.parent().is_none()) {
+            path.take().map(Location::fs)
+        } else {
+            item.parsing_name.filter(|id| id != name).map(|id| Location::Shell {
+                title: item.label.clone(), name: id, parent: Some(parent.clone()),
+            })
+        };
+        let meta = path.as_ref().and_then(|p| std::fs::symlink_metadata(p).ok());
+        let is_dir = navigation.is_some() || meta.as_ref().map_or(item.directory, |m| m.is_dir());
+        let attrs = meta.as_ref().map_or(if is_dir { ATTR_DIRECTORY } else { 0 }, |m| m.file_attributes());
+        if !opts.shows(attrs) {
+            return;
+        }
+        let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or(item.label);
+        let shell = Some(Arc::new(vfs::ShellTarget { navigation, id: item.id, original_path: item.original_path }));
+        entries.push(FileEntry {
+            name, is_dir, is_parent: false, attrs,
+            size: if is_dir { 0 } else { meta.as_ref().map_or(item.size, |m| m.file_size()) },
+            modified: meta.and_then(|m| m.modified().ok()).or(item.modified),
+            selected: false, dir_size: None, full_path: path, shell, display: None, mode: None,
+        });
+    }).map_err(|e| format!("{title}: {e}"))?;
+    Ok((entries, None))
+}
+
 pub fn read_network(host: Option<&str>, mapped: &[String]) -> Listing {
     let shell = crate::win::shell_network_folders(host);
-    let paths = shell.iter().flatten().chain(mapped).map(String::as_str);
-    let entries = network_entries(host, paths);
+    let paths = shell.iter().flatten().map(|(path, id)| (path.as_str(), id.clone()))
+        .chain(mapped.iter().map(|path| (path.as_str(), None)));
+    let entries = network_rows(host, paths);
     if entries.len() == 1 && host.is_some() {
         shell.map_err(|e| format!("{}: {e}", Location::Network(host.map(str::to_owned)).display()))?;
     }
@@ -143,9 +178,13 @@ pub fn read_network(host: Option<&str>, mapped: &[String]) -> Listing {
 }
 
 pub fn network_entries<'a>(host: Option<&str>, paths: impl IntoIterator<Item = &'a str>) -> Vec<FileEntry> {
+    network_rows(host, paths.into_iter().map(|path| (path, None)))
+}
+
+fn network_rows<'a>(host: Option<&str>, paths: impl IntoIterator<Item = (&'a str, Option<crate::win::places::ShellId>)>) -> Vec<FileEntry> {
     let mut names = HashSet::new();
     let mut entries = vec![FileEntry::parent_entry(None, crate::format::ATTR_DIRECTORY)];
-    for path in paths {
+    for (path, id) in paths {
         let Some((computer, child)) = vfs::unc_parts(path) else { continue };
         let name = match host {
             None => computer,
@@ -155,6 +194,11 @@ pub fn network_entries<'a>(host: Option<&str>, paths: impl IntoIterator<Item = &
         if name.is_empty() || matches!(name, "." | "..") || !names.insert(name.to_ascii_lowercase()) {
             continue;
         }
+        // A mapped share can also supply a computer name. Its menu would target the wrong row.
+        let exact = if host.is_some() { child == name } else { child.is_empty() };
+        let shell = id.filter(|_| exact).map(|id| Arc::new(vfs::ShellTarget {
+            id: Some(id), navigation: None, original_path: None,
+        }));
         entries.push(FileEntry {
             name: name.to_owned(),
             is_dir: true,
@@ -164,6 +208,7 @@ pub fn network_entries<'a>(host: Option<&str>, paths: impl IntoIterator<Item = &
             attrs: crate::format::ATTR_DIRECTORY,
             selected: false,
             dir_size: None,
+            shell,
             full_path: None,
             display: None,
             mode: None,
@@ -192,7 +237,7 @@ pub struct Tab {
     pub history: Vec<Location>,
     pub hist_pos: usize,
     pub error: Option<String>,
-    pub saved_selection: Vec<String>,
+    saved_selection: Vec<EntryKey>,
     pub zip: Option<Arc<ArchiveIndex>>,
     /// Anchor for Shift+click range selection.
     pub anchor: Option<usize>,
@@ -261,6 +306,7 @@ impl Tab {
                 Ok((vfs::list_archive(&idx, inner), Some(idx)))
             }
             Location::Results { items, .. } => Ok((vfs::list_results(items), None)),
+            Location::Shell { .. } => read_shell(loc, opts),
             Location::Network(host) => read_network(host.as_deref(), &[]),
             Location::Remote { conn, path } => read_remote(conn, path, opts),
         }
@@ -344,9 +390,9 @@ impl Tab {
         if matches!(&listing, Err(e) if e.denied.is_some() && !self.entries.is_empty()) {
             return listing.err();
         }
-        let cursor_name = self.cursor_entry().map(|e| e.name.clone());
-        let selected: HashSet<String> = self.entries.iter().filter(|e| e.selected).map(|e| key_of(e)).collect();
-        let sizes: HashMap<String, u64> =
+        let cursor_key = self.cursor_entry().map(key_of);
+        let selected: HashSet<_> = self.entries.iter().filter(|e| e.selected).map(key_of).collect();
+        let sizes: HashMap<_, u64> =
             self.entries.iter().filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();
         let old_cursor = self.cursor;
         match listing {
@@ -361,8 +407,8 @@ impl Tab {
                 self.zip = zip;
                 self.error = None;
                 self.apply(entries);
-                self.cursor = cursor_name
-                    .and_then(|n| self.index_of(&n))
+                self.cursor = cursor_key
+                    .and_then(|key| self.index_of_key(&key))
                     .unwrap_or_else(|| old_cursor.min(self.entries.len().saturating_sub(1)));
                 self.loaded_at = Instant::now();
             }
@@ -405,10 +451,18 @@ impl Tab {
 
     /// Re-sorts / re-filters without touching the disk.
     pub fn resort(&mut self) {
-        let cursor_name = self.cursor_entry().map(|e| e.name.clone());
+        let cursor_key = self.cursor_entry().map(key_of);
         vfs::sort_entries(&mut self.entries, self.sort);
-        self.cursor = cursor_name.and_then(|n| self.index_of(&n)).unwrap_or(0);
+        self.cursor = cursor_key.and_then(|key| self.index_of_key(&key)).unwrap_or(0);
         self.follow_cursor = true;
+    }
+
+    fn index_of_key(&self, key: &EntryKey) -> Option<usize> {
+        match key {
+            EntryKey::Name(name) => self.index_of(name),
+            EntryKey::Path(path) => self.entries.iter().position(|e| e.full_path.as_ref() == Some(path)),
+            EntryKey::Shell(id) => self.entries.iter().position(|e| e.shell_id() == Some(id)),
+        }
     }
 
     pub fn index_of(&self, name: &str) -> Option<usize> {
@@ -450,6 +504,16 @@ impl Tab {
         match self.cursor_entry() {
             Some(e) if !e.is_parent => vec![self.cursor],
             _ => Vec::new(),
+        }
+    }
+
+    pub fn context_targets(&self, pointer: bool, background: bool) -> Vec<usize> {
+        if background {
+            Vec::new()
+        } else if pointer && self.cursor_entry().is_some_and(|e| !e.is_parent && !e.selected) {
+            vec![self.cursor]
+        } else {
+            self.targets()
         }
     }
 
@@ -519,13 +583,13 @@ impl Tab {
     }
 
     pub fn save_selection(&mut self) {
-        self.saved_selection = self.entries.iter().filter(|e| e.selected).map(|e| e.name.clone()).collect();
+        self.saved_selection = self.entries.iter().filter(|e| e.selected).map(key_of).collect();
     }
 
     pub fn restore_selection(&mut self) {
-        let set: HashSet<&String> = self.saved_selection.iter().collect();
+        let set: HashSet<_> = self.saved_selection.iter().collect();
         for e in self.entries.iter_mut() {
-            e.selected = set.contains(&e.name);
+            e.selected = set.contains(&key_of(e));
         }
     }
 
@@ -592,10 +656,20 @@ impl Tab {
     }
 }
 
-fn key_of(e: &FileEntry) -> String {
-    match &e.full_path {
-        Some(p) => p.to_string_lossy().into_owned(),
-        None => e.name.clone(),
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum EntryKey {
+    Name(String),
+    Path(PathBuf),
+    Shell(crate::win::places::ShellId),
+}
+
+fn key_of(e: &FileEntry) -> EntryKey {
+    if let Some(id) = e.shell_id() {
+        EntryKey::Shell(id.clone())
+    } else if let Some(p) = &e.full_path {
+        EntryKey::Path(p.clone())
+    } else {
+        EntryKey::Name(e.name.clone())
     }
 }
 
@@ -688,6 +762,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_listing_preserves_real_targets_and_unicode_names() {
+        let dir = tempfile::tempdir().unwrap();
+        // The shell expands the short profile alias often present in %TEMP%.
+        let root = vfs::normalize_dir(&dir.path().canonicalize().unwrap());
+        let child = root.join("Новая папка");
+        let file = root.join("Мой файл.txt");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(&file, b"abc").unwrap();
+        let loc = Location::Shell { title: "Test".into(), name: dir.path().to_string_lossy().into_owned(), parent: None };
+        let (entries, _) = read_shell(&loc, ListOptions::default()).unwrap();
+        assert!(entries[0].is_parent);
+        let folder = entries.iter().find(|e| e.name == "Новая папка").unwrap();
+        assert_eq!(loc.entry_dir(folder), Some(Location::fs(child)));
+        let entry = entries.iter().find(|e| e.name == "Мой файл.txt").unwrap();
+        assert_eq!(entry.size, 3);
+        assert_eq!(loc.child_path(entry), Some(file));
+        assert!(loc.entry_dir(entry).is_none());
+    }
+
+    #[test]
     fn network_entries_include_mapped_computers_and_only_the_selected_computers_shares() {
         let paths = [r"\\Office", r"\\office\Documents\subdir", r"\\Office\Documents", r"\\Office\Images", r"\\Backup\Data", "::{shell-folder}"];
         let names = |host| network_entries(host, paths).into_iter().map(|e| e.name).collect::<Vec<_>>();
@@ -705,6 +799,23 @@ mod tests {
         let mut tab = Tab::new(Location::fs(dir.path()), SortSpec::default(), ViewMode::Full);
         tab.go(Location::fs(dir.path()), None, ListOptions::default(), &mut zips).unwrap();
         (dir, tab, zips)
+    }
+
+    #[test]
+    fn context_menu_targets_clicked_row_or_marked_group() {
+        let (_d, mut tab, _) = tab_with_files();
+        tab.toggle(1);
+        tab.toggle(3);
+        tab.set_cursor(1);
+        assert_eq!(tab.context_targets(true, false), [1, 3]);
+        tab.set_cursor(2);
+        assert_eq!(tab.context_targets(true, false), [2]);
+        assert_eq!(tab.context_targets(false, false), [1, 3]);
+        assert!(tab.context_targets(true, true).is_empty());
+        tab.select_all(false, true);
+        assert_eq!(tab.context_targets(false, false), [2]);
+        tab.set_cursor(0);
+        assert!(tab.context_targets(false, false).is_empty());
     }
 
     #[test]

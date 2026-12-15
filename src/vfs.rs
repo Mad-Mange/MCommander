@@ -16,6 +16,8 @@ pub enum Location {
     Archive { archive: PathBuf, inner: String },
     /// A flat list of search results.
     Results { title: String, items: Arc<Vec<PathBuf>> },
+    /// A Windows namespace folder. Its parsing name is not a filesystem path.
+    Shell { title: String, name: String, parent: Option<Arc<Location>> },
     /// Windows Network, or the shared folders on a selected computer.
     Network(Option<String>),
     /// A directory on an FTP/SFTP server; `path` is absolute and uses `/`.
@@ -41,6 +43,10 @@ impl Location {
                 s
             }
             Location::Results { title, .. } => format!("{title}\\"),
+            Location::Shell { title, parent, .. } => match parent {
+                Some(up) => format!("{}{title}\\", up.display()),
+                None => format!("{title}\\"),
+            },
             Location::Network(None) => r"\\Network\".into(),
             Location::Network(Some(host)) => format!("\\\\{host}\\"),
             Location::Remote { conn, path } => format!("{}{}", conn.url_prefix(), if path.ends_with('/') { path.clone() } else { format!("{path}/") }),
@@ -61,7 +67,7 @@ impl Location {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             },
-            Location::Results { title, .. } => title.clone(),
+            Location::Results { title, .. } | Location::Shell { title, .. } => title.clone(),
             Location::Network(host) => host.clone().unwrap_or_else(|| "Network".into()),
             Location::Remote { conn, path } => match crate::remote::split(path) {
                 Some((_, name)) => name,
@@ -87,7 +93,7 @@ impl Location {
         match self {
             Location::Fs(p) => Some(p.clone()),
             Location::Archive { archive, .. } => archive.parent().map(Path::to_path_buf),
-            Location::Results { .. } | Location::Network(_) | Location::Remote { .. } => None,
+            Location::Results { .. } | Location::Shell { .. } | Location::Network(_) | Location::Remote { .. } => None,
         }
     }
 
@@ -104,7 +110,7 @@ impl Location {
         let p = match self {
             Location::Fs(p) => p.as_path(),
             Location::Archive { archive, .. } => archive.as_path(),
-            Location::Results { .. } | Location::Network(_) | Location::Remote { .. } => return None,
+            Location::Results { .. } | Location::Shell { .. } | Location::Network(_) | Location::Remote { .. } => return None,
         };
         let s = p.to_string_lossy();
         let mut chars = s.chars();
@@ -142,6 +148,7 @@ impl Location {
                 }
             }
             Location::Results { .. } | Location::Network(None) => None,
+            Location::Shell { title, parent, .. } => Some((parent.as_deref()?.clone(), title.clone())),
             Location::Network(Some(host)) => Some((Location::Network(None), host.clone())),
             Location::Remote { conn, path } => {
                 let (up, name) = crate::remote::split(path)?;
@@ -155,9 +162,23 @@ impl Location {
             Location::Fs(p) => Location::Fs(root_of(p)),
             Location::Archive { archive, .. } => Location::Fs(root_of(archive)),
             Location::Results { .. } => self.clone(),
+            Location::Shell { parent, .. } => parent.as_ref().map_or_else(|| self.clone(), |p| p.root()),
             Location::Network(_) => Location::Network(None),
             Location::Remote { conn, .. } => Location::Remote { conn: conn.clone(), path: "/".into() },
         }
+    }
+
+    pub fn entry_dir(&self, entry: &FileEntry) -> Option<Location> {
+        if !entry.is_dir || entry.is_parent {
+            return None;
+        }
+        if let Some(target) = entry.navigation() {
+            return Some(target.clone());
+        }
+        if let Some(path) = &entry.full_path {
+            return Some(Location::fs(path));
+        }
+        (!matches!(self, Location::Shell { .. })).then(|| self.child_dir(&entry.name))
     }
 
     pub fn child_dir(&self, name: &str) -> Location {
@@ -167,7 +188,7 @@ impl Location {
                 archive: archive.clone(),
                 inner: if inner.is_empty() { name.to_string() } else { format!("{inner}/{name}") },
             },
-            Location::Results { .. } => self.clone(),
+            Location::Results { .. } | Location::Shell { .. } => self.clone(),
             Location::Network(None) => Location::Network(Some(name.to_owned())),
             Location::Network(Some(host)) => Location::fs(format!(r"\\{host}\{name}\")),
             Location::Remote { conn, path } => Location::Remote { conn: conn.clone(), path: crate::remote::join(path, name) },
@@ -266,6 +287,14 @@ pub fn root_of(p: &Path) -> PathBuf {
 }
 
 #[derive(Clone, Debug)]
+pub struct ShellTarget {
+    pub navigation: Option<Location>,
+    pub id: Option<crate::win::places::ShellId>,
+    /// For display only. Never use an original path as the target of a Recycle Bin operation.
+    pub original_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
 pub struct FileEntry {
     pub name: String,
     pub is_dir: bool,
@@ -278,6 +307,8 @@ pub struct FileEntry {
     pub dir_size: Option<u64>,
     /// Set for entries that live elsewhere (search results, branch view).
     pub full_path: Option<PathBuf>,
+    /// Shell targets are never filesystem operation sources.
+    pub shell: Option<Arc<ShellTarget>>,
     /// Name shown in branch view (relative path); defaults to `name`.
     pub display: Option<String>,
     /// Unix permission bits of entries on SFTP/FTP servers.
@@ -285,6 +316,14 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
+    pub fn navigation(&self) -> Option<&Location> {
+        self.shell.as_ref()?.navigation.as_ref()
+    }
+
+    pub fn shell_id(&self) -> Option<&crate::win::places::ShellId> {
+        self.shell.as_ref()?.id.as_ref()
+    }
+
     pub fn parent_entry(modified: Option<SystemTime>, attrs: u32) -> FileEntry {
         FileEntry {
             name: "..".into(),
@@ -295,6 +334,7 @@ impl FileEntry {
             attrs,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,
@@ -458,6 +498,7 @@ pub fn list_fs(dir: &Path, opts: ListOptions) -> std::io::Result<Vec<FileEntry>>
             attrs,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,
@@ -491,6 +532,7 @@ pub fn list_results(items: &[PathBuf]) -> Vec<FileEntry> {
                 attrs,
                 selected: false,
                 dir_size: None,
+                shell: None,
                 full_path: Some(p.clone()),
                 display: Some(p.to_string_lossy().into_owned()),
                 mode: None,
@@ -683,6 +725,7 @@ mod tests {
             attrs: 0,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,

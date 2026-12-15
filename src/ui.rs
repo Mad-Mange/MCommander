@@ -507,6 +507,10 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     }
     // Volume label and free space.
     let network = loc.is_windows_network();
+    if matches!(loc, Location::Shell { .. }) {
+        let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
+        paint_icons::paint(ui.painter(), icon_r, Icon::Folder, pal.text);
+    }
     if loc.remote().is_some() || network {
         let icon_r = Rect::from_min_size(pos2(combo.left() + 3.0, combo.center().y - 8.0), vec2(16.0, 16.0));
         paint_icons::paint(ui.painter(), icon_r, Icon::Network, pal.text);
@@ -515,7 +519,10 @@ fn info_line(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
         }
     }
     let text = match (&loc, letter) {
-        (Location::Results { title, .. }, _) => title.clone(),
+        (Location::Shell { title, .. }, _) if app.tab(side).loading.is_none() && app.tab(side).entries.iter().all(|e| e.is_parent) => {
+            format!("{title} — No items to display")
+        }
+        (Location::Results { title, .. } | Location::Shell { title, .. }, _) => title.clone(),
         (Location::Network(None), _) if app.tab(side).loading.is_none() && app.tab(side).entries.iter().all(|e| e.is_parent) => {
             "No network computers found".into()
         }
@@ -612,13 +619,18 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if let Some(q) = &tab.quick_filter {
         suffix.push_str(&format!("  [filter: {q}]"));
     }
-    // Left: tiny triangle like TC (opens history).
+    // Left: Explorer locations for this panel.
     let tri = Rect::from_min_size(rect.min, vec2(14.0, rect.height()));
-    let tri_resp = ui.interact(tri, egui::Id::unique(("hdrhist", side.index())), Sense::click());
+    let tri_resp = ui.interact(tri, egui::Id::unique(("hdrplaces", side.index())), Sense::click());
+    let places_open = matches!(app.popup.as_ref().map(|p| p.placement), Some(PopupPlacement::Places(s)) if s == side);
+    if places_open || tri_resp.hovered() {
+        ui.painter().rect_filled(tri, 0.0, pal.hover.gamma_multiply(0.6));
+    }
     ui.painter().text(tri.center(), Align2::CENTER_CENTER, "\u{25BC}", FontId::proportional(app.cfg.font_size - 3.5), pal.header_text);
-    if tri_resp.clicked() {
-        app.active = side;
-        app.pending.push(Cmd::HistoryMenu);
+    if places_open && tri_resp.clicked() {
+        app.popup = None;
+    } else if !places_open && tri_resp.on_hover_text("Explorer locations").clicked() {
+        app.pending.push(Cmd::PlacesMenu(side));
     }
     let text_rect = Rect::from_min_max(pos2(tri.right(), rect.top()), pos2(rect.right() - 40.0, rect.bottom()));
     if app.path_edit.as_ref().is_some_and(|e| e.side == side) {
@@ -930,6 +942,10 @@ fn draw_icon(app: &mut App, ui: &Ui, r: Rect, e: &FileEntry, full: Option<std::p
         paint_icons::paint(ui.painter(), r, Icon::Network, app.pal.text);
         return;
     }
+    if let Some(letter) = e.navigation().and_then(Location::drive_letter) {
+        paint_drive_icon(&mut app.icons, ui.painter(), letter, r, app.pal.text);
+        return;
+    }
     match app.icons.for_entry(e, full.as_deref()) {
         Some(tex) => {
             let tint = if e.is_hidden() { Color32::from_white_alpha(140) } else { Color32::WHITE };
@@ -1227,12 +1243,16 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         Rect::from_min_size(origin, cell)
     };
     let cursor = app.tab(side).cursor;
+    app.cursor_rects[side.index()] = None;
     let mut active_name = None;
     for i in top..(top + visible_count).min(n) {
         let e = app.tab(side).entries[i].clone();
         let is_current = i == cursor && active_panel;
         if view == ViewMode::Thumbs {
             let r = thumb_cell_rect(i - top);
+            if i == cursor {
+                app.cursor_rects[side.index()] = Some(r.intersect(list_rect));
+            }
             let name = draw_thumb_cell(app, ui, &painter, r, &e, &loc, is_current, renaming == Some(i));
             if is_current {
                 active_name = name;
@@ -1247,6 +1267,9 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
             ViewMode::Brief => (brief_cell_rect(i - top), col_w),
             ViewMode::Thumbs => unreachable!("drawn above"),
         };
+        if i == cursor {
+            app.cursor_rects[side.index()] = Some(row_rect.intersect(list_rect));
+        }
         if is_current {
             painter.rect_filled(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, pal.cursor_fill);
             painter.rect_stroke(row_rect.shrink2(vec2(1.0, 0.0)), 0.0, Stroke::new(1.0, pal.cursor_border), StrokeKind::Inside);
@@ -1268,7 +1291,11 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         } else {
             name_painter.layout_no_wrap(name, fnt.clone(), color)
         };
-        if galley.elided {
+        if let Some(original) = e.shell.as_ref().and_then(|s| s.original_path.as_ref()) {
+            ui.interact(name_rect, resp.id.with(("original-path", i)), Sense::hover()).on_hover_ui(|ui| {
+                ui.add(egui::Label::new(original.display().to_string()).wrap());
+            });
+        } else if galley.elided {
             ui.interact(name_rect, resp.id.with(("brief-name", i)), Sense::hover()).on_hover_ui(|ui| {
                 ui.add(egui::Label::new(galley.text()).wrap());
             });
@@ -1873,7 +1900,7 @@ fn draw_drag_overlay(app: &mut App, ui: &mut Ui) {
         .cloned();
     let dest_loc = match over_dir {
         Some(e) if e.is_parent => tab.loc.parent().map(|(l, _)| l),
-        Some(e) => Some(tab.loc.child_dir(&e.name)),
+        Some(e) => tab.loc.entry_dir(&e),
         // A folder from a tree may also go into its own panel's directory.
         None if ts != drag.side || !drag.paths.is_empty() => Some(tab.loc.clone()),
         None => None,
@@ -1986,13 +2013,15 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let row_h = layout.height();
     let main_menu = popup.menu.is_some();
     let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
+    let places_menu = matches!(popup.placement, PopupPlacement::Places(_));
     if drive_menu {
         layout.column = DRIVE_MENU_ICON_COLUMN;
-    } else if was_history {
+    } else if was_history || places_menu {
         layout.column = 0.0;
     }
     let anchor = match popup.placement {
         PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
+        PopupPlacement::Places(side) => ctx.read_response(egui::Id::unique(("hdrplaces", side.index()))),
         PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline-preview")),
         _ => None,
     };
@@ -2000,7 +2029,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         (field.rect.width() - margin.x).max(1.0)
     } else {
         layout.width(ctx, popup.items.iter().map(|i| (i.label.as_str(), i.detail.as_str())))
-            .clamp(200.0, (screen.width() - 20.0).max(200.0))
+            .clamp(if places_menu { 112.0 } else { 200.0 }, (screen.width() - 20.0).max(200.0))
     }.min((screen.width() - margin.x).max(1.0));
 
     let mut render_items = |ui: &mut Ui, max_h: f32| {
@@ -2068,14 +2097,14 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
             }
         }
     };
-    let area = if let Some(anchor) = anchor {
+    let area = if let Some(anchor) = &anchor {
         const GAP: f32 = 2.0;
         let above = anchor.rect.top() - screen.top() - GAP;
         let below = screen.bottom() - anchor.rect.bottom() - GAP;
         let wanted = n as f32 * row_h + (n - 1) as f32 * style.spacing.item_spacing.y + margin.y;
         let open_above = if was_history { above >= wanted || above >= below } else { below < wanted && above > below };
         let (align, height) = if open_above { (egui::RectAlign::TOP_START, above) } else { (egui::RectAlign::BOTTOM_START, below) };
-        egui::Popup::from_response(&anchor)
+        egui::Popup::from_response(anchor)
             .align(align)
             .align_alternatives(&[])
             .gap(GAP)
@@ -2086,7 +2115,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     } else {
         let pos = popup.menu.and_then(|index| app.menu_rects.get(index)).map(|r| r.left_bottom()).unwrap_or_else(|| match popup.placement {
             PopupPlacement::Point(pos) => pos,
-            PopupPlacement::Drive(side) => app.panel_rects[side.index()].left_top() + vec2(4.0, 40.0),
+            PopupPlacement::Drive(side) | PopupPlacement::Places(side) => app.panel_rects[side.index()].left_top() + vec2(4.0, 40.0),
             PopupPlacement::CommandHistory => app.list_rects[app.active.index()].left_bottom() + vec2(20.0, -(20.0 * n.min(15) as f32 + 30.0)),
         });
         let bounds = if main_menu { screen.with_min_y(pos.y.clamp(screen.top(), screen.bottom())) } else { screen };
@@ -2105,6 +2134,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         && popup.opened.elapsed() > std::time::Duration::from_millis(150)
         && ctx.pointer_interact_pos().is_some_and(|p| {
             area.as_ref().is_some_and(|a| !a.response.rect.contains(p))
+                && !(places_menu && anchor.as_ref().is_some_and(|button| button.rect.contains(p)))
                 && !(main_menu && app.menu_rects.iter().any(|rect| rect.contains(p)))
         });
     if clicked_outside {
@@ -3443,6 +3473,129 @@ mod tests {
     }
 
     #[test]
+    fn panel_header_places_and_history_are_separate_on_both_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let click = |app: &mut App, id| {
+            let pos = ctx.read_response(id).unwrap().rect.center();
+            for pressed in [true, false] {
+                draw_frame(app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
+            }
+            draw_frame(app, &ctx, vec![]);
+            draw_frame(app, &ctx, vec![]);
+        };
+        draw_frame(&mut app, &ctx, vec![]);
+        for side in [Side::Left, Side::Right] {
+            let other = app.tab(side.other()).loc.clone();
+            let id = egui::Id::unique(("hdrplaces", side.index()));
+            click(&mut app, id);
+            assert!(app.popup.is_some());
+            click(&mut app, id);
+            assert!(app.popup.is_none());
+            click(&mut app, id);
+            let popup = app.popup.as_ref().unwrap();
+            assert!(matches!(popup.placement, PopupPlacement::Places(s) if s == side));
+            assert_eq!(app.active, side);
+            assert_eq!(popup.items[0].label, "Home");
+            assert_eq!(popup.items.last().unwrap().label, "Recycle Bin");
+            let profile = popup.items.iter().position(|i| i.cmd == Some(Cmd::OpenPlace(side, crate::win::places::PROFILE))).unwrap();
+            assert!(!popup.items[profile].label.is_empty());
+            let anchor = ctx.read_response(id).unwrap();
+            let bounds = ctx.read_response(egui::Popup::default_response_id(&anchor)).unwrap().rect;
+            assert!((bounds.left() - anchor.rect.left()).abs() < 1.0 && bounds.top() >= anchor.rect.bottom());
+            for _ in 0..profile {
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+            }
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            assert!(app.popup.is_none());
+            assert_eq!(app.tab(side).loc, Location::fs(std::env::var_os("USERPROFILE").unwrap()));
+            assert_eq!(app.tab(side.other()).loc, other);
+
+            click(&mut app, egui::Id::unique(("hdrbtn", side.index(), 1usize)));
+            let history = app.popup.as_ref().unwrap();
+            assert!(history.items.iter().all(|i| matches!(i.cmd, Some(Cmd::HistoryGoto(_)))));
+            assert_eq!(history.items.len(), 2);
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+            draw_frame(&mut app, &ctx, modified_key(Key::ArrowDown, egui::Modifiers::ALT));
+            assert!(matches!(app.popup.as_ref().unwrap().items[0].cmd, Some(Cmd::HistoryGoto(1))));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Escape));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows profile with available personal folders and network discovery"]
+    fn live_panel_places_open_in_the_selected_tab() {
+        use crate::win::places::{self, Place};
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap() };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        let wait = |app: &mut App, label: &str| {
+            let start = std::time::Instant::now();
+            while app.atab().loading.is_some() {
+                assert!(start.elapsed().as_secs() < 45, "{label} timed out");
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                draw_frame(app, &ctx, vec![]);
+            }
+            if let Some(crate::dialogs::Dialog::Message { text, .. }) = &app.dialog {
+                panic!("{label}: {text}");
+            }
+            assert!(app.dialog.is_none() && app.atab().error.is_none(), "{label}");
+        };
+        draw_frame(&mut app, &ctx, vec![]);
+        for (index, (label, place)) in places::entries().enumerate() {
+            let side = if index % 2 == 0 { Side::Left } else { Side::Right };
+            let other = app.tab(side.other()).loc.clone();
+            let tab_id = app.tab(side).id;
+            let anchor = ctx.read_response(egui::Id::unique(("hdrplaces", side.index()))).unwrap();
+            for pressed in [true, false] {
+                draw_frame(&mut app, &ctx, pointer_button(anchor.rect.center(), pressed, egui::Modifiers::NONE));
+            }
+            draw_frame(&mut app, &ctx, vec![]);
+            for _ in 0..index {
+                draw_frame(&mut app, &ctx, dialog_key(Key::ArrowDown));
+            }
+            let menu = app.popup.as_ref().unwrap();
+            assert_eq!(menu.items[menu.sel].cmd, Some(Cmd::OpenPlace(side, place)));
+            draw_frame(&mut app, &ctx, dialog_key(Key::Enter));
+            wait(&mut app, label);
+            assert_eq!(app.active, side);
+            assert_eq!(app.atab().id, tab_id);
+            assert_eq!(app.tab(side.other()).loc, other);
+            let tab = app.atab();
+            let count = tab.entries.iter().filter(|e| !e.is_parent).count();
+            println!("{label}: {count} entries, {} virtual targets", tab.entries.iter().filter(|e| e.navigation().is_some()).count());
+            match place {
+                Place::Folder(id) => assert_eq!(tab.loc, Location::fs(places::folder_path(&id).unwrap())),
+                Place::Network => assert_eq!(tab.loc, Location::Network(None)),
+                Place::Shell(id) => {
+                    assert!(matches!(&tab.loc, Location::Shell { name, .. } if name == id));
+                    assert!(tab.entries[0].is_parent);
+                    if label == "Recycle Bin" {
+                        assert!(tab.entries.iter().all(|e| e.full_path.is_none() && e.navigation().is_none() && (e.is_parent || e.shell_id().is_some())));
+                        println!("  {} dated items, {} non-empty files", tab.entries.iter().filter(|e| e.modified.is_some()).count(),
+                            tab.entries.iter().filter(|e| e.size > 0).count());
+                    }
+                    if matches!(label, "This PC" | "Libraries" | "Control Panel") {
+                        let parent = tab.loc.clone();
+                        let i = tab.entries.iter().position(|e| e.navigation().is_some_and(|target| {
+                            label != "This PC" || target.drive_letter() == Location::fs(dir.path()).drive_letter()
+                        })).expect(label);
+                        app.open_entry(side, i, false);
+                        wait(&mut app, label);
+                        assert_ne!(app.atab().loc, parent, "{label}");
+                        println!("  Child opened with {} entries", app.atab().entries.len());
+                        app.exec(&ctx, Cmd::Parent);
+                        wait(&mut app, label);
+                        assert_eq!(app.atab().loc, parent);
+                    }
+                }
+            }
+        }
+        unsafe { CoUninitialize() };
+    }
+
+    #[test]
     fn command_line_cd_tilde_opens_the_windows_profile_in_the_active_panel() {
         let home = std::path::PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
         let dir = tempfile::tempdir().unwrap();
@@ -4539,6 +4692,39 @@ mod tests {
             assert_eq!(tab.cursor, beta);
             assert_eq!(tab.targets(), [alpha]);
             assert!(app.right_sel.is_none());
+        }
+    }
+
+    #[test]
+    fn shell_menu_follows_the_pointer_or_the_visible_cursor_cell() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..28 {
+            std::fs::write(dir.path().join(format!("{i:02}.txt")), b"x").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        app.hwnd = None;
+        let loc = Location::Shell { title: "Test".into(), name: dir.path().to_string_lossy().into_owned(), parent: None };
+        let (entries, _) = crate::panel::read_shell(&loc, Default::default()).unwrap();
+        app.atab_mut().loc = loc;
+        app.atab_mut().entries = entries;
+        for view in [ViewMode::Full, ViewMode::Brief, ViewMode::Thumbs] {
+            app.atab_mut().view = view;
+            app.atab_mut().set_cursor(20);
+            draw_frame(&mut app, &ctx, vec![]);
+            let cell = app.cursor_rects[Side::Left.index()].unwrap();
+            assert!(cell.is_positive());
+            app.exec(&ctx, Cmd::ContextMenu { extended: false });
+            let menu = app.popup.take().unwrap();
+            assert!(matches!(menu.placement, PopupPlacement::Point(p) if cell.contains(p) && p.y == cell.bottom()));
+            assert_eq!(menu.items[0].cmd, Some(Cmd::Open));
+            let at = cell.center();
+            for background in [false, true] {
+                app.exec(&ctx, Cmd::PointerContextMenu { at, background, extended: false });
+                let menu = app.popup.take().unwrap();
+                assert!(matches!(menu.placement, PopupPlacement::Point(p) if p == at));
+                assert_eq!(menu.items[0].cmd, Some(if background { Cmd::Reread } else { Cmd::Open }));
+            }
         }
     }
 

@@ -457,6 +457,7 @@ mod tests {
             attrs: 0,
             selected: false,
             dir_size: None,
+            shell: None,
             full_path: None,
             display: None,
             mode: None,

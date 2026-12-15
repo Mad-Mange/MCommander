@@ -1,7 +1,7 @@
 //! One UAC approval reads a directory or opens a file for viewing.
 //! The helper never loads the UI or user configuration.
 
-use super::{file_operation, pcwstr, try_shell_execute_ex, wide};
+use super::{WINDOWS_EPOCH_OFFSET, file_operation, pcwstr, try_shell_execute_ex, wide};
 use crate::format::ATTR_DIRECTORY;
 use crate::vfs::{self, FileEntry, ListOptions};
 use std::ffi::OsString;
@@ -22,7 +22,6 @@ use windows::Win32::System::Threading::{GetCurrentProcess, GetExitCodeProcess, G
 
 const SWITCH: &str = "--list-local-folder";
 const VIEW_SWITCH: &str = "--open-local-file-for-viewing";
-const WINDOWS_EPOCH_OFFSET: Duration = Duration::from_secs(11_644_473_600);
 
 pub fn can_retry(path: &Path) -> bool {
     file_operation::running_unelevated() && valid_folder(path)
@@ -251,11 +250,10 @@ fn decode(mut input: impl Read, opts: ListOptions) -> io::Result<Vec<FileEntry>>
         if !is_parent && !opts.shows(attrs) {
             continue;
         }
-        let modified = (ticks != u64::MAX).then(|| (UNIX_EPOCH - WINDOWS_EPOCH_OFFSET)
-            .checked_add(Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100))).flatten();
+        let modified = (ticks != u64::MAX).then(|| super::time_from_ticks(ticks)).flatten();
         entries.push(FileEntry {
             name, attrs, size, modified, is_parent, is_dir: attrs & ATTR_DIRECTORY != 0,
-            selected: false, dir_size: None, full_path: None, display: None, mode: None,
+            selected: false, dir_size: None, shell: None, full_path: None, display: None, mode: None,
         });
     }
 }

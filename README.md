@@ -110,6 +110,12 @@ Typing goes to the command line at the bottom (`cd`, `md`, `rd` and drive change
 
 Use <kbd>Shift</kbd>+<kbd>Right</kbd> to focus the command line in any file view. <kbd>Up</kbd> or <kbd>Down</kbd> returns to the file list and preserves the draft.
 
+Click the **left arrow** in a panel header to browse Explorer locations in that panel. Your name opens your Windows profile. Home, Gallery (where available), This PC, Libraries, Network, Control Panel and Recycle Bin all use the panel's own file list and history. Use **Alt+Left** to return. The **right arrow** (**Alt+Down**) shows the current tab's directory history. The star (**Ctrl+D**) opens the directory hotlist.
+
+Right-click a row (hold the right button in right-button selection mode) or press **Menu** or **Shift+F10** for its Windows context menu. A click on a marked row targets the whole selection. When Windows has no common menu, MCommander offers actions that work for the whole selection. **Enter** or double-click opens folders in the panel and launches individual Control Panel applets such as **Region** in their own system dialogs.
+
+In **Recycle Bin**, hover over a name to check the original path. Select one or more files or folders and choose **Restore** to return them to their original locations or **Delete** to permanently remove them. Windows handles confirmations and name conflicts. Right-clicking empty space only offers **Refresh**.
+
 Click beside the path in a panel header and press **Enter** after typing a path or a mask. Use `~` for your Windows profile, `~\Downloads` for a subfolder, or `..\release\*.exe` to navigate and filter in one step. Click the mask itself to replace just that part. A mask such as `?a.*` or `*.txt;*.md | draft*` filters files in the current tab and keeps folders visible. Use `*.*` or **Ctrl+F10** to show all files again.
 
 Right-click a folder tab to duplicate, rename, lock, copy or close it. Use <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> to duplicate a tab in the background or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> to list all tabs in the current panel. Closing other tabs or duplicates keeps locked tabs open.
