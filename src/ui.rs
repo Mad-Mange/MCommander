@@ -134,7 +134,7 @@ pub fn checked(app: &App, cmd: &Cmd) -> Option<bool> {
         Cmd::ToggleHidden => app.cfg.show_hidden && app.cfg.show_system,
         Cmd::QuickView => app.quick_view,
         Cmd::BranchView => tab.branch,
-        Cmd::QuickFilter => tab.quick_filter.is_some(),
+        Cmd::QuickFilter => !tab.search_text.is_empty(),
         Cmd::ToggleTheme => app.dark,
         Cmd::SeparateTree(n) => app.cfg.separate_tree == *n,
         Cmd::ToggleSeparateTree(n) => app.cfg.separate_tree == *n,
@@ -616,8 +616,8 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
     if tab.branch {
         suffix.push_str("  [branch view]");
     }
-    if let Some(q) = &tab.quick_filter {
-        suffix.push_str(&format!("  [filter: {q}]"));
+    if !tab.search_text.is_empty() {
+        suffix.push_str(&format!("  [search: {}]", tab.search_text));
     }
     // Left: Explorer locations for this panel.
     let tri = Rect::from_min_size(rect.min, vec2(14.0, rect.height()));
@@ -1243,8 +1243,8 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     let double_click = resp.double_clicked();
     let secondary_click = resp.secondary_clicked();
     if primary_press.is_some() || secondary_click || double_click || resp.drag_started() {
+        app.close_quick();
         app.active = side;
-        app.quick = None;
         app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
             app.finish_rename(true);
@@ -1447,12 +1447,29 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
         }
     }
 
-    // Quick search box.
-    if active_panel {
-        if let Some(q) = &app.quick {
-            let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(220.0, rh + 4.0));
-            ui.painter().rect(r, 2.0, pal.input_bg, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
-            ui.painter().text(pos2(r.left() + 6.0, r.center().y), Align2::LEFT_CENTER, format!("Search: {}", q.text), fnt.clone(), pal.text);
+    // Quick search box, with TC's filter button (Ctrl+S) at its right end.
+    if active_panel && let Some(q) = &app.quick {
+        let label = format!("Search: {}", q.text);
+        let width = (list_rect.width() - 12.0).clamp(rh + 4.0, 240.0);
+        let r = Rect::from_min_size(pos2(list_rect.left() + 6.0, list_rect.bottom() - rh - 8.0), vec2(width, rh + 4.0));
+        ui.painter().rect(r, 2.0, pal.input_bg, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+        let button = Rect::from_min_max(pos2(r.right() - r.height(), r.top()), r.max).shrink(2.0);
+        ui.painter().with_clip_rect(r.shrink(1.0).with_max_x(button.left() - 2.0)).text(
+            pos2(r.left() + 6.0, r.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            fnt.clone(),
+            pal.text,
+        );
+        let on = app.cfg.filter_while_searching;
+        // Capture the press too, or the file list underneath closes the box before release.
+        let resp = ui.interact(button, egui::Id::unique(("quickfilter", side.index())), Sense::click_and_drag())
+            .on_hover_text("Hide non-matching names (Ctrl+S)");
+        let fill = if on { pal.pressed } else if resp.hovered() { pal.hover } else { pal.input_bg };
+        ui.painter().rect(button, 2.0, fill, Stroke::new(1.0, if on { pal.accent } else { pal.button_border }), StrokeKind::Inside);
+        paint_funnel(ui.painter(), button.shrink(3.0), if on { pal.marked } else { pal.text_dim });
+        if resp.clicked() {
+            app.pending.push(Cmd::QuickFilterToggle);
         }
     }
 
@@ -1488,8 +1505,8 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         {
             return;
         }
+        app.close_quick();
         app.active = side;
-        app.quick = None;
         app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
             app.finish_rename(true);
@@ -1815,13 +1832,15 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
         }
     }
     ui.painter().rect_filled(rect, 0.0, pal.face);
-    let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
+    let search = &tab.search_text;
+    let text_rect = if search.is_empty() { rect } else { rect.with_max_x(rect.right() - 22.0) };
+    let painter = ui.painter().with_clip_rect(text_rect.shrink(1.0));
     let font = font(app);
     let left = rect.left() + 4.0;
     let y = rect.center().y;
     if let Some(name) = name {
         let details = painter.layout_no_wrap(text, font.clone(), pal.text);
-        let details_x = (rect.right() - 4.0 - details.size().x).max(left);
+        let details_x = (text_rect.right() - 4.0 - details.size().x).max(left);
         let name_width = details_x - left - 8.0;
         if name_width > 0.0 {
             let galley = painter.layout_job(brief_name_job(name, &font, name_width));
@@ -1831,6 +1850,31 @@ fn status_line(app: &App, ui: &Ui, rect: Rect, side: Side) {
     } else {
         painter.text(pos2(left, y), Align2::LEFT_CENTER, text, font, pal.text);
     }
+    // A quick search filter is active (Esc removes it), as TC shows it.
+    if !search.is_empty() {
+        let icon = Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(12.0, 12.0));
+        paint_funnel(ui.painter(), icon, pal.marked);
+        let hover = Rect::from_center_size(icon.center(), vec2(20.0, rect.height()));
+        ui.interact(hover, egui::Id::unique(("filtericon", side.index())), Sense::hover())
+            .on_hover_text(format!("Quick search filter: {search} (Esc removes it)"));
+    }
+}
+
+/// A filter funnel inside `r`.
+fn paint_funnel(painter: &egui::Painter, r: Rect, color: Color32) {
+    let top = r.top() + r.height() * 0.1;
+    let neck = r.top() + r.height() * 0.55;
+    let stem = r.width() * 0.14;
+    let cx = r.center().x;
+    let points = vec![
+        pos2(r.left(), top),
+        pos2(r.right(), top),
+        pos2(cx + stem, neck),
+        pos2(cx + stem, r.bottom() - r.height() * 0.05),
+        pos2(cx - stem, r.bottom() - r.height() * 0.2),
+        pos2(cx - stem, neck),
+    ];
+    painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
 // ---- quick view ---------------------------------------------------------------------------
@@ -3954,6 +3998,27 @@ mod tests {
     }
 
     #[test]
+    fn header_navigation_closes_the_search_box_and_remembers_the_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("Projects");
+        let current = parent.join("MCommander");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("readme.md"), b"").unwrap();
+        let (mut app, ctx) = test_app(&current, ViewMode::Brief);
+        app.active = Side::Left;
+        draw_frame(&mut app, &ctx, modified_key(Key::S, egui::Modifiers::CTRL));
+        let frame = draw_frame(&mut app, &ctx, vec![egui::Event::Text("read".into())]);
+        assert_eq!(app.atab().search_text, "read");
+        let at = dialog_label(&frame, r"Projects\");
+        for pressed in [true, false] {
+            draw_frame(&mut app, &ctx, pointer_button(at, pressed, egui::Modifiers::NONE));
+        }
+        assert_eq!(app.atab().loc, Location::fs(&parent));
+        assert!(app.quick.is_none() && app.atab().search_text.is_empty());
+        assert_eq!(app.last_filter, "read");
+    }
+
+    #[test]
     fn path_header_selects_the_mask_and_filters_only_the_clicked_panel() {
         use egui::{Event, Modifiers};
 
@@ -4572,8 +4637,58 @@ mod tests {
     }
 
     #[test]
+    fn quick_filter_handles_shortcuts_without_losing_the_command_line_draft() {
+        use egui::{Event, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["other.txt", "win.ini", "wincmd.ini"] {
+            std::fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.active = Side::Left;
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        render(&mut app, vec![]);
+        render(&mut app, vec![Event::Text("draft".into())]);
+        render(&mut app, modified_key(Key::S, ctrl));
+        assert_eq!(app.focus, MainFocus::Panel);
+        render(&mut app, vec![Event::Text("win".into())]);
+        let mut events = dialog_key(Key::Period);
+        events.push(Event::Text(".ix".into()));
+        render(&mut app, events);
+        assert_eq!(app.atab().search_text, "win.i");
+        assert_eq!(app.atab().entries.len(), 3);
+        assert_eq!(app.tab(Side::Right).entries.len(), 4);
+        render(&mut app, dialog_key(Key::Insert));
+        assert_eq!(app.atab().stats().sel_files, 1);
+        render(&mut app, modified_key(Key::W, ctrl));
+        assert_eq!(app.atab().search_text, "win.");
+        render(&mut app, dialog_key(Key::Escape));
+        assert!(app.quick.is_none());
+        assert_eq!(app.atab().entries.len(), 3);
+        render(&mut app, dialog_key(Key::Escape));
+        assert_eq!(app.atab().entries.len(), 4);
+        assert_eq!(app.cmdline, "draft");
+        render(&mut app, modified_key(Key::S, ctrl | Modifiers::SHIFT));
+        assert_eq!(app.atab().search_text, "win.");
+        render(&mut app, vec![]);
+        let funnel = ctx.read_response(egui::Id::unique(("quickfilter", Side::Left.index()))).unwrap();
+        for pressed in [true, false] {
+            render(&mut app, pointer_button(funnel.rect.center(), pressed, Modifiers::NONE));
+            assert!(app.quick.is_some(), "filter button lost the search box on pressed={pressed}");
+        }
+        assert!(app.atab().search_text.is_empty());
+        assert!(!app.cfg.filter_while_searching);
+        render(&mut app, modified_key(Key::S, ctrl));
+        assert_eq!(app.atab().search_text, "win.");
+        render(&mut app, modified_key(Key::R, ctrl));
+        assert!(app.quick.is_none() && app.atab().search_text.is_empty());
+        assert_eq!(app.cmdline, "draft");
+    }
+
+    #[test]
     fn command_line_does_not_override_letter_search_or_capture_keys_while_hidden() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("query.txt"), b"").unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         app.cfg.quick_search = crate::config::QuickSearchMode::Letters;
         draw_frame(&mut app, &ctx, vec![egui::Event::Text("q".into())]);

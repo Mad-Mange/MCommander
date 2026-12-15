@@ -80,6 +80,15 @@ pub struct Config {
     pub file: PathBuf,
     pub theme: ThemeMode,
     pub quick_search: QuickSearchMode,
+    /// Quick search hides non-matching names (TC's QuickSearchAutoFilter, Ctrl+S).
+    pub filter_while_searching: bool,
+    /// Quick search text must match the start of names (TC's QuickSearchMatchBeginning).
+    pub quick_search_beginning: bool,
+    /// A typed dot must follow the text directly instead of meaning `*.`
+    /// (TC's QuickSearchExactMatch).
+    pub quick_search_exact_end: bool,
+    /// Accept quick search text that matches nothing (TC's QuickSearchAllowNoMatch).
+    pub quick_search_allow_no_match: bool,
     pub show_hidden: bool,
     pub show_system: bool,
     pub dir_brackets: bool,
@@ -138,6 +147,10 @@ impl Default for Config {
             file: default_config_path(),
             theme: ThemeMode::System,
             quick_search: QuickSearchMode::CtrlAlt,
+            filter_while_searching: false,
+            quick_search_beginning: true,
+            quick_search_exact_end: false,
+            quick_search_allow_no_match: false,
             show_hidden: false,
             show_system: false,
             dir_brackets: true,
@@ -306,6 +319,10 @@ impl Config {
             // Older MCommander versions used ShowHidden for both attributes.
             show_system: b("ShowSystem", b("ShowHidden", d.show_system)),
             dir_brackets: b("DirBrackets", d.dir_brackets),
+            filter_while_searching: b("FilterWhileSearching", d.filter_while_searching),
+            quick_search_beginning: b("QuickSearchMatchBeginning", d.quick_search_beginning),
+            quick_search_exact_end: b("QuickSearchExactMatch", d.quick_search_exact_end),
+            quick_search_allow_no_match: b("QuickSearchAllowNoMatch", d.quick_search_allow_no_match),
             use_recycle_bin: b("UseRecycleBin", d.use_recycle_bin),
             confirm_delete: b("ConfirmDelete", d.confirm_delete),
             space_calculates_dirs: b("SpaceCalculatesDirs", d.space_calculates_dirs),
@@ -371,6 +388,10 @@ impl Config {
             ("ShowHidden", self.show_hidden),
             ("ShowSystem", self.show_system),
             ("DirBrackets", self.dir_brackets),
+            ("FilterWhileSearching", self.filter_while_searching),
+            ("QuickSearchMatchBeginning", self.quick_search_beginning),
+            ("QuickSearchExactMatch", self.quick_search_exact_end),
+            ("QuickSearchAllowNoMatch", self.quick_search_allow_no_match),
             ("UseRecycleBin", self.use_recycle_bin),
             ("ConfirmDelete", self.confirm_delete),
             ("SpaceCalculatesDirs", self.space_calculates_dirs),
@@ -479,6 +500,19 @@ impl Config {
         if let Some(v) = ini.get_i64(cfg, "AltSearch") {
             self.quick_search = QuickSearchMode::from_i64(v);
         }
+        // 1 and 2 turn the filter on (2 without saving the state; -1 is off).
+        if let Some(v) = ini.get_i64(cfg, "QuickSearchAutoFilter") {
+            self.filter_while_searching = v == 1 || v == 2;
+        }
+        if let Some(v) = ini.get_i64(cfg, "QuickSearchMatchBeginning") {
+            self.quick_search_beginning = v != 0;
+        }
+        if let Some(v) = ini.get_i64(cfg, "QuickSearchExactMatch") {
+            self.quick_search_exact_end = v != 0;
+        }
+        if let Some(v) = ini.get_i64(cfg, "QuickSearchAllowNoMatch") {
+            self.quick_search_allow_no_match = v != 0;
+        }
         if let Some(v) = ini.get_i64(cfg, "DarkMode") {
             self.theme = match v {
                 0 => ThemeMode::Light,
@@ -583,6 +617,9 @@ mod tests {
 
     const TC_INI: &str = r"[Configuration]
 AltSearch=2
+QuickSearchAutoFilter=2
+QuickSearchMatchBeginning=0
+QuickSearchExactMatch=1
 DarkMode=0
 ShowHiddenSystem=2
 DirBrackets=1
@@ -620,6 +657,7 @@ path=c:\Users\me\Downloads\
         let mut c = Config::default();
         c.import_tc(&Ini::parse(TC_INI));
         assert_eq!(c.quick_search, QuickSearchMode::Letters);
+        assert!(c.filter_while_searching && !c.quick_search_beginning && c.quick_search_exact_end);
         assert_eq!(c.theme, ThemeMode::Light);
         assert!(c.show_hidden);
         assert_eq!(c.left.tabs, vec![r"d:\Work\Website\".to_string()]);
@@ -703,6 +741,7 @@ PopupDelay=800
         c.font_family = "Yu Gothic UI".into();
         c.font_size = 16.0;
         c.quick_search = QuickSearchMode::Alt;
+        c.filter_while_searching = true;
         c.left.tabs = vec!["c:\\".into(), "d:\\x\\".into()];
         c.left.active_tab = 1;
         c.left.locked_tabs.insert(0, String::new());
@@ -720,6 +759,7 @@ PopupDelay=800
         assert_eq!(back.font_family, c.font_family);
         assert_eq!(back.font_size, c.font_size);
         assert_eq!(back.quick_search, QuickSearchMode::Alt);
+        assert!(back.filter_while_searching);
         assert_eq!(back.left.tabs, c.left.tabs);
         assert_eq!(back.left.locked_tabs, c.left.locked_tabs);
         assert_eq!(back.left.active_tab, 1);

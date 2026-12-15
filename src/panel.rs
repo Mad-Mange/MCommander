@@ -232,7 +232,11 @@ pub struct Tab {
     pub sort: SortSpec,
     pub view: ViewMode,
     pub filter: FileFilter,
-    pub quick_filter: Option<String>,
+    /// Quick search filter (Ctrl+S): only matching names are shown.
+    pub search_text: String,
+    search_match: QuickMatch,
+    /// The rows the search filter hides, with their index in the full listing.
+    search_hidden: Vec<(usize, FileEntry)>,
     pub branch: bool,
     pub history: Vec<Location>,
     pub hist_pos: usize,
@@ -266,7 +270,9 @@ impl Tab {
             sort,
             view,
             filter: FileFilter::All,
-            quick_filter: None,
+            search_text: String::new(),
+            search_match: QuickMatch::default(),
+            search_hidden: Vec::new(),
             branch: false,
             hist_pos: 0,
             error: None,
@@ -281,17 +287,19 @@ impl Tab {
         }
     }
 
-    /// Copy the visible listing without another network request or shared selection.
+    /// Duplicate the filtered tab without another network request or shared selection.
     pub fn duplicate(&self) -> Tab {
         let mut copy = Tab::new(self.loc.clone(), self.sort, self.view);
-        copy.entries = self.entries.iter().cloned().map(|mut entry| {
+        copy.entries = self.entries.clone();
+        copy.search_hidden = self.search_hidden.clone();
+        for entry in copy.entries.iter_mut().chain(copy.search_hidden.iter_mut().map(|(_, e)| e)) {
             entry.selected = false;
-            entry
-        }).collect();
+        }
         copy.cursor = self.cursor;
         copy.top = self.top;
         copy.filter = self.filter.clone();
-        copy.quick_filter = self.quick_filter.clone();
+        copy.search_text = self.search_text.clone();
+        copy.search_match = self.search_match;
         copy.branch = self.branch;
         copy.zip = self.zip.clone();
         copy.error = self.error.clone();
@@ -313,20 +321,87 @@ impl Tab {
     }
 
     fn apply(&mut self, mut entries: Vec<FileEntry>) {
-        let filter = (self.filter != FileFilter::All).then(|| MaskSet::parse(self.filter.mask()));
-        let quick = self.quick_filter.as_deref().filter(|q| !q.is_empty()).map(MaskSet::parse_loose);
-        if filter.is_some() || quick.is_some() {
-            entries.retain(|e| {
-                if e.is_parent {
-                    return true;
-                }
-                let by_filter = e.is_dir || filter.as_ref().is_none_or(|f| f.matches(&e.name, false));
-                let by_quick = quick.as_ref().is_none_or(|q| q.matches(&e.name, e.is_dir));
-                by_filter && by_quick
-            });
+        if self.filter != FileFilter::All {
+            let filter = MaskSet::parse(self.filter.mask());
+            entries.retain(|e| e.is_parent || e.is_dir || filter.matches(&e.name, false));
         }
         vfs::sort_entries(&mut entries, self.sort);
         self.entries = entries;
+        self.partition_search();
+    }
+
+    fn partition_search(&mut self) {
+        self.search_hidden.clear();
+        if self.search_text.is_empty() {
+            return;
+        }
+        // `..` stays, as in TC.
+        let matches = quick_matcher(&self.search_text, self.search_match);
+        for (index, entry) in std::mem::take(&mut self.entries).into_iter().enumerate() {
+            if entry.is_parent || matches(&entry.name) {
+                self.entries.push(entry);
+            } else {
+                self.search_hidden.push((index, entry));
+            }
+        }
+    }
+
+    fn restore_search_rows(&mut self) {
+        if self.search_hidden.is_empty() {
+            return;
+        }
+        let mut visible = std::mem::take(&mut self.entries).into_iter();
+        for (index, entry) in self.search_hidden.drain(..) {
+            self.entries.extend(visible.by_ref().take(index.saturating_sub(self.entries.len())));
+            self.entries.push(entry);
+        }
+        self.entries.extend(visible);
+    }
+
+    /// The whole listing in display order, including the rows a live search hides.
+    pub fn full_listing(&self) -> Vec<FileEntry> {
+        let mut out = Vec::with_capacity(self.entries.len() + self.search_hidden.len());
+        let mut visible = self.entries.iter();
+        for (index, entry) in &self.search_hidden {
+            out.extend(visible.by_ref().take(index.saturating_sub(out.len())).cloned());
+            out.push(entry.clone());
+        }
+        out.extend(visible.cloned());
+        out
+    }
+
+    /// The entry called `name`, also when a live search hides it.
+    pub fn entry_named_mut(&mut self, name: &str) -> Option<&mut FileEntry> {
+        match self.index_of(name) {
+            Some(i) => self.entries.get_mut(i),
+            None => self.search_hidden.iter_mut().map(|(_, e)| e).find(|e| e.name.eq_ignore_ascii_case(name)),
+        }
+    }
+
+    /// Whether a name other than `..` matches `text`, also among the rows the
+    /// search filter hides when `hidden` is set.
+    pub fn has_match(&self, text: &str, m: QuickMatch, hidden: bool) -> bool {
+        let matches = quick_matcher(text, m);
+        let extra = self.search_hidden.iter().map(|(_, e)| e).filter(|_| hidden);
+        self.entries.iter().chain(extra).any(|e| !e.is_parent && matches(&e.name))
+    }
+
+    /// Shows only the names matching `text` (all for an empty text). The cursor
+    /// stays on its entry while that is shown, otherwise it goes to the first match.
+    pub fn set_search_text(&mut self, text: String, m: QuickMatch) {
+        if self.search_text == text && self.search_match == m {
+            return;
+        }
+        let focus = self.cursor_entry().filter(|e| !e.is_parent || text.is_empty()).map(key_of);
+        self.restore_search_rows();
+        self.search_text = text;
+        self.search_match = m;
+        self.partition_search();
+        let first = self.entries.iter().position(|e| !e.is_parent).unwrap_or(0);
+        self.cursor = focus.and_then(|k| self.index_of_key(&k)).unwrap_or(first);
+        self.top = 0;
+        self.anchor = None;
+        self.follow_cursor = true;
     }
 
     /// Changes to a new location. On failure the tab stays where it was.
@@ -351,7 +426,7 @@ impl Tab {
                 self.zip = zip;
                 self.error = None;
                 if loc != self.loc {
-                    self.quick_filter = None;
+                    self.search_text.clear();
                     self.history.truncate(self.hist_pos + 1);
                     if self.history.last() != Some(&loc) {
                         self.history.push(loc.clone());
@@ -387,13 +462,14 @@ impl Tab {
     /// Applies a re-read of the current location.
     pub fn finish_refresh(&mut self, listing: Listing, opts: ListOptions, zips: &mut ArchiveCache) -> Option<ListingError> {
         // A protected directory still exists. Keep the last listing on automatic refresh.
-        if matches!(&listing, Err(e) if e.denied.is_some() && !self.entries.is_empty()) {
+        if matches!(&listing, Err(e) if e.denied.is_some() && (!self.entries.is_empty() || !self.search_hidden.is_empty())) {
             return listing.err();
         }
         let cursor_key = self.cursor_entry().map(key_of);
-        let selected: HashSet<_> = self.entries.iter().filter(|e| e.selected).map(key_of).collect();
+        let all = self.entries.iter().chain(self.search_hidden.iter().map(|(_, e)| e));
+        let selected: HashSet<_> = all.clone().filter(|e| e.selected).map(key_of).collect();
         let sizes: HashMap<_, u64> =
-            self.entries.iter().filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();
+            all.filter_map(|e| e.dir_size.map(|s| (key_of(e), s))).collect();
         let old_cursor = self.cursor;
         match listing {
             Ok((mut entries, zip)) => {
@@ -431,28 +507,26 @@ impl Tab {
 
     /// Applies visibility to a cached list while a new enumeration is unavailable.
     pub fn hide_excluded(&mut self, opts: ListOptions) {
-        let mut index = 0;
-        let mut cursor = self.cursor;
+        let keep = |entry: &FileEntry| entry.is_parent || opts.shows(entry.attrs);
+        let cursor = self.entries.iter().take(self.cursor).filter(|e| keep(e)).count();
+        // Rebuild hidden indices as well, so clearing the filter cannot reveal excluded files.
+        self.restore_search_rows();
         let previous_len = self.entries.len();
-        self.entries.retain(|entry| {
-            let keep = entry.is_parent || opts.shows(entry.attrs);
-            if !keep && index < self.cursor {
-                cursor -= 1;
-            }
-            index += 1;
-            keep
-        });
+        self.entries.retain(keep);
         if self.entries.len() != previous_len {
-            self.set_cursor(cursor);
             self.anchor = None;
             self.loaded_at = Instant::now();
         }
+        self.partition_search();
+        self.set_cursor(cursor);
     }
 
     /// Re-sorts / re-filters without touching the disk.
     pub fn resort(&mut self) {
         let cursor_key = self.cursor_entry().map(key_of);
+        self.restore_search_rows();
         vfs::sort_entries(&mut self.entries, self.sort);
+        self.partition_search();
         self.cursor = cursor_key.and_then(|key| self.index_of_key(&key)).unwrap_or(0);
         self.follow_cursor = true;
     }
@@ -654,6 +728,39 @@ impl Tab {
     pub fn caption(&self) -> String {
         self.locked_name.as_ref().filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| self.loc.caption())
     }
+}
+
+/// How typed quick search text matches names (TC's "Exact name match" options).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickMatch {
+    /// The name must start with the text (otherwise a `*` is put in front).
+    pub beginning: bool,
+    /// A typed dot must follow the text directly; otherwise it reads as `*.`,
+    /// so `win.i` also finds `wincmd.ini`.
+    pub exact_end: bool,
+}
+
+impl Default for QuickMatch {
+    fn default() -> Self {
+        QuickMatch { beginning: true, exact_end: false }
+    }
+}
+
+/// Matches names against typed quick search text. `*` and `?` are wildcards,
+/// and a leading `*` searches anywhere in the name.
+pub fn quick_matcher(text: &str, m: QuickMatch) -> impl Fn(&str) -> bool + use<> {
+    let mut pattern = String::new();
+    if !m.beginning && !text.starts_with('*') {
+        pattern.push('*');
+    }
+    for c in text.chars() {
+        if c == '.' && !m.exact_end {
+            pattern.push('*');
+        }
+        pattern.push(c);
+    }
+    pattern.push('*');
+    move |name| crate::mask::wildcard(&pattern, name)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
@@ -882,16 +989,92 @@ mod tests {
     }
 
     #[test]
+    fn live_search_narrows_and_restores_the_current_listing() {
+        let (_d, mut tab, mut zips) = tab_with_files();
+        let m = QuickMatch::default();
+        tab.toggle(tab.index_of("a.rs").unwrap());
+        tab.set_search_text("Z".into(), m);
+        let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["..", "zdir"]);
+        assert_eq!(tab.cursor_entry().unwrap().name, "zdir");
+        assert!(tab.has_match("a", m, true));
+        assert!(!tab.has_match("a", m, false));
+        tab.set_search_text("zz".into(), m);
+        assert!(tab.targets().is_empty());
+        tab.refresh(ListOptions::default(), &mut zips);
+        tab.set_search_text("*TXT".into(), m);
+        assert_eq!(tab.entries.len(), 3);
+        let all: Vec<_> = tab.full_listing().into_iter().map(|e| e.name).collect();
+        assert_eq!(all, ["..", "zdir", "a.rs", "b.txt", "c.TXT", "d.md"]);
+        tab.entry_named_mut("zdir").unwrap().dir_size = Some(7);
+        tab.set_cursor(2);
+        tab.set_search_text(String::new(), m);
+        assert_eq!(tab.entries.len(), 6);
+        assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
+        assert!(tab.entries[tab.index_of("a.rs").unwrap()].selected);
+        assert_eq!(tab.entries[tab.index_of("zdir").unwrap()].dir_size, Some(7));
+    }
+
+    #[test]
+    fn quick_filter_duplicate_preserves_mask_and_order_without_sharing_selection() {
+        let (_d, mut tab, mut zips) = tab_with_files();
+        tab.filter = FileFilter::Custom("*.txt".into());
+        tab.refresh(ListOptions::default(), &mut zips);
+        tab.select_all(true, true);
+        let m = QuickMatch { beginning: false, exact_end: false };
+        tab.set_search_text("txt".into(), m);
+        tab.sort.reverse = true;
+        tab.resort();
+        assert_eq!(tab.cursor_entry().unwrap().name, "b.txt");
+        assert_eq!(tab.context_targets(false, false), [1, 2]);
+
+        let mut copy = tab.duplicate();
+        copy.resort();
+        assert_eq!(copy.search_text, "txt");
+        assert_eq!(copy.entries.len(), 3);
+        assert_eq!(copy.filter, tab.filter);
+        copy.set_search_text(String::new(), m);
+        assert_eq!(copy.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["..", "zdir", "c.TXT", "b.txt"]);
+        assert!(!copy.has_selection());
+        assert_eq!(tab.targets().len(), 2);
+        tab.set_search_text(String::new(), m);
+        assert_eq!(tab.targets().len(), 3);
+    }
+
+    #[test]
+    fn clearing_quick_filter_respects_cached_visibility_changes() {
+        let (_d, mut tab, _) = tab_with_files();
+        tab.entry_named_mut("a.rs").unwrap().attrs |= crate::format::ATTR_SYSTEM;
+        tab.entry_named_mut("b.txt").unwrap().attrs |= crate::format::ATTR_HIDDEN;
+        tab.set_cursor(tab.index_of("c.TXT").unwrap());
+        tab.set_search_text("*txt".into(), QuickMatch::default());
+        tab.hide_excluded(ListOptions::default());
+        assert_eq!(tab.cursor_entry().unwrap().name, "c.TXT");
+        tab.set_search_text(String::new(), QuickMatch::default());
+        assert_eq!(tab.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["..", "zdir", "c.TXT", "d.md"]);
+    }
+
+    #[test]
     fn filters() {
         let (_d, mut tab, mut zips) = tab_with_files();
         tab.filter = FileFilter::Custom("*.md".into());
         tab.refresh(ListOptions::default(), &mut zips);
         let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["..", "zdir", "d.md"]);
-        tab.filter = FileFilter::All;
-        tab.quick_filter = Some("txt".into());
-        tab.refresh(ListOptions::default(), &mut zips);
-        let names: Vec<_> = tab.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["..", "b.txt", "c.TXT"]);
+    }
+
+    #[test]
+    fn quick_search_matching_follows_tc_options() {
+        let begin = QuickMatch { beginning: true, exact_end: false };
+        let m = quick_matcher("win.i", begin);
+        assert!(m("wincmd.ini") && m("Win.ini") && !m("otherwin.ini"));
+        let m = quick_matcher("win.i", QuickMatch { beginning: true, exact_end: true });
+        assert!(m("win.ini") && !m("wincmd.ini"));
+        let m = quick_matcher("win", QuickMatch { beginning: false, exact_end: false });
+        assert!(m("otherwin.ini") && m("win.ini"));
+        let m = quick_matcher("*cmd", begin);
+        assert!(m("wincmd.ini") && !m("win.ini"));
+        let m = quick_matcher("w?n", begin);
+        assert!(m("wincmd.ini") && m("WAN.txt") && !m("ww"));
     }
 }

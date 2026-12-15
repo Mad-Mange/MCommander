@@ -48,7 +48,6 @@ pub enum InputKind {
     TreeMkDir,
     SelectGroup { select: bool, include_dirs: bool },
     CustomFilter,
-    QuickFilter,
 }
 
 pub struct AttrState {
@@ -539,7 +538,6 @@ pub fn draw(app: &mut App, ctx: &Context) {
                 InputKind::SelectGroup { select: true, .. } => "Select",
                 InputKind::SelectGroup { select: false, .. } => "Unselect",
                 InputKind::CustomFilter => "Custom file filter",
-                InputKind::QuickFilter => "Quick filter",
             };
             let first = *init;
             *init = false;
@@ -1018,11 +1016,6 @@ fn finish_input(app: &mut App, kind: InputKind, value: String) {
             app.atab_mut().filter = FileFilter::from_mask(&value);
             app.refresh(side);
         }
-        InputKind::QuickFilter => {
-            app.atab_mut().quick_filter = if value.trim().is_empty() { None } else { Some(value.trim().to_string()) };
-            app.refresh(side);
-            app.atab_mut().set_cursor(0);
-        }
     }
 }
 
@@ -1286,10 +1279,15 @@ fn options_fields(ui: &mut Ui, cfg: &mut Config, font_error: &mut Option<String>
         ui.label(RichText::new("Operation").strong());
         ui.end_row();
         ui.label("Quick search");
-        egui::ComboBox::from_id_salt("qs").selected_text(cfg.quick_search.label()).show_ui(ui, |ui| {
-            for m in QuickSearchMode::ALL {
-                ui.selectable_value(&mut cfg.quick_search, m, m.label());
-            }
+        ui.vertical(|ui| {
+            egui::ComboBox::from_id_salt("qs").selected_text(cfg.quick_search.label()).show_ui(ui, |ui| {
+                for m in QuickSearchMode::ALL {
+                    ui.selectable_value(&mut cfg.quick_search, m, m.label());
+                }
+            });
+            ui.checkbox(&mut cfg.filter_while_searching, "Hide non-matching files and folders (Ctrl+S)");
+            ui.checkbox(&mut cfg.quick_search_beginning, "Names must start with the typed text (else: *text)");
+            ui.checkbox(&mut cfg.quick_search_exact_end, "A typed dot must follow the text directly (win.i: not wincmd.ini)");
         });
         ui.end_row();
         ui.label("Mouse selection");

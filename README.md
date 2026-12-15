@@ -120,6 +120,14 @@ Click beside the path in a panel header and press **Enter** after typing a path 
 
 Right-click a folder tab to duplicate, rename, lock, copy or close it. Use <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> to duplicate a tab in the background or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd> to list all tabs in the current panel. Closing other tabs or duplicates keeps locked tabs open.
 
+**Ctrl+S** opens quick search with filtering on. The active panel shows matching files and folders along with `..`. A file mask set in the header or via **Show > Custom...** (**Ctrl+F12**) still applies. Selected files hidden by quick search keep their selection and are excluded from file operations until visible again.
+
+- Press **Ctrl+S** again or click the funnel to toggle filtering. MCommander remembers this choice for normal quick search under **Configuration > Options > Quick search > Hide non-matching files and folders**.
+- Use **Up/Down** to move through matches and **Insert** to select. **Backspace** widens the filter, **Ctrl+W** deletes the last word and **Ctrl+Y** or **Ctrl+Z** clears the text.
+- **Esc** closes the box and leaves a funnel in the status line. Press **Esc** again, **F2**, **Ctrl+R** or **Ctrl+F10**, or change folders to clear the filter. **Ctrl+Shift+S** restores the last filter.
+
+Names match from the beginning by default. Start with `*` to match anywhere. Both `*` and `?` work as wildcards. A dot acts like `*.`, so `win.i` also finds `wincmd.ini`. By default, a character that would leave no matches is ignored. MCommander imports `QuickSearchMatchBeginning`, `QuickSearchExactMatch`, `QuickSearchAutoFilter` and `QuickSearchAllowNoMatch` from Total Commander.
+
 ## Settings
 
 Settings live in `%APPDATA%\MCommander\mcommander.ini`. On the very first start MCommander looks for Total Commander's `wincmd.ini` (in `%COMMANDER_INI%`, `%APPDATA%\GHISLER` or the TC folder) and imports the parts that map one-to-one, plus the connections in `wcx_ftp.ini` (without passwords, which TC only scrambles). You can import again at any time with **Configuration > Import Total Commander Settings**, or **Import from TC** in the connection dialog. MCommander never writes to Total Commander's files. MCommander centers its main window in the monitor's work area on first start and fits its own saved window placement to the current monitor layout on later starts.

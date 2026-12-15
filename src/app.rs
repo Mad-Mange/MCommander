@@ -7,7 +7,7 @@ use crate::dialogs::{ConfirmAction, Dialog, InputKind};
 use crate::fonts;
 use crate::icons::IconCache;
 use crate::ops::{Dest, Job, OpKind, OpRequest, Source, compare_files};
-use crate::panel::{FileFilter, ListingError, Panel, Side, Tab, ArchiveCache};
+use crate::panel::{ArchiveCache, FileFilter, ListingError, Panel, QuickMatch, Side, Tab};
 use crate::septree::{self, TreeAction};
 use crate::theme::Palette;
 use crate::vfs::{self, FileEntry, ListOptions, Location, SortColumn, SortSpec};
@@ -35,6 +35,17 @@ pub struct QuickSearch {
     pub last: Instant,
     /// Stays open until closed explicitly (dialog modes).
     pub sticky: bool,
+}
+
+/// Editing keys of the quick search box.
+#[derive(Clone, Copy, PartialEq)]
+enum QuickEdit {
+    /// Ctrl+S: filter on/off.
+    ToggleFilter,
+    /// Ctrl+Y / Ctrl+Z.
+    Clear,
+    /// Ctrl+W: the word before the end.
+    DeleteWord,
 }
 
 pub struct InlineRename {
@@ -225,6 +236,8 @@ pub struct App {
     next_viewer: u64,
     pub search: Option<crate::search::SearchHandle>,
     pub quick: Option<QuickSearch>,
+    /// The last quick search filter that was removed (Ctrl+Shift+S brings it back).
+    pub last_filter: String,
     pub rename: Option<InlineRename>,
     pub(crate) mouse_rename: Option<crate::ui::MouseRename>,
     pub(crate) path_click: Option<crate::ui::PathClick>,
@@ -352,6 +365,7 @@ impl App {
             next_viewer: 1,
             search: None,
             quick: None,
+            last_filter: String::new(),
             rename: None,
             mouse_rename: None,
             path_click: None,
@@ -1169,10 +1183,10 @@ impl App {
                 }
                 BgMsg::DirSize { side, loc, name, size } => {
                     let tab = self.tab_mut(side);
-                    if tab.loc == loc {
-                        if let Some(i) = tab.index_of(&name) {
-                            tab.entries[i].dir_size = Some(size);
-                        }
+                    if tab.loc == loc
+                        && let Some(e) = tab.entry_named_mut(&name)
+                    {
+                        e.dir_size = Some(size);
                     }
                 }
                 BgMsg::DriveInfo { letter, label, space } => {
@@ -1387,12 +1401,17 @@ impl App {
         if main_input {
             // egui schedules directional widget navigation before our event handler runs.
             ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            // A header or tab can switch the active panel before keyboard input resumes.
+            if self.quick.is_some() && ctx.input(|i| i.pointer.any_pressed())
+                && ctx.pointer_interact_pos().is_some_and(|p| !self.list_rects[self.active.index()].contains(p))
+            {
+                self.close_quick();
+            }
             if self.cfg.show_cmdline && ctx.input(|i| i.pointer.any_pressed())
                 && let Some(field) = ctx.read_response(egui::Id::unique("cmdline"))
             {
                 if ctx.pointer_interact_pos().is_some_and(|p| field.rect.contains(p)) {
                     self.focus = MainFocus::CommandLine;
-                    self.quick = None;
                 } else if self.focus == MainFocus::CommandLine {
                     self.focus = MainFocus::Panel;
                 }
@@ -1409,7 +1428,7 @@ impl App {
             }
             if matches!(rk, win::RawKey::BROWSER_BACK | win::RawKey::BROWSER_FORWARD) {
                 if history_input_allowed {
-                    self.quick = None;
+                    self.close_quick();
                     self.pending.push(if rk == win::RawKey::BROWSER_BACK { Cmd::HistoryBack } else { Cmd::HistoryForward });
                 }
                 continue;
@@ -1451,7 +1470,7 @@ impl App {
                 _ => None,
             };
             if let Some(c) = cmd {
-                self.quick = None;
+                self.close_quick();
                 self.pending.push(c);
             }
         }
@@ -1501,12 +1520,14 @@ impl App {
         let mut quick_chars = String::new();
         let mut quick_back = false;
         let mut quick_nav: isize = 0;
+        let mut quick_edit: Option<QuickEdit> = None;
         let mut close_quick = false;
         let mut escape = false;
         let quick_open = self.quick.is_some();
         let cmdline_visible = self.cfg.show_cmdline;
         let mut open_cmdline_menu = false;
         let mut edit_pending = false;
+        let quick_sticky = self.quick.as_ref().is_some_and(|q| q.sticky);
 
         ctx.input_mut(|i| {
             i.events.retain_mut(|ev| match ev {
@@ -1533,6 +1554,7 @@ impl App {
                                 quick_nav += 1;
                                 return false;
                             }
+                            // Esc only closes the box: a filter stays until Esc in the panel.
                             Key::Escape => {
                                 close_quick = true;
                                 return false;
@@ -1542,7 +1564,23 @@ impl App {
                                 cmds.push(Cmd::Open);
                                 return false;
                             }
-                            _ if letter_of(key).is_some() && (m.ctrl && m.alt || m.alt && !m.ctrl || !m.any() || m.shift_only()) => {}
+                            Key::S if m.ctrl && !m.alt && !m.shift => {
+                                quick_edit = Some(QuickEdit::ToggleFilter);
+                                return false;
+                            }
+                            Key::Y | Key::Z if m.ctrl && !m.alt && !m.shift => {
+                                quick_edit = Some(QuickEdit::Clear);
+                                return false;
+                            }
+                            Key::W if m.ctrl && !m.alt && !m.shift => {
+                                quick_edit = Some(QuickEdit::DeleteWord);
+                                return false;
+                            }
+                            // Insert selects the file and moves on; the box stays open.
+                            Key::Insert if !m.any() => {}
+                            // In the search box a space is part of the text (it arrives as text).
+                            Key::Space if quick_sticky && !m.any() => return false,
+                            _ if is_typing_key(key) && (m.ctrl && m.alt || m.alt && !m.ctrl || !m.any() || m.shift_only()) => {}
                             _ => close_quick = true,
                         }
                     }
@@ -1563,6 +1601,7 @@ impl App {
                         };
                         if trigger && !kc.editing {
                             quick_chars.push(c);
+                            eat_alt_text = Some(c);
                             return false;
                         }
                     }
@@ -1664,32 +1703,24 @@ impl App {
             crate::ui::request_command_line_menu(ctx);
         }
 
+        if let Some(edit) = quick_edit {
+            self.quick_edit(edit);
+        }
         if close_quick {
-            self.quick = None;
+            self.close_quick();
         }
         if quick_back {
-            if let Some(q) = &mut self.quick {
-                q.text.pop();
-                q.last = Instant::now();
-                if q.text.is_empty() && !q.sticky {
-                    self.quick = None;
-                }
-            }
+            self.quick_backspace();
         }
         if !quick_chars.is_empty() {
-            let sticky = !matches!(qs_mode, QuickSearchMode::Letters);
-            let q = self.quick.get_or_insert(QuickSearch { text: String::new(), last: Instant::now(), sticky });
-            q.text.push_str(&quick_chars);
+            self.quick_type(&quick_chars);
+        }
+        if quick_nav != 0
+            && let Some(q) = &mut self.quick
+        {
             q.last = Instant::now();
             let text = q.text.clone();
-            self.quick_search_find(&text, 0);
-        }
-        if quick_nav != 0 {
-            if let Some(q) = &mut self.quick {
-                q.last = Instant::now();
-                let text = q.text.clone();
-                self.quick_search_find(&text, quick_nav);
-            }
+            self.quick_search_find(&text, quick_nav);
         }
         if escape {
             if self.focus == MainFocus::CommandLine {
@@ -1700,14 +1731,12 @@ impl App {
                 // Stop waiting for a slow drive; the result will be ignored.
                 self.atab_mut().loading = None;
             } else if self.quick.is_some() {
-                self.quick = None;
+                self.close_quick();
+            } else if !self.atab().search_text.is_empty() {
+                self.clear_search_filter(self.active);
             } else if self.cfg.show_cmdline && !self.cmdline.is_empty() {
                 self.cmdline.clear();
                 self.cmd_recall = None;
-            } else if self.atab().quick_filter.is_some() {
-                self.atab_mut().quick_filter = None;
-                let s = self.active;
-                self.refresh(s);
             } else if self.atab().branch {
                 self.pending.push(Cmd::BranchView);
             }
@@ -1805,27 +1834,141 @@ impl App {
         actions
     }
 
-    /// Moves the cursor to the next entry matching the quick search text.
+    fn quick_match(&self) -> QuickMatch {
+        QuickMatch { beginning: self.cfg.quick_search_beginning, exact_end: self.cfg.quick_search_exact_end }
+    }
+
+    /// Opens the quick search box, as TC's cm_QuickFilter (`filter` on),
+    /// cm_QuickSearch (off) and cm_ShowQuickSearch (unchanged). Without `text`
+    /// an open box keeps its text and a new one starts with the active filter.
+    fn open_quick(&mut self, filter: Option<bool>, text: Option<String>) {
+        if let Some(f) = filter {
+            self.cfg.filter_while_searching = f;
+            if !f {
+                self.clear_search_filter(self.active);
+            }
+        }
+        let text = match (text, &self.quick) {
+            (Some(t), _) => t,
+            (None, Some(q)) => q.text.clone(),
+            (None, None) if self.cfg.filter_while_searching => self.atab().search_text.clone(),
+            (None, None) => String::new(),
+        };
+        self.focus = MainFocus::Panel;
+        self.quick = Some(QuickSearch { text, last: Instant::now(), sticky: true });
+        self.quick_apply();
+    }
+
+    /// Closes the box; a filter it set stays on the panel.
+    pub fn close_quick(&mut self) {
+        if self.quick.take().is_some() {
+            let text = &self.atab().search_text;
+            if !text.is_empty() {
+                self.last_filter = text.clone();
+            }
+        }
+    }
+
+    /// Removes the quick search filter of a panel.
+    fn clear_search_filter(&mut self, side: Side) {
+        let m = self.quick_match();
+        let tab = self.tab_mut(side);
+        if !tab.search_text.is_empty() {
+            let text = tab.search_text.clone();
+            tab.set_search_text(String::new(), m);
+            self.last_filter = text;
+        }
+    }
+
+    /// Filters by the box's text when the filter is on, and moves the cursor
+    /// to the first match.
+    fn quick_apply(&mut self) {
+        let Some(q) = &self.quick else { return };
+        let text = q.text.clone();
+        if self.cfg.filter_while_searching {
+            let m = self.quick_match();
+            self.atab_mut().set_search_text(text.clone(), m);
+        }
+        if !text.is_empty() {
+            self.quick_search_find(&text, 0);
+        }
+    }
+
+    /// Adds typed characters to the quick search, opening the box if needed.
+    /// As in TC, a character that would match nothing is refused.
+    fn quick_type(&mut self, chars: &str) {
+        let filter = self.cfg.filter_while_searching;
+        if self.quick.is_none() {
+            // "Letter only" forgets the letters after a moment, except while filtering.
+            let sticky = filter || self.cfg.quick_search != QuickSearchMode::Letters;
+            let text = if filter { self.atab().search_text.clone() } else { String::new() };
+            self.quick = Some(QuickSearch { text, last: Instant::now(), sticky });
+        }
+        let m = self.quick_match();
+        let Some(mut text) = self.quick.as_ref().map(|q| q.text.clone()) else { return };
+        let old = text.clone();
+        for c in chars.chars() {
+            let candidate = format!("{text}{c}");
+            if self.cfg.quick_search_allow_no_match || self.atab().has_match(&candidate, m, filter) {
+                text = candidate;
+            }
+        }
+        let Some(q) = &mut self.quick else { return };
+        q.last = Instant::now();
+        q.text = text;
+        if q.text.is_empty() && !q.sticky {
+            self.quick = None;
+        } else if q.text != old {
+            self.quick_apply();
+        }
+    }
+
+    fn quick_backspace(&mut self) {
+        let Some(q) = &mut self.quick else { return };
+        q.last = Instant::now();
+        if q.text.pop().is_none() {
+            return;
+        }
+        if q.text.is_empty() && !q.sticky {
+            self.quick = None;
+        } else {
+            self.quick_apply();
+        }
+    }
+
+    fn quick_edit(&mut self, edit: QuickEdit) {
+        let Some(q) = &mut self.quick else { return };
+        q.last = Instant::now();
+        match edit {
+            QuickEdit::Clear => q.text.clear(),
+            QuickEdit::DeleteWord => {
+                let keep = q.text.trim_end_matches(|c: char| !c.is_alphanumeric()).trim_end_matches(char::is_alphanumeric).len();
+                q.text.truncate(keep);
+            }
+            QuickEdit::ToggleFilter => {
+                self.cfg.filter_while_searching = !self.cfg.filter_while_searching;
+                if !self.cfg.filter_while_searching {
+                    self.clear_search_filter(self.active);
+                }
+            }
+        }
+        self.quick_apply();
+    }
+
     /// `dir` 0 = from the current entry, +1/-1 = next/previous match.
     fn quick_search_find(&mut self, text: &str, dir: isize) {
+        let matches = crate::panel::quick_matcher(text, self.quick_match());
         let tab = self.atab_mut();
         let n = tab.entries.len();
         if n == 0 || text.is_empty() {
             return;
         }
-        let needle = text.to_lowercase();
-        let anywhere = needle.starts_with('*');
-        let needle = needle.trim_start_matches('*').to_string();
-        let matches = |e: &FileEntry| {
-            let name = e.name.to_lowercase();
-            if anywhere { name.contains(&needle) } else { name.starts_with(&needle) }
-        };
         let start = tab.cursor as isize;
         let step = if dir < 0 { -1 } else { 1 };
         let first = if dir == 0 { 0 } else { step };
         for k in 0..n as isize {
             let i = (start + first + k * step).rem_euclid(n as isize) as usize;
-            if !tab.entries[i].is_parent && matches(&tab.entries[i]) {
+            if !tab.entries[i].is_parent && matches(&tab.entries[i].name) {
                 tab.set_cursor(i);
                 return;
             }
@@ -2210,6 +2353,8 @@ impl App {
                 self.go(side, root, None);
             }
             Reread => {
+                // As in TC, F2 / Ctrl+R also removes a quick search filter.
+                self.clear_search_filter(side);
                 self.drives = win::drives();
                 self.drive_requested.clear();
                 self.refresh_panel(side, ListingTarget::Reread);
@@ -2319,6 +2464,7 @@ impl App {
                 self.atab_mut().resort();
             }
             ShowAll => {
+                self.clear_search_filter(side);
                 self.atab_mut().filter = FileFilter::All;
                 self.refresh(side);
             }
@@ -2344,10 +2490,14 @@ impl App {
                 self.quick_view = !self.quick_view;
                 self.preview = None;
             }
-            QuickFilter => {
-                let current = self.atab().quick_filter.clone().unwrap_or_default();
-                self.dialog = Some(Dialog::input(InputKind::QuickFilter, "Quick filter (shows only matching names):", current, Vec::new()));
+            QuickFilter => self.open_quick(Some(true), None),
+            QuickFilterLast => {
+                let text = self.last_filter.clone();
+                self.open_quick(Some(true), Some(text));
             }
+            QuickSearchNoFilter => self.open_quick(Some(false), Some(String::new())),
+            ShowQuickSearch => self.open_quick(None, None),
+            QuickFilterToggle => self.quick_edit(QuickEdit::ToggleFilter),
             BranchView => {
                 let tab = self.atab_mut();
                 if matches!(tab.loc, Location::Fs(_)) {
@@ -2360,8 +2510,8 @@ impl App {
                 let t = self.panels[side.index()].tab();
                 let mut nt = Tab::new(t.loc.clone(), t.sort, t.view);
                 if self.is_slow(&t.loc) || nt.go(t.loc.clone(), None, lo, &mut self.zips).is_err() {
-                    // Copy the visible snapshot for slow or protected folders.
-                    nt.entries = t.entries.iter().cloned().map(|mut e| {
+                    // Copy the full snapshot for slow or protected folders.
+                    nt.entries = t.full_listing().into_iter().map(|mut e| {
                         e.selected = false;
                         e
                     }).collect();
@@ -4107,6 +4257,32 @@ fn directory_candidate(path: &Path) -> bool {
         Ok(meta) => meta.is_dir(),
         Err(e) => e.kind() == std::io::ErrorKind::PermissionDenied,
     }
+}
+
+/// Keys that type a character into the quick search box rather than run a command.
+fn is_typing_key(key: Key) -> bool {
+    letter_of(key).is_some()
+        || matches!(
+            key,
+            Key::Minus
+                | Key::Period
+                | Key::Comma
+                | Key::Semicolon
+                | Key::Quote
+                | Key::Slash
+                | Key::Backslash
+                | Key::OpenBracket
+                | Key::CloseBracket
+                | Key::Backtick
+                | Key::Equals
+                | Key::Plus
+                | Key::Colon
+                | Key::Pipe
+                | Key::Questionmark
+                | Key::Exclamationmark
+                | Key::OpenCurlyBracket
+                | Key::CloseCurlyBracket
+        )
 }
 
 fn letter_of(key: Key) -> Option<char> {
