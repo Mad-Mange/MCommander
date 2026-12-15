@@ -21,6 +21,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+/// The main keyboard target when no dialog, popup or inline editor owns input.
+/// The active side and any draft command survive a focus change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MainFocus {
+    Panel,
+    Tree,
+    CommandLine,
+}
+
 pub struct QuickSearch {
     pub text: String,
     pub last: Instant,
@@ -191,8 +200,9 @@ pub struct App {
     pub icons: IconCache,
     pub thumbs: crate::thumbs::ThumbCache,
     pub cmdline: String,
-    /// The command line has the keyboard (letter quick-search modes).
-    pub cmd_active: bool,
+    pub(crate) focus: MainFocus,
+    /// History index and the draft to restore when stepping back past the newest entry.
+    pub(crate) cmd_recall: Option<(usize, String)>,
     pub pending: Vec<Cmd>,
     pub dialog: Option<Dialog>,
     pub popup: Option<PopupMenu>,
@@ -260,8 +270,6 @@ pub struct App {
     pub refresh_focus: Option<(Side, String)>,
     /// Separate folder trees (the first one is also the single tree).
     pub trees: [crate::septree::DirTree; 2],
-    /// The keyboard is in the separate tree of the active panel.
-    pub tree_focus: bool,
     pub tree_rects: [egui::Rect; 2],
     pub tree_actions: Vec<TreeAction>,
     /// The folder a tree dialog (rename, new folder) works on.
@@ -312,7 +320,8 @@ impl App {
             icons: IconCache::new(ctx.clone()),
             thumbs: crate::thumbs::ThumbCache::new(ctx.clone()),
             cmdline: String::new(),
-            cmd_active: false,
+            focus: MainFocus::Panel,
+            cmd_recall: None,
             pending: Vec::new(),
             dialog: None,
             popup: None,
@@ -366,7 +375,6 @@ impl App {
             job_after: HashMap::new(),
             refresh_focus: None,
             trees: Default::default(),
-            tree_focus: false,
             tree_rects: [egui::Rect::NOTHING; 2],
             tree_actions: Vec::new(),
             tree_target: None,
@@ -438,8 +446,50 @@ impl App {
         self.dialog = Some(Dialog::Message { title: "MCommander".into(), text: text.into(), error: true });
     }
 
-    pub fn panel_keys_active(&self) -> bool {
+    pub fn main_input_available(&self) -> bool {
         self.dialog.is_none() && self.popup.is_none() && self.rename.is_none() && self.path_edit.is_none() && !self.jobs.iter().any(|j| !j.background)
+    }
+
+    fn file_keys_active(&self, ctx: &egui::Context) -> bool {
+        self.main_input_available() && self.focus != MainFocus::CommandLine
+            && self.menu_focus.is_none() && !crate::ui::command_line_menu_open(ctx)
+    }
+
+    pub(crate) fn focus_command_line(&mut self, ctx: &egui::Context) {
+        self.focus_command_input(ctx, false);
+    }
+
+    pub(crate) fn accept_history_entry(&mut self, ctx: &egui::Context, line: String) {
+        self.cmdline = line;
+        self.cmd_recall = None;
+        self.focus_command_input(ctx, true);
+    }
+
+    fn focus_command_input(&mut self, ctx: &egui::Context, select_all: bool) {
+        if self.cfg.show_cmdline {
+            self.focus = MainFocus::CommandLine;
+            self.quick = None;
+            crate::ui::set_command_selection(ctx, &self.cmdline, select_all);
+        }
+    }
+
+    fn recall_command(&mut self, ctx: &egui::Context, older: bool) {
+        if !self.cfg.show_cmdline || self.cfg.cmd_history.is_empty() {
+            return;
+        }
+        let (index, draft) = match self.cmd_recall.take() {
+            Some((0, draft)) if !older => {
+                self.cmdline = draft;
+                self.focus_command_line(ctx);
+                return;
+            }
+            Some((index, draft)) => (if older { index + 1 } else { index - 1 }, draft),
+            None => (0, std::mem::take(&mut self.cmdline)),
+        };
+        let index = index.min(self.cfg.cmd_history.len() - 1);
+        self.cmdline.clone_from(&self.cfg.cmd_history[index]);
+        self.cmd_recall = Some((index, draft));
+        self.focus_command_input(ctx, true);
     }
 
     // ---- navigation ---------------------------------------------------------
@@ -1201,7 +1251,7 @@ impl App {
             }
             return false;
         }
-        if open.is_none() && !self.panel_keys_active() {
+        if open.is_none() && !self.main_input_available() {
             self.menu_focus = None;
             return false;
         }
@@ -1269,23 +1319,37 @@ impl App {
     }
 
     fn handle_input(&mut self, ctx: &egui::Context, raw_keys: &[win::RawKey]) {
+        if !self.cfg.show_cmdline && self.focus == MainFocus::CommandLine {
+            self.focus = MainFocus::Panel;
+        }
         if crate::ui::command_line_menu_open(ctx) {
-            win::PANEL_KEYS.store(false, Ordering::Relaxed);
             return;
         }
         if self.handle_menu_input(ctx, raw_keys) {
-            win::PANEL_KEYS.store(false, Ordering::Relaxed);
             return;
         }
-        let panel_mode = self.panel_keys_active();
-        let file_keys = panel_mode && self.cmdline.is_empty() && !self.cmd_active;
-        win::PANEL_KEYS.store(file_keys, Ordering::Relaxed);
+        let main_input = self.main_input_available();
+        if main_input {
+            // egui schedules directional widget navigation before our event handler runs.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            if self.cfg.show_cmdline && ctx.input(|i| i.pointer.any_pressed())
+                && let Some(field) = ctx.read_response(egui::Id::unique("cmdline"))
+            {
+                if ctx.pointer_interact_pos().is_some_and(|p| field.rect.contains(p)) {
+                    self.focus = MainFocus::CommandLine;
+                    self.quick = None;
+                } else if self.focus == MainFocus::CommandLine {
+                    self.focus = MainFocus::Panel;
+                }
+            }
+        }
+        let file_keys = self.file_keys_active(ctx);
 
-        let in_tree = panel_mode && self.focused_tree().is_some();
+        let in_tree = main_input && self.focused_tree().is_some();
         let history_input_allowed = ctx.input(|i| i.focused)
             && !self.drag.as_ref().is_some_and(|drag| drag.active);
         for &rk in raw_keys {
-            if !panel_mode {
+            if !main_input {
                 continue;
             }
             if matches!(rk, win::RawKey::BROWSER_BACK | win::RawKey::BROWSER_FORWARD) {
@@ -1295,7 +1359,14 @@ impl App {
                 }
                 continue;
             }
-            let shift_delete = file_keys && rk.is_shift_delete();
+            if !file_keys {
+                // Scripted keys and keys queued just before a focus change bypass winit.
+                if !rk.ctrl && !rk.alt && let Some(symbol) = rk.numpad_symbol() {
+                    ctx.input_mut(|i| i.events.push(Event::Text(symbol.into())));
+                }
+                continue;
+            }
+            let shift_delete = rk.is_shift_delete();
             if in_tree {
                 let action = match rk.vk {
                     win::VK_NUM_PLUS if !rk.ctrl && !rk.alt => Some(TreeAction::Expand),
@@ -1329,8 +1400,19 @@ impl App {
                 self.pending.push(c);
             }
         }
-        let kc = KeyCtx { cmdline_empty: self.cmdline.is_empty(), brief: self.atab().view != ViewMode::Full };
-        if !panel_mode {
+        let mut kc = KeyCtx { editing: self.focus == MainFocus::CommandLine, brief: self.atab().view != ViewMode::Full };
+        if !main_input {
+            if self.dialog.is_none() && let Some(popup) = &self.popup
+                && matches!(popup.placement, PopupPlacement::CommandHistory)
+                && ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))
+                    || i.key_pressed(Key::Backspace) || i.key_pressed(Key::Delete))
+            {
+                // Let TextEdit apply this same event to the selected history entry.
+                let line = popup.items[popup.sel].label.clone();
+                self.popup = None;
+                self.accept_history_entry(ctx, line);
+                return;
+            }
             if self.dialog.is_none() && self.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_))) {
                 let mut target = None;
                 ctx.input_mut(|input| input.events.retain(|event| {
@@ -1365,17 +1447,21 @@ impl App {
         let mut quick_back = false;
         let mut quick_nav: isize = 0;
         let mut close_quick = false;
-        let mut exec_cmdline: Option<bool> = None;
         let mut escape = false;
         let quick_open = self.quick.is_some();
-        let cmd_active = self.cmd_active;
         let cmdline_visible = self.cfg.show_cmdline;
-        let mut typing_into_cmdline = !kc.cmdline_empty || cmd_active;
         let mut open_cmdline_menu = false;
+        let mut edit_pending = false;
 
         ctx.input_mut(|i| {
-            i.events.retain(|ev| match ev {
+            i.events.retain_mut(|ev| match ev {
                 Event::Key { key, pressed: true, repeat, modifiers: m, .. } => {
+                    // Use the editor's word deletion so selection and undo work as usual.
+                    if kc.editing && *key == Key::T && m.ctrl && !m.alt && !m.shift {
+                        *key = Key::Delete;
+                        edit_pending = true;
+                        return true;
+                    }
                     let key = *key;
                     // Quick search box keys.
                     if quick_open {
@@ -1420,21 +1506,13 @@ impl App {
                             QuickSearchMode::Alt => m.alt && !m.ctrl,
                             _ => false,
                         };
-                        if trigger {
+                        if trigger && !kc.editing {
                             quick_chars.push(c);
                             return false;
                         }
                     }
                     if key == Key::Escape {
                         escape = true;
-                        return false;
-                    }
-                    if key == Key::Enter && !kc.cmdline_empty && !m.ctrl && !m.alt {
-                        exec_cmdline = Some(m.shift);
-                        return false;
-                    }
-                    if key == Key::ArrowRight && kc.cmdline_empty && !m.any() && !kc.brief && letters_mode && !cmd_active {
-                        cmds.push(Cmd::FocusCmdLine);
                         return false;
                     }
                     if let Some(c) = map_key(key, *m, kc) {
@@ -1445,7 +1523,7 @@ impl App {
                             if *repeat {
                                 return false;
                             }
-                            if cmdline_visible && typing_into_cmdline {
+                            if kc.editing {
                                 open_cmdline_menu = true;
                                 return false;
                             }
@@ -1456,11 +1534,15 @@ impl App {
                                 return false;
                             }
                         }
-                        if cmdline_visible && typing_into_cmdline && (c == Cmd::SelectAll || key == Key::Delete) {
-                            return true;
+                        if c == Cmd::FocusCmdLine {
+                            kc.editing = cmdline_visible;
+                            return false;
                         }
-                        if c == Cmd::FocusCmdLine && !letters_mode {
-                            return true;
+                        if kc.editing && matches!(c, Cmd::FocusPanel | Cmd::ToggleTreeFocus | Cmd::DriveMenu(_)) {
+                            kc.editing = false;
+                            if c == Cmd::FocusPanel {
+                                return false;
+                            }
                         }
                         if key == Key::Space {
                             eat_space = true;
@@ -1468,10 +1550,11 @@ impl App {
                         cmds.push(c);
                         return false;
                     }
+                    edit_pending |= kc.editing;
                     true
                 }
                 Event::PointerButton { button: button @ (egui::PointerButton::Extra1 | egui::PointerButton::Extra2), pressed, .. } => {
-                    if !pressed && history_input_allowed {
+                    if !*pressed && history_input_allowed {
                         close_quick = true;
                         cmds.push(if *button == egui::PointerButton::Extra1 { Cmd::HistoryBack } else { Cmd::HistoryForward });
                     }
@@ -1490,11 +1573,7 @@ impl App {
                         quick_chars.push_str(t);
                         return false;
                     }
-                    if letters_mode && !typing_into_cmdline && !quick_chars.is_empty() {
-                        quick_chars.push_str(t);
-                        return false;
-                    }
-                    if letters_mode && !typing_into_cmdline && t.chars().all(|c| !c.is_control()) {
+                    if letters_mode && !kc.editing && t.chars().all(|c| !c.is_control()) {
                         quick_chars.push_str(t);
                         return false;
                     }
@@ -1503,16 +1582,29 @@ impl App {
                     if !quick_chars.is_empty() && qs_mode == QuickSearchMode::CtrlAlt {
                         return false;
                     }
-                    typing_into_cmdline |= !t.is_empty();
+                    kc.editing |= cmdline_visible && !t.is_empty();
+                    edit_pending |= kc.editing;
                     true
                 }
-                Event::Paste(text) => {
-                    typing_into_cmdline |= !text.is_empty();
+                Event::Paste(_) | Event::Cut | Event::Copy => {
+                    edit_pending |= kc.editing;
                     true
                 }
                 _ => true,
             });
         });
+        // A final keystroke and the arrow leaving the field can share a frame.
+        // Let TextEdit consume the edits before returning control to the panel.
+        if kc.editing || edit_pending {
+            if self.focus != MainFocus::CommandLine {
+                self.focus_command_line(ctx);
+            }
+            if !kc.editing {
+                cmds.insert(0, Cmd::FocusPanel);
+            }
+        } else if self.focus == MainFocus::CommandLine {
+            self.focus = MainFocus::Panel;
+        }
         if open_cmdline_menu {
             crate::ui::request_command_line_menu(ctx);
         }
@@ -1545,14 +1637,18 @@ impl App {
             }
         }
         if escape {
-            if self.atab().loading.is_some() {
+            if self.focus == MainFocus::CommandLine {
+                self.cmdline.clear();
+                self.cmd_recall = None;
+                self.focus = MainFocus::Panel;
+            } else if self.atab().loading.is_some() {
                 // Stop waiting for a slow drive; the result will be ignored.
                 self.atab_mut().loading = None;
             } else if self.quick.is_some() {
                 self.quick = None;
-            } else if !self.cmdline.is_empty() || self.cmd_active {
+            } else if self.cfg.show_cmdline && !self.cmdline.is_empty() {
                 self.cmdline.clear();
-                self.cmd_active = false;
+                self.cmd_recall = None;
             } else if self.atab().quick_filter.is_some() {
                 self.atab_mut().quick_filter = None;
                 let s = self.active;
@@ -1560,11 +1656,6 @@ impl App {
             } else if self.atab().branch {
                 self.pending.push(Cmd::BranchView);
             }
-        }
-        if let Some(keep_open) = exec_cmdline {
-            let line = std::mem::take(&mut self.cmdline);
-            self.cmd_active = false;
-            self.run_command_line(&line, keep_open);
         }
         if !cmds.is_empty() {
             if self.quick.as_ref().is_some_and(|q| !q.sticky) {
@@ -1693,6 +1784,7 @@ impl App {
         if line.is_empty() {
             return;
         }
+        self.cmd_recall = None;
         Config::push_history(&mut self.cfg.cmd_history, line);
         if let Some((conn, dir)) = self.atab().loc.remote().map(|(c, d)| (c.clone(), d.to_string())) {
             // On a server only "cd" works, like in Total Commander.
@@ -1996,7 +2088,7 @@ impl App {
             SwitchPanel => {
                 self.active = other;
                 self.quick = None;
-                self.tree_focus = false;
+                self.focus = MainFocus::Panel;
             }
             SeparateTree(n) => self.set_separate_tree(n),
             SwitchSeparateTree => self.set_separate_tree((self.cfg.separate_tree + 1) % 3),
@@ -2004,13 +2096,13 @@ impl App {
             FocusTree(which) => {
                 if self.cfg.separate_tree > 0 {
                     self.active = which.side(side);
-                    self.tree_focus = true;
+                    self.focus = MainFocus::Tree;
                     self.quick = None;
                 }
             }
             ToggleTreeFocus => {
                 if self.cfg.separate_tree > 0 {
-                    self.tree_focus = !self.tree_focus;
+                    self.focus = if self.focus == MainFocus::Tree { MainFocus::Panel } else { MainFocus::Tree };
                     self.quick = None;
                 } else {
                     self.active = other;
@@ -2081,7 +2173,7 @@ impl App {
             GotoDrive(s, letter) => self.goto_drive(s, letter),
             BrowseNetwork(s) => {
                 self.active = s;
-                self.tree_focus = false;
+                self.focus = MainFocus::Panel;
                 if self.tab(s).loc == Location::Network(None) {
                     self.refresh(s);
                 } else {
@@ -2443,7 +2535,19 @@ impl App {
                     }
                 }
             }
-            CmdHistory => self.open_cmd_history(),
+            CmdHistory | CmdAddName | CmdAddPath | CmdCopyPath if !self.cfg.show_cmdline => {}
+            CmdHistory => {
+                self.focus_command_line(ctx);
+                self.open_cmd_history();
+            }
+            PrevCommand | NextCommand => self.recall_command(ctx, cmd == PrevCommand),
+            ExecuteCommandLine { keep_open } => {
+                // TextEdit must apply any text or paste events from this frame first.
+                let line = std::mem::take(&mut self.cmdline);
+                self.cmd_recall = None;
+                self.focus = MainFocus::Panel;
+                self.run_command_line(&line, keep_open);
+            }
             CmdAddName | CmdAddPath => {
                 let tab = self.atab();
                 if let Some(e) = tab.cursor_entry().filter(|e| !e.is_parent) {
@@ -2458,15 +2562,18 @@ impl App {
                     }
                     self.cmdline.push_str(&quoted);
                     self.cmdline.push(' ');
-                    self.cmd_active = true;
+                    self.cmd_recall = None;
+                    self.focus_command_line(ctx);
                 }
             }
             CmdCopyPath => {
                 let p = self.atab().loc.display();
                 self.cmdline.push_str(&p);
-                self.cmd_active = true;
+                self.cmd_recall = None;
+                self.focus_command_line(ctx);
             }
-            FocusCmdLine => self.cmd_active = true,
+            FocusCmdLine => self.focus_command_line(ctx),
+            FocusPanel => self.focus = MainFocus::Panel,
             Options => self.dialog = Some(Dialog::Options { config: Box::new(self.cfg.clone()), font_error: None }),
             ToggleTheme => {
                 self.cfg.theme = if self.dark { ThemeMode::Light } else { ThemeMode::Dark };
@@ -3126,6 +3233,7 @@ impl App {
     }
 
     fn open_drive_menu(&mut self, side: Side) {
+        self.focus = MainFocus::Panel;
         let current = self.tab(side).loc.drive_letter();
         let selected = self.drives.iter().position(|drive| Some(drive.letter) == current)
             .unwrap_or(if self.tab(side).loc.is_windows_network() { self.drives.len() } else { 0 });
@@ -3153,7 +3261,8 @@ impl App {
             self.toast("Command line history is empty");
             return;
         }
-        self.open_popup_with_placement(items, PopupPlacement::CommandHistory, 0);
+        let selected = self.cmd_recall.as_ref().map_or(0, |(index, _)| *index).min(items.len() - 1);
+        self.open_popup_with_placement(items, PopupPlacement::CommandHistory, selected);
     }
 
     /// Explorer's context menu for the selection (or the item under the
@@ -3163,7 +3272,7 @@ impl App {
 
     /// The separate tree that has the keyboard, and the panel it follows.
     pub fn focused_tree(&self) -> Option<(usize, Side)> {
-        if !self.tree_focus {
+        if self.focus != MainFocus::Tree {
             return None;
         }
         match self.cfg.separate_tree {
@@ -3175,8 +3284,8 @@ impl App {
 
     pub fn set_separate_tree(&mut self, n: u8) {
         self.cfg.separate_tree = n.min(2);
-        if n == 0 {
-            self.tree_focus = false;
+        if n == 0 && self.focus == MainFocus::Tree {
+            self.focus = MainFocus::Panel;
         }
         for t in &mut self.trees {
             t.synced = None;
@@ -3675,6 +3784,11 @@ impl eframe::App for App {
         for cmd in pending {
             self.exec(&ctx, cmd);
         }
+        // Publish the final target, including mouse clicks and commands from this frame.
+        if self.focus != MainFocus::CommandLine {
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("cmdline")));
+        }
+        win::PANEL_KEYS.store(self.file_keys_active(&ctx), Ordering::Relaxed);
         if !self.steps.is_empty() {
             // Keep frames coming while a test script runs.
             ctx.request_repaint_after(self.step_at.saturating_duration_since(Instant::now()).max(Duration::from_millis(15)));
@@ -3825,7 +3939,7 @@ mod tests {
         let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
 
         for tree_focus in [false, true] {
-            app.tree_focus = tree_focus;
+            app.focus = if tree_focus { MainFocus::Tree } else { MainFocus::Panel };
             for (key, modifiers, extended) in [
                 (Key::Menu, Modifiers::NONE, false),
                 (Key::Menu, Modifiers::SHIFT, true),
@@ -3941,6 +4055,34 @@ mod tests {
     }
 
     #[test]
+    fn native_keypad_and_clipboard_shortcuts_follow_focus_not_text_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config { file: dir.path().join("mcommander.ini"), ..Default::default() };
+        cfg.left.tabs = vec![dir.path().to_string_lossy().into_owned()];
+        cfg.right.tabs = cfg.left.tabs.clone();
+        let opts = Options { config: cfg.file.clone(), left: None, right: None, steps: Default::default() };
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), cfg, opts);
+        let keys = [win::VK_NUM_PLUS, win::VK_NUM_MINUS, win::VK_NUM_STAR, win::VK_NUM_SLASH, 0x43, 0x58, 0x56]
+            .map(|vk| win::RawKey { vk, ctrl: matches!(vk, 0x43 | 0x58 | 0x56), shift: false, alt: false });
+        app.focus = MainFocus::CommandLine;
+        ctx.run_ui(Default::default(), |ui| {
+            assert!(!app.file_keys_active(&ctx));
+            app.handle_input(&ctx, &keys);
+            crate::ui::draw(&mut app, ui);
+        }).textures_delta.clear();
+        assert!(app.pending.is_empty());
+        assert_eq!(app.cmdline, "+-*/");
+        app.focus = MainFocus::Panel;
+        ctx.run_ui(Default::default(), |_| {
+            assert!(app.file_keys_active(&ctx));
+            app.handle_input(&ctx, &keys);
+        }).textures_delta.clear();
+        assert_eq!(app.pending, [Cmd::SelectGroup, Cmd::UnselectGroup, Cmd::InvertSelection, Cmd::RestoreSelection,
+                                 Cmd::ClipCopy, Cmd::ClipCut, Cmd::ClipPaste]);
+    }
+
+    #[test]
     fn native_shift_delete_opens_permanent_confirmation_in_the_file_panel() {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
 
@@ -3965,11 +4107,11 @@ mod tests {
             ctx.run_ui(Default::default(), |_| app.handle_input(&ctx, &[shift_delete])).textures_delta.clear();
         };
 
-        app.cmd_active = true;
+        app.focus = MainFocus::CommandLine;
         press(&mut app);
         assert!(app.pending.is_empty());
 
-        app.cmd_active = false;
+        app.focus = MainFocus::Panel;
         press(&mut app);
         assert_eq!(app.pending.as_slice(), &[Cmd::DeleteNow]);
         for cmd in std::mem::take(&mut app.pending) {

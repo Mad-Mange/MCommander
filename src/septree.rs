@@ -733,7 +733,7 @@ pub fn draw(app: &mut App, ui: &mut Ui, rect: Rect, t: usize, side: Side) {
 
     if focus {
         app.active = side;
-        app.tree_focus = true;
+        app.focus = crate::app::MainFocus::Tree;
         app.quick = None;
         if app.rename.is_some() {
             app.finish_rename(true);

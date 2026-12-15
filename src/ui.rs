@@ -1,6 +1,6 @@
 //! Main window layout and the custom-drawn file panels.
 
-use crate::app::{App, DragState, PathEdit, PopupPlacement, Preview};
+use crate::app::{App, DragState, MainFocus, PathEdit, PopupPlacement, Preview};
 use crate::commands::{self, Cmd};
 use crate::config::ViewMode;
 use crate::format;
@@ -149,7 +149,7 @@ fn menu_bar(app: &mut App, ui: &mut Ui) {
     let open = app.popup.as_ref().and_then(|popup| popup.menu);
     let focused = open.or(app.menu_focus);
     let alt = ui.input(|i| i.focused && i.modifiers.alt && !i.modifiers.ctrl && !i.modifiers.shift);
-    let show_cues = app.menu_focus.is_some() || (alt && (open.is_some() || app.panel_keys_active()));
+    let show_cues = app.menu_focus.is_some() || (alt && (open.is_some() || app.main_input_available()));
     let moving = ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO && !i.pointer.any_down() && !i.pointer.any_released());
     let mut target = None;
     let mut heading = |ui: &mut Ui, title, index| {
@@ -267,6 +267,18 @@ pub(crate) fn request_command_line_menu(ctx: &egui::Context) {
     crate::text_edit::request_menu(ctx, egui::Id::unique("cmdline"));
 }
 
+pub(crate) fn set_command_selection(ctx: &egui::Context, text: &str, select_all: bool) {
+    set_field_selection(ctx, egui::Id::unique("cmdline"), text, select_all);
+}
+
+fn set_field_selection(ctx: &egui::Context, id: egui::Id, text: &str, select_all: bool) {
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let end = egui::text::CCursor::new(text.chars().count());
+    let start = if select_all { egui::text::CCursor::new(0) } else { end };
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
+    state.store(ctx, id);
+}
+
 fn command_line(app: &mut App, ui: &mut Ui) {
     let prompt = match app.atab().loc.host_dir() {
         Some(_) if !matches!(app.atab().loc, Location::Fs(_)) => format!("{}>", app.atab().loc.host_dir().unwrap().display()),
@@ -285,34 +297,47 @@ fn command_line(app: &mut App, ui: &mut Ui) {
         }
         let (r, _) = ui.allocate_exact_size(vec2(label_w, 20.0), Sense::hover());
         ui.painter().galley(pos2(r.right() - galley.size().x - 2.0, r.center().y - galley.size().y / 2.0), galley, app.pal.text);
-        let keys_free = app.panel_keys_active() && app.menu_focus.is_none();
-        let drive_menu = app.dialog.is_none() && app.popup.as_ref().is_some_and(|p| matches!(p.placement, PopupPlacement::Drive(_)));
-        let pointer_action = (keys_free || drive_menu) && ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click());
-        let id = egui::Id::unique("cmdline");
+        let keys_free = app.main_input_available() && app.menu_focus.is_none();
+        // Preview the highlighted entry without overwriting the draft or its undo history.
+        let history = app.popup.as_ref().filter(|p| matches!(p.placement, PopupPlacement::CommandHistory) && app.dialog.is_none());
+        let id = if history.is_some() { egui::Id::unique("cmdline-preview") } else { egui::Id::unique("cmdline") };
+        let editing = (keys_free || history.is_some()) && app.focus == MainFocus::CommandLine;
+        if !command_line_menu_open(ui.ctx()) {
+            ui.memory_mut(|m| {
+                if editing && !m.has_focus(id) {
+                    m.request_focus(id);
+                } else if !editing {
+                    m.surrender_focus(id);
+                }
+            });
+        }
+        let border = if editing { app.pal.accent } else { app.pal.border };
+        let frame = egui::Frame::new().fill(app.pal.input_bg).stroke(Stroke::new(1.0, border)).inner_margin(egui::Margin::symmetric(3, 1));
         let fnt = font(app);
-        // Panel navigation keeps the command line ready for typing.
-        let previous_focus_policy = pointer_action.then(|| {
-            ui.ctx().options_mut(|options| std::mem::replace(&mut options.input_options.surrender_focus_on, egui::SurrenderFocusOn::Never))
-        });
-        let menu_events = drive_menu.then(|| ui.input_mut(|input| std::mem::take(&mut input.events)));
-        let edit = egui::TextEdit::singleline(&mut app.cmdline)
+        let mut preview;
+        let edit = if let Some(popup) = history {
+            preview = popup.items[popup.sel].label.as_str();
+            set_field_selection(ui.ctx(), id, preview, true);
+            egui::TextEdit::singleline(&mut preview)
+        } else {
+            egui::TextEdit::singleline(&mut app.cmdline)
+        }
             .desired_width(ui.available_width() - 22.0)
             .font(fnt)
             .event_filter(egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true })
-            .margin(egui::Margin::symmetric(4, 2));
+            .frame(frame);
+        // TextEdit needs focus to paint a selection. Leave navigation to the popup.
+        let events = history.map(|_| ui.input_mut(|i| std::mem::take(&mut i.events)));
         let resp = ui.add(crate::text_edit::custom(edit).id(id).menu_enabled(keys_free));
-        if let Some(events) = menu_events {
-            ui.input_mut(|input| input.events = events);
+        if let Some(events) = events {
+            ui.input_mut(|i| i.events = events);
         }
-        if let Some(policy) = previous_focus_policy {
-            ui.ctx().options_mut(|options| options.input_options.surrender_focus_on = policy);
+        if resp.changed() {
+            app.cmd_recall = None;
         }
-        let editing_menu = command_line_menu_open(ui.ctx());
-        if resp.clicked() || keys_free && (resp.secondary_clicked() || editing_menu) {
-            app.cmd_active = true;
-        }
-        if keys_free && !editing_menu && !resp.has_focus() {
-            resp.request_focus();
+        if keys_free && (resp.has_focus() || resp.secondary_clicked() || command_line_menu_open(ui.ctx())) {
+            app.focus = MainFocus::CommandLine;
+            app.quick = None;
         }
         let (dr, dresp) = ui.allocate_exact_size(vec2(18.0, resp.rect.height()), Sense::click());
         if dresp.hovered() {
@@ -924,7 +949,7 @@ fn mouse_rename(app: &mut App, ui: &Ui, resp: &egui::Response, side: Side, name:
     let target = (tab.id, tab.loaded_at, tab.cursor);
     let valid_target = name.is_some()
         && app.active == side
-        && app.panel_keys_active()
+        && app.main_input_available()
         && app.pending.is_empty()
         && app.drag.is_none()
         && app.right_sel.is_none()
@@ -1110,7 +1135,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     };
     let press_on_current = primary_press.and_then(|(pos, mods)| {
         let tab = app.tab(side);
-        (mods.is_none() && side == app.active && app.focused_tree().is_none() && app.panel_keys_active()
+        (mods.is_none() && side == app.active && app.focus == MainFocus::Panel && app.main_input_available()
             && index_at(pos, tab.top) == Some(tab.cursor) && ui.input(|i| i.focused)).then_some(pos)
     });
     let double_click = resp.double_clicked();
@@ -1118,7 +1143,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     if primary_press.is_some() || secondary_click || double_click || resp.drag_started() {
         app.active = side;
         app.quick = None;
-        app.tree_focus = false;
+        app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
             app.finish_rename(true);
         }
@@ -1176,7 +1201,7 @@ fn file_list(app: &mut App, ui: &mut Ui, body: Rect, side: Side) {
     // Rows.
     let painter = ui.painter().with_clip_rect(list_rect);
     // While its separate tree has the keyboard, the list shows no cursor.
-    let active_panel = app.active == side && app.focused_tree().is_none();
+    let active_panel = app.active == side && app.focus == MainFocus::Panel;
     let renaming = app.rename.as_ref().filter(|r| r.side == side).map(|r| r.index);
     let cols = columns(app, list_rect.width(), side);
     let loc = app.tab(side).loc.clone();
@@ -1352,7 +1377,7 @@ fn right_button_select(app: &mut App, ui: &Ui, side: Side, list_rect: Rect, inde
         }
         app.active = side;
         app.quick = None;
-        app.tree_focus = false;
+        app.focus = MainFocus::Panel;
         if app.rename.as_ref().is_some_and(|r| r.side == side) {
             app.finish_rename(true);
         }
@@ -1909,11 +1934,13 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let pal = app.pal.clone();
     let fnt = FontId::proportional(app.cfg.font_size);
     let n = popup.items.len();
+    let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
+    let previous_selection = popup.sel;
     // Keyboard navigation.
     let (up, down, enter, esc, left, right) = ctx.input_mut(|i| {
         (
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) || was_history && i.consume_key(egui::Modifiers::CTRL, Key::ArrowUp),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) || was_history && i.consume_key(egui::Modifiers::CTRL, Key::ArrowDown),
             i.consume_key(egui::Modifiers::NONE, Key::Enter),
             i.consume_key(egui::Modifiers::NONE, Key::Escape) || i.consume_key(egui::Modifiers::NONE, Key::F10),
             i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft),
@@ -1944,7 +1971,7 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     }
     let mut chosen: Option<Cmd> = None;
     let mut close = esc;
-    if enter {
+    if enter || was_history && (left || right) {
         chosen = popup.items.get(popup.sel).and_then(|i| i.cmd.clone());
         close = true;
     }
@@ -1953,13 +1980,12 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
     let frame = egui::Frame::popup(&style).fill(pal.bar).stroke(Stroke::new(1.0, pal.border)).inner_margin(3.0);
     let margin = frame.total_margin().sum();
     let row_h = app_row_height(&fnt);
-    let was_history = matches!(popup.placement, PopupPlacement::CommandHistory);
     let main_menu = popup.menu.is_some();
     let drive_menu = matches!(popup.placement, PopupPlacement::Drive(_));
     let icon_column = if drive_menu { DRIVE_MENU_ICON_COLUMN } else { 0.0 };
     let anchor = match popup.placement {
         PopupPlacement::Drive(side) => ctx.read_response(egui::Id::unique(("drivecombo", side.index()))),
-        PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline")),
+        PopupPlacement::CommandHistory if app.cfg.show_cmdline => ctx.read_response(egui::Id::unique("cmdline-preview")),
         _ => None,
     };
     let width = if let Some(field) = anchor.as_ref().filter(|_| was_history) {
@@ -2069,12 +2095,17 @@ pub fn draw_popup(app: &mut App, ctx: &egui::Context) {
         if main_menu {
             app.menu_focus = None;
         }
+        if was_history && chosen.is_none() {
+            app.focus_command_line(ctx);
+        }
+    } else if was_history && popup.sel != previous_selection {
+        // The command field was drawn before the popup changed its selection.
+        ctx.request_repaint();
     }
     if let Some(c) = chosen {
         // Command history entries go back to the command line for editing.
-        if let (true, Cmd::Run(line)) = (was_history, &c) {
-            app.cmdline = line.clone();
-            app.cmd_active = true;
+        if was_history && let Cmd::Run(line) = c {
+            app.accept_history_entry(ctx, line);
             return;
         }
         app.pending.push(c);
@@ -2404,8 +2435,12 @@ mod tests {
     }
 
     fn dialog_key(key: Key) -> Vec<egui::Event> {
+        modified_key(key, egui::Modifiers::NONE)
+    }
+
+    fn modified_key(key: Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
         [true, false].into_iter().map(|pressed| egui::Event::Key {
-            key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            key, physical_key: Some(key), pressed, repeat: false, modifiers,
         }).collect()
     }
 
@@ -3144,7 +3179,7 @@ mod tests {
             for _ in 0..3 {
                 render(&mut app, Vec::new());
             }
-            let input = ctx.read_response(egui::Id::unique("cmdline")).unwrap();
+            let input = ctx.read_response(egui::Id::unique("cmdline-preview")).unwrap();
             let history_popup = ctx.read_response(egui::Popup::default_response_id(&input)).unwrap().rect;
             assert!((history_popup.left() - input.rect.left()).abs() * scale <= 1.0, "Command history X at {scale}");
             assert!((input.rect.top() - history_popup.bottom() - 2.0).abs() * scale <= 1.0, "Command history Y at {scale}");
@@ -3166,7 +3201,7 @@ mod tests {
                 render_frame(&mut app, &ctx, input);
             }
 
-            let field = ctx.read_response(egui::Id::unique("cmdline")).unwrap();
+            let field = ctx.read_response(egui::Id::unique("cmdline-preview")).unwrap();
             let popup = ctx.read_response(egui::Popup::default_response_id(&field)).unwrap().rect;
             let tolerance = 1.0 / scale;
             assert!((popup.left() - field.rect.left()).abs() <= tolerance, "{popup:?} vs {:?} at {scale}", field.rect);
@@ -3791,7 +3826,7 @@ mod tests {
         for pressed in [true, false] {
             draw_frame(&mut app, &ctx, pointer_button(pos, pressed, Modifiers::NONE));
         }
-        assert!(app.cmd_active);
+        assert_eq!(app.focus, MainFocus::CommandLine);
         draw_frame(&mut app, &ctx, ctrl_a().into());
         assert!(!files_selected(&app));
         draw_frame(&mut app, &ctx, dialog_key(Key::Delete));
@@ -3800,21 +3835,230 @@ mod tests {
     }
 
     #[test]
-    fn command_line_stays_focused_while_clicking_files() {
+    fn command_line_routes_keys_by_focus_even_with_a_saved_draft() {
+        use egui::{Event, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), b"text").unwrap();
+        }
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        for view in [ViewMode::Brief, ViewMode::Full, ViewMode::Thumbs] {
+            let (mut app, ctx) = test_app(dir.path(), view);
+            app.active = Side::Left;
+            app.atab_mut().set_cursor(1);
+            let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+            let id = egui::Id::unique("cmdline");
+            let caret = || egui::TextEdit::load_state(&ctx, id).unwrap().cursor.char_range().unwrap().primary.index.0;
+            render(&mut app, vec![]);
+            render(&mut app, vec![Event::Text("тест".into())]);
+            render(&mut app, dialog_key(Key::Home));
+            assert_eq!(caret(), 0);
+            render(&mut app, dialog_key(Key::End));
+            assert_eq!(caret(), 4);
+            render(&mut app, modified_key(Key::ArrowLeft, ctrl));
+            assert_eq!(caret(), 0);
+            render(&mut app, dialog_key(Key::Space).into_iter().chain([Event::Text(" ".into())]).collect());
+            assert_eq!(app.cmdline, " тест");
+            assert_eq!(app.atab().cursor, 1);
+            assert!(!app.atab().entries.iter().any(|e| e.selected));
+            for key in [Key::ArrowDown, Key::ArrowUp] {
+                if key == Key::ArrowUp {
+                    render(&mut app, modified_key(Key::ArrowRight, Modifiers::SHIFT));
+                }
+                assert_eq!(app.focus, MainFocus::CommandLine);
+                let before = app.atab().cursor;
+                let frame = render(&mut app, dialog_key(key));
+                assert!(frame.platform_output.ime.is_none());
+                assert_eq!(app.focus, MainFocus::Panel);
+                assert_eq!(app.atab().cursor, before);
+                assert_eq!(app.cmdline, " тест");
+                render(&mut app, dialog_key(key));
+                if key == Key::ArrowDown {
+                    assert!(app.atab().cursor > before);
+                } else {
+                    assert!(app.atab().cursor < before);
+                }
+            }
+            render(&mut app, dialog_key(Key::Home));
+            assert_eq!(app.atab().cursor, 0);
+            render(&mut app, dialog_key(Key::End));
+            assert_eq!(app.atab().cursor, 3);
+            render(&mut app, modified_key(Key::A, ctrl));
+            assert!(app.atab().entries.iter().skip(1).all(|e| e.selected));
+            render(&mut app, dialog_key(Key::Menu));
+            assert!(app.popup.is_some() && !command_line_menu_open(&ctx));
+            render(&mut app, dialog_key(Key::Escape));
+            render(&mut app, vec![Event::Text("!".into())]);
+            assert_eq!(app.cmdline, " тест!");
+            render(&mut app, dialog_key(Key::Escape));
+            assert_eq!(app.focus, MainFocus::Panel);
+            assert!(app.cmdline.is_empty());
+        }
+    }
+
+    #[test]
+    fn command_line_editing_shortcuts_never_change_tabs_or_delete_files() {
+        use egui::{Event, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("keep.txt"), b"keep").unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.atab_mut().set_cursor(1);
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let render = |app: &mut App, events| draw_frame(app, &ctx, events);
+        render(&mut app, vec![Event::Text("one two".into())]);
+        render(&mut app, modified_key(Key::W, ctrl));
+        assert_eq!(app.cmdline, "one ");
+        render(&mut app, dialog_key(Key::Home));
+        render(&mut app, modified_key(Key::T, ctrl));
+        assert_eq!(app.cmdline.trim(), "");
+        assert_eq!(app.panels[app.active.index()].tabs.len(), 1);
+        render(&mut app, modified_key(Key::A, ctrl));
+        render(&mut app, vec![Event::Paste("пример".into())]);
+        render(&mut app, modified_key(Key::A, ctrl));
+        let copied = render(&mut app, vec![Event::Copy]);
+        assert!(copied.platform_output.commands.contains(&egui::OutputCommand::CopyText("пример".into())));
+        render(&mut app, vec![Event::Cut]);
+        assert!(app.cmdline.is_empty());
+        render(&mut app, dialog_key(Key::Backspace));
+        render(&mut app, dialog_key(Key::Delete));
+        assert_eq!(app.focus, MainFocus::CommandLine);
+        assert!(app.dialog.is_none() && app.jobs.is_empty());
+        assert_eq!(app.atab().cursor_entry().unwrap().name, "keep.txt");
+    }
+
+    #[test]
+    fn command_line_applies_last_edit_before_navigation_or_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("child");
+        std::fs::create_dir(&sub).unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        draw_frame(&mut app, &ctx, vec![]);
+        let type_then = |app: &mut App, text: &str, key| {
+            let mut events = vec![egui::Event::Text(text.into())];
+            events.extend(dialog_key(key));
+            draw_frame(app, &ctx, events);
+            assert_eq!(app.focus, MainFocus::Panel);
+            assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+        };
+        type_then(&mut app, "cd ", Key::ArrowDown);
+        assert_eq!(app.cmdline, "cd ");
+        assert_eq!(app.atab().cursor, 0);
+        type_then(&mut app, "child", Key::Enter);
+        assert!(app.cmdline.is_empty());
+        assert_eq!(app.cfg.cmd_history, ["cd child"]);
+        assert_eq!(app.atab().loc.fs_path(), Some(sub.as_path()));
+    }
+
+    #[test]
+    fn command_line_does_not_override_letter_search_or_capture_keys_while_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.quick_search = crate::config::QuickSearchMode::Letters;
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("q".into())]);
+        assert_eq!(app.quick.as_ref().unwrap().text, "q");
+        assert_eq!(app.focus, MainFocus::Panel);
+        draw_frame(&mut app, &ctx, modified_key(Key::ArrowRight, egui::Modifiers::SHIFT));
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("q".into())]);
+        assert!(app.quick.is_none());
+        assert_eq!(app.cmdline, "q");
+        app.cfg.show_cmdline = false;
+        draw_frame(&mut app, &ctx, dialog_key(Key::End));
+        assert_eq!(app.focus, MainFocus::Panel);
+        assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+    }
+
+    #[test]
+    fn command_line_history_keeps_the_draft_and_never_moves_the_panel() {
+        use egui::{Event, Modifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        app.cfg.cmd_history = vec!["echo один".into(), "echo два".into(), "echo три".into()];
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let press = |app: &mut App, key, mods| draw_frame(app, &ctx, modified_key(key, mods));
+        draw_frame(&mut app, &ctx, vec![Event::Text("draft".into())]);
+        for (key, line) in [(Key::ArrowUp, "echo один"), (Key::ArrowUp, "echo два"),
+                            (Key::ArrowDown, "echo один"), (Key::ArrowDown, "draft")] {
+            press(&mut app, key, Modifiers::SHIFT);
+            assert_eq!(app.cmdline, line);
+            assert!(app.popup.is_none());
+            draw_frame(&mut app, &ctx, vec![]);
+            let state = egui::TextEdit::load_state(&ctx, egui::Id::unique("cmdline")).unwrap();
+            let selection = state.cursor.char_range().unwrap().as_sorted_char_range();
+            let end = line.chars().count();
+            assert_eq!(selection.start.0, if line == "draft" { end } else { 0 });
+            assert_eq!(selection.end.0, end);
+        }
+        let check_preview = |app: &mut App, index: usize| {
+            let frame = draw_frame(app, &ctx, vec![]);
+            let id = egui::Id::unique("cmdline-preview");
+            let rect = ctx.read_response(id).unwrap().rect;
+            let line = &app.cfg.cmd_history[index];
+            assert!(frame.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if rect.contains(t.pos) && t.galley.text() == line)));
+            let state = egui::TextEdit::load_state(&ctx, id).unwrap();
+            let selection = state.cursor.char_range().unwrap().as_sorted_char_range();
+            assert_eq!(selection.start.0..selection.end.0, 0..line.chars().count());
+            assert!(ctx.memory(|m| m.has_focus(id)));
+        };
+        for key in [Key::ArrowDown, Key::ArrowUp] {
+            press(&mut app, key, ctrl);
+            assert_eq!(app.popup.as_ref().unwrap().sel, 0);
+            check_preview(&mut app, 0);
+            press(&mut app, Key::ArrowDown, ctrl);
+            assert_eq!(app.popup.as_ref().unwrap().sel, 1);
+            check_preview(&mut app, 1);
+            press(&mut app, Key::ArrowUp, ctrl);
+            assert_eq!(app.popup.as_ref().unwrap().sel, 0);
+            check_preview(&mut app, 0);
+            press(&mut app, Key::Escape, Modifiers::NONE);
+            assert!(app.popup.is_none());
+            assert_eq!(app.cmdline, "draft");
+        }
+        press(&mut app, Key::ArrowDown, ctrl);
+        press(&mut app, Key::ArrowDown, ctrl);
+        draw_frame(&mut app, &ctx, vec![Event::Text("new".into())]);
+        assert!(app.popup.is_none());
+        assert_eq!(app.cmdline, "new");
+        press(&mut app, Key::F8, Modifiers::ALT);
+        press(&mut app, Key::ArrowDown, Modifiers::NONE);
+        press(&mut app, Key::Enter, Modifiers::NONE);
+        assert!(app.popup.is_none());
+        assert_eq!(app.cmdline, "echo два");
+        draw_frame(&mut app, &ctx, vec![Event::Text("!".into())]);
+        assert_eq!(app.cmdline, "!");
+        for key in [Key::ArrowUp, Key::ArrowDown] {
+            press(&mut app, key, Modifiers::SHIFT);
+            assert_eq!(app.cmdline, "echo один");
+            draw_frame(&mut app, &ctx, vec![Event::Text("новая".into())]);
+            assert_eq!(app.cmdline, "новая");
+            assert!(app.cmd_recall.is_none());
+        }
+        assert_eq!(app.atab().cursor, 0);
+        assert!(!app.atab().entries.iter().any(|e| e.selected));
+        assert_eq!(app.panels[app.active.index()].tabs.len(), 1);
+    }
+
+    #[test]
+    fn command_line_releases_focus_on_file_press_and_keeps_the_draft() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
         std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
-        let focus_option = ctx.options(|options| options.input_options.surrender_focus_on);
-        draw_frame(&mut app, &ctx, Vec::new());
-        let cursor = draw_frame(&mut app, &ctx, Vec::new()).platform_output.ime.unwrap().cursor_rect;
+        let id = egui::Id::unique("cmdline");
+        assert!(draw_frame(&mut app, &ctx, vec![]).platform_output.ime.is_none());
 
         for (side, index) in [(Side::Right, 1), (Side::Right, 2), (Side::Left, 1)] {
+            let frame = draw_frame(&mut app, &ctx, vec![egui::Event::Text("я".into())]);
+            assert!(frame.platform_output.ime.is_some());
+            assert!(ctx.memory(|m| m.has_focus(id)));
             let list = app.list_rects[side.index()];
             let pos = pos2(list.left() + 40.0, list.top() + (index as f32 + 0.5) * file_row_height(&app));
             for pressed in [true, false] {
                 let output = draw_frame(&mut app, &ctx, pointer_button(pos, pressed, egui::Modifiers::NONE));
-                assert_eq!(output.platform_output.ime.map(|ime| ime.cursor_rect), Some(cursor), "File click interrupted the command line");
+                assert!(output.platform_output.ime.is_none());
+                assert!(!ctx.memory(|m| m.has_focus(id)));
+                assert_eq!(app.focus, MainFocus::Panel);
                 assert_eq!(app.active, side);
                 assert_eq!(app.tab(side).cursor, index, "The file should be current from the button press");
             }
@@ -3822,34 +4066,32 @@ mod tests {
 
         let down = egui::Event::Key { key: Key::ArrowDown, physical_key: Some(Key::ArrowDown), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
         let output = draw_frame(&mut app, &ctx, vec![down]);
-        assert_eq!(output.platform_output.ime.map(|ime| ime.cursor_rect), Some(cursor));
+        assert!(output.platform_output.ime.is_none());
         assert_eq!(app.atab().cursor, 2);
-
-        draw_frame(&mut app, &ctx, vec![egui::Event::Text("echo".into())]);
-        assert_eq!(app.cmdline, "echo");
-        assert_eq!(ctx.options(|options| options.input_options.surrender_focus_on), focus_option);
+        assert_eq!(app.cmdline, "яяя");
     }
 
     #[test]
-    fn command_line_stays_focused_when_tab_switches_panels() {
+    fn command_line_tab_returns_to_source_before_switching_panels() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
         draw_frame(&mut app, &ctx, Vec::new());
-        let cursor = draw_frame(&mut app, &ctx, Vec::new()).platform_output.ime.unwrap().cursor_rect;
+        draw_frame(&mut app, &ctx, vec![egui::Event::Text("draft".into())]);
 
-        for side in [Side::Left, Side::Right] {
+        for side in [Side::Right, Side::Left, Side::Right] {
             let events = [true, false].map(|pressed| egui::Event::Key {
                 key: Key::Tab, physical_key: Some(Key::Tab), pressed, repeat: false, modifiers: egui::Modifiers::NONE,
             });
             let frame = draw_frame(&mut app, &ctx, events.into());
             assert_eq!(app.active, side);
-            assert_eq!(frame.platform_output.ime.map(|ime| ime.cursor_rect), Some(cursor));
-            assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))), "Tab moved focus away from the command line");
+            assert!(frame.platform_output.ime.is_none());
+            assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+            assert_eq!(app.cmdline, "draft");
         }
     }
 
     #[test]
-    fn command_line_stays_focused_when_the_drive_menu_is_used() {
+    fn command_line_draft_survives_drive_switch_without_stealing_focus() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("drive-target");
         std::fs::create_dir(&target).unwrap();
@@ -3868,8 +4110,8 @@ mod tests {
         }).collect();
         let render = |app: &mut App, events| {
             let frame = draw_frame(app, &ctx, events);
-            assert!(frame.platform_output.ime.is_some(), "The drive menu interrupted the command line caret");
-            assert!(ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
+            assert!(frame.platform_output.ime.is_none());
+            assert!(!ctx.memory(|m| m.has_focus(egui::Id::unique("cmdline"))));
             frame
         };
 

@@ -130,10 +130,14 @@ pub enum Cmd {
     OpenDesktop,
     // Command line
     CmdHistory,
+    PrevCommand,
+    NextCommand,
+    ExecuteCommandLine { keep_open: bool },
     CmdAddName,
     CmdAddPath,
     CmdCopyPath,
     FocusCmdLine,
+    FocusPanel,
     // Application
     Options,
     ToggleTheme,
@@ -269,6 +273,8 @@ pub fn tc_commands() -> &'static [TcCommand] {
             c("cm_GoToRoot", 2001, Root, "Go to root directory"),
             c("cm_GoToParent", 2002, Parent, "Go to parent directory"),
             c("cm_GoToDir", 2003, Open, "Open directory or archive"),
+            c("cm_NextCommand", 2005, NextCommand, "Next command line"),
+            c("cm_PrevCommand", 2006, PrevCommand, "Previous command line"),
             c("cm_CutToClipboard", 2007, ClipCut, "Cut files to the clipboard"),
             c("cm_CopyToClipboard", 2008, ClipCopy, "Copy files to the clipboard"),
             c("cm_PasteFromClipboard", 2009, ClipPaste, "Paste files from the clipboard"),
@@ -341,11 +347,11 @@ pub const MENU_COUNT: usize = 8;
 /// Context needed to resolve keys whose meaning depends on the command line.
 #[derive(Clone, Copy, Debug)]
 pub struct KeyCtx {
-    pub cmdline_empty: bool,
+    pub editing: bool,
     pub brief: bool,
 }
 
-/// Maps a key press to a command (file panel focused, no dialog open).
+/// Resolve main-window shortcuts. Unmapped editing keys stay with TextEdit.
 pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
     use Cmd::*;
     let none = !m.ctrl && !m.alt && !m.shift;
@@ -354,7 +360,18 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
     let ctrl_shift = m.ctrl && m.shift && !m.alt;
     let alt = m.alt && !m.ctrl && !m.shift;
     let alt_shift = m.alt && m.shift && !m.ctrl;
-    let empty = kc.cmdline_empty;
+    if kc.editing && !m.alt {
+        match key {
+            Key::ArrowUp | Key::ArrowDown if ctrl => return Some(CmdHistory),
+            Key::ArrowUp if shift => return Some(PrevCommand),
+            Key::ArrowDown if shift => return Some(NextCommand),
+            Key::Enter if none || shift => return Some(ExecuteCommandLine { keep_open: shift }),
+            Key::Tab | Key::ArrowUp | Key::ArrowDown if none => return Some(FocusPanel),
+            Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::ArrowLeft | Key::ArrowRight
+            | Key::Backspace | Key::Delete | Key::Insert | Key::Space | Key::A | Key::W | Key::T => return None,
+            _ => {}
+        }
+    }
     Some(match key {
         Key::ArrowUp if none => Up,
         Key::ArrowDown if none => Down,
@@ -362,23 +379,23 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::ArrowDown if shift => SelectDown,
         Key::PageUp if none => PageUp,
         Key::PageDown if none => PageDown,
-        Key::Home if none && empty => Home,
-        Key::End if none && empty => End,
-        Key::ArrowLeft if none && empty && kc.brief => Left,
-        Key::ArrowRight if none && empty && kc.brief => Right,
-        Key::ArrowRight if none && empty => FocusCmdLine,
+        Key::Home if none => Home,
+        Key::End if none => End,
+        Key::ArrowLeft if none && kc.brief => Left,
+        Key::ArrowRight if none && kc.brief => Right,
+        Key::ArrowLeft | Key::ArrowRight if none || shift => FocusCmdLine,
         Key::Tab if none => SwitchPanel,
         Key::Tab if shift => ToggleTreeFocus,
         Key::F8 if ctrl_shift => SwitchSeparateTree,
         Key::Tab if ctrl => NextTab,
         Key::Tab if ctrl_shift => PrevTab,
-        Key::Enter if none && empty => Open,
-        Key::Enter if shift && empty => OpenShell,
+        Key::Enter if none => Open,
+        Key::Enter if shift => OpenShell,
         Key::Enter if ctrl => CmdAddName,
         Key::Enter if ctrl_shift => CmdAddPath,
         Key::Enter if alt => Properties,
         Key::Enter if alt_shift => AllDirSizes,
-        Key::Backspace if none && empty => Parent,
+        Key::Backspace if none => Parent,
         Key::PageUp if ctrl => Parent,
         Key::PageDown if ctrl => Open,
         Key::Backslash if ctrl => Root,
@@ -392,9 +409,9 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::BrowserForward if none => HistoryForward,
         Key::ArrowDown if alt => HistoryMenu,
         Key::Insert if none => Select,
-        Key::Space if none && empty => SelectSpace,
-        Key::Delete if none && empty => Delete,
-        Key::Delete if shift && empty => DeleteNow,
+        Key::Space if none => SelectSpace,
+        Key::Delete if none => Delete,
+        Key::Delete if shift => DeleteNow,
         Key::F1 if none => KeyboardHelp,
         Key::F2 if none => Reread,
         Key::F3 if none => View,
@@ -433,6 +450,7 @@ pub fn map_key(key: Key, m: Modifiers, kc: KeyCtx) -> Option<Cmd> {
         Key::A if ctrl => SelectAll,
         Key::B if ctrl => BranchView,
         Key::D if ctrl => Hotlist,
+        Key::E if ctrl => PrevCommand,
         Key::F if ctrl => FtpConnect,
         Key::F if ctrl_shift => FtpDisconnect,
         Key::N if ctrl => FtpNew,
@@ -647,9 +665,9 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Alt+Left / Right / Down", "Directory history back / forward / list"),
     ("Shift+F2", "Compare directories"),
     ("Shift+F4", "Create new text file and edit"),
-    ("Menu", "Context menu"),
-    ("Shift+Menu / Shift+F10", "Extended context menu"),
-    ("Tab", "Switch between panels"),
+    ("Menu", "Context menu for the focused list or text field"),
+    ("Shift+Menu / Shift+F10", "Extended file menu or text editing menu"),
+    ("Tab", "Return from the command line or switch panels"),
     ("Shift+Tab", "Switch between the file list and its separate tree"),
     ("Ctrl+Shift+F8", "Separate tree: one, two, none"),
     ("In a separate tree", "Arrows move and open/close, Enter or a click opens the folder in the panel, Num +/- open/close, letters search, F5/F6/F8/Shift+F6/F7, Alt+Enter, Menu, Shift+Menu/Shift+F10, Ctrl+C/X/V act on the folder"),
@@ -668,7 +686,7 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+F10 / F11 / F12", "All files / programs / custom filter"),
     ("Ctrl+A", "Select all"),
     ("Ctrl+B", "Branch view (all files in subdirectories)"),
-    ("Ctrl+C / X / V", "Copy / cut / paste files via clipboard"),
+    ("Ctrl+C / X / V", "Copy / cut / paste files or selected text"),
     ("Ctrl+D", "Directory hotlist"),
     ("Ctrl+F", "Connect to an FTP/FTPS/SFTP server (saved connections)"),
     ("Ctrl+N", "New FTP/FTPS/SFTP connection (host name or URL)"),
@@ -679,15 +697,20 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
     ("Ctrl+P", "Copy current path to command line"),
     ("Ctrl+Q", "Quick view panel"),
     ("Ctrl+S", "Quick filter"),
-    ("Ctrl+T / Ctrl+W", "New tab / close tab"),
+    ("Ctrl+T / Ctrl+W", "Panel: new / close tab. Command line: delete next / previous word"),
     ("Ctrl+Tab", "Next tab"),
     ("Ctrl+U", "Exchange panels"),
-    ("Ctrl+Up", "Open directory under cursor in new tab"),
-    ("Ctrl+Enter", "Copy file name to command line"),
+    ("Ctrl+Up", "Panel: open folder in a new tab. Command line: open history"),
+    ("Ctrl+Enter / Ctrl+Shift+Enter", "Append file name / full path to command line"),
     ("Alt+Enter", "Properties"),
     ("Alt+Shift+Enter", "Calculate size of all directories"),
     ("Ctrl+Alt+Letters", "Quick search (configurable)"),
-    ("Enter (command line)", "Run command; cd/md/rd handled internally"),
+    ("Shift+Left / Right", "Focus the command line from any file view"),
+    ("Command line", "Up / Down returns to the list without moving the cursor. Esc also clears the draft. Num +, -, *, / type symbols."),
+    ("Shift+Up / Down", "Recall older / newer commands and select the entire text without opening history"),
+    ("Ctrl+E", "Recall the previous command"),
+    ("Ctrl+Up / Down in history", "Preview the selected command with all text selected. Enter accepts it. Esc restores the draft."),
+    ("Enter (command line)", "Run command (cd/md/rd handled internally)"),
     ("Click on the path line", "A folder: go there; elsewhere: type or paste a path (Enter)"),
     ("Right mouse button", "Select / unselect; drag to select several; hold for the context menu"),
     ("Shift+right click", "Select everything from the last clicked file"),
@@ -698,7 +721,7 @@ pub const KEYBOARD_HELP: &[(&str, &str)] = &[
 mod tests {
     use super::*;
 
-    const CTX: KeyCtx = KeyCtx { cmdline_empty: true, brief: false };
+    const CTX: KeyCtx = KeyCtx { editing: false, brief: false };
 
     #[test]
     fn function_keys() {
@@ -723,13 +746,16 @@ mod tests {
 
     #[test]
     fn command_line_dependent_keys() {
-        let typing = KeyCtx { cmdline_empty: false, brief: false };
+        let typing = KeyCtx { editing: true, brief: false };
         assert_eq!(map_key(Key::Enter, Modifiers::NONE, CTX), Some(Cmd::Open));
-        assert_eq!(map_key(Key::Enter, Modifiers::NONE, typing), None);
+        assert_eq!(map_key(Key::Enter, Modifiers::NONE, typing), Some(Cmd::ExecuteCommandLine { keep_open: false }));
         assert_eq!(map_key(Key::Backspace, Modifiers::NONE, typing), None);
         assert_eq!(map_key(Key::Space, Modifiers::NONE, typing), None);
-        assert_eq!(map_key(Key::ArrowUp, Modifiers::NONE, typing), Some(Cmd::Up));
-        let brief = KeyCtx { cmdline_empty: true, brief: true };
+        for (key, movement) in [(Key::ArrowUp, Cmd::Up), (Key::ArrowDown, Cmd::Down)] {
+            assert_eq!(map_key(key, Modifiers::NONE, typing), Some(Cmd::FocusPanel));
+            assert_eq!(map_key(key, Modifiers::NONE, CTX), Some(movement));
+        }
+        let brief = KeyCtx { editing: false, brief: true };
         assert_eq!(map_key(Key::ArrowRight, Modifiers::NONE, brief), Some(Cmd::Right));
     }
 

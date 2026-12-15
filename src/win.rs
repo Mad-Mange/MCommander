@@ -574,6 +574,16 @@ impl RawKey {
     pub fn is_shift_delete(self) -> bool {
         self.vk == VK_DELETE.0 && self.shift && !self.ctrl && !self.alt
     }
+
+    pub fn numpad_symbol(self) -> Option<&'static str> {
+        match self.vk {
+            VK_NUM_PLUS => Some("+"),
+            VK_NUM_MINUS => Some("-"),
+            VK_NUM_STAR => Some("*"),
+            VK_NUM_SLASH => Some("/"),
+            _ => None,
+        }
+    }
 }
 
 pub const VK_NUM_PLUS: u16 = VK_ADD.0;
@@ -654,7 +664,7 @@ unsafe extern "system" fn subclass_proc(
             }
             if PANEL_KEYS.load(Ordering::Relaxed) {
                 let key = RawKey { vk, ctrl: down(VK_CONTROL.0), shift: down(VK_SHIFT.0), alt: down(VK_MENU.0) };
-                let numpad = matches!(vk, v if v == VK_ADD.0 || v == VK_SUBTRACT.0 || v == VK_MULTIPLY.0 || v == VK_DIVIDE.0);
+                let numpad = key.numpad_symbol().is_some();
                 let clip = key.ctrl && !key.alt && matches!(vk, 0x43 | 0x58 | 0x56); // C X V
                 let shift_delete = key.is_shift_delete();
                 // A held Delete key must not reopen the confirmation after it is dismissed.
