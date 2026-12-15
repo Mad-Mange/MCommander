@@ -2602,6 +2602,7 @@ impl App {
             }
             ContextMenu { extended } => self.open_context_menu(None, false, extended),
             PointerContextMenu { at, background, extended } => self.open_context_menu(Some(at), background, extended),
+            FolderContextMenu { side, dir, at, extended } => self.open_folder_context_menu(side, &dir, at, extended),
             OpenTerminal => {
                 if let Some(dir) = self.atab().loc.host_dir() {
                     let term = self.cfg.terminal.clone();
@@ -3840,6 +3841,23 @@ impl App {
         }
     }
 
+    fn open_folder_context_menu(&mut self, side: Side, dir: &Path, at: Pos2, extended: bool) {
+        let Some(hwnd) = self.hwnd else { return };
+        let tab = self.tab(side);
+        let before = (tab.loc.fs_path() == Some(dir)).then(|| tab.entries.iter().map(|e| e.name.clone()).collect());
+        let client = ((at.x * self.ppp) as i32, (at.y * self.ppp) as i32);
+        match win::shell_background_menu(hwnd, dir, Some(client), extended) {
+            Ok(win::MenuOutcome::Invoked) => {
+                self.refresh_all();
+                if let Some(before) = before {
+                    self.rename_new_entry(side, &before);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.toast(format!("Context menu: {e}")),
+        }
+    }
+
     fn open_context_menu(&mut self, at: Option<Pos2>, background: bool, extended: bool) {
         use Cmd::*;
         let side = self.active;
@@ -3908,15 +3926,7 @@ impl App {
                 // Nothing selected, or a click beside the files: the folder's
                 // own menu, as on the empty area in Explorer (New, Properties...).
                 let Some(dir) = tab.loc.fs_path().map(Path::to_path_buf) else { return };
-                let before: HashSet<String> = tab.entries.iter().map(|e| e.name.clone()).collect();
-                match win::shell_background_menu(hwnd, &dir, Some(client), extended) {
-                    Ok(win::MenuOutcome::Invoked) => {
-                        self.refresh_all();
-                        self.rename_new_entry(side, &before);
-                    }
-                    Ok(_) => {}
-                    Err(e) => self.toast(format!("Context menu: {e}")),
-                }
+                self.open_folder_context_menu(side, &dir, point, extended);
                 return;
             }
             match win::shell_context_menu(hwnd, &paths, Some(client), extended) {

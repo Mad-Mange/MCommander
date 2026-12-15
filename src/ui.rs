@@ -6,7 +6,7 @@ use crate::config::ViewMode;
 use crate::format;
 use crate::paint_icons::{self, Icon};
 use crate::panel::{FileFilter, Side};
-use crate::vfs::{FileEntry, Location, SortColumn};
+use crate::vfs::{FileEntry, Location, SortColumn, normalize_dir};
 use egui::{Align2, Color32, CursorIcon, FontId, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 const DRIVEBAR_H: f32 = 25.0;
@@ -654,7 +654,8 @@ fn path_header(app: &mut App, ui: &mut Ui, rect: Rect, side: Side) {
 }
 
 /// The current path above a file list. Hovering a folder of it underlines
-/// it and a click jumps there; a click anywhere else makes the line editable.
+/// it and a left click jumps there; a left click anywhere else makes the line
+/// editable. A right click opens the background menu for the folder under it.
 fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side, suffix: String) {
     let pal = app.pal.clone();
     let fnt = font(app);
@@ -665,7 +666,8 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     let width = |s: &str| ui.painter().layout_no_wrap(s.to_string(), fnt.clone(), pal.header_text).size().x;
     elide_path_parts(&mut parts, text_rect.width(), width);
     let painter = ui.painter().with_clip_rect(text_rect);
-    let hover = resp.hover_pos();
+    let secondary_pos = resp.interact_pointer_pos().filter(|_| resp.secondary_clicked());
+    let pointer = secondary_pos.or_else(|| resp.hover_pos());
     let mut target = None;
     let mut x = text_rect.left();
     let suffix_index = parts.len() - 1;
@@ -673,7 +675,7 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
     for (index, (shown, jump)) in parts.into_iter().enumerate() {
         let galley = painter.layout_no_wrap(shown, fnt.clone(), pal.header_text);
         let w = galley.size().x;
-        if hover.is_some_and(|p| p.x >= x && p.x < x + w) {
+        if pointer.is_some_and(|p| p.x >= x && p.x < x + w) {
             if index == suffix_index {
                 edit_mask = true;
             } else if let Some(t) = jump.filter(|t| *t != disp) {
@@ -684,14 +686,13 @@ fn path_text(app: &mut App, ui: &mut Ui, rect: Rect, text_rect: Rect, side: Side
         painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, pal.header_text);
         x += w;
     }
-    if resp.secondary_clicked() && matches!(app.tab(side).loc, Location::Fs(_))
-        && let Some(at) = resp.interact_pointer_pos()
+    if let Some(at) = secondary_pos
+        && let Some(current_dir) = app.tab(side).loc.fs_path()
     {
-        // The folder's own menu (New, Properties...), also when the list
-        // has no empty area to click.
+        let dir = target.as_deref().map_or_else(|| current_dir.to_path_buf(), |path| normalize_dir(std::path::Path::new(path)));
         app.active = side;
         app.quick = None;
-        app.pending.push(Cmd::PointerContextMenu { at, background: true, extended: secondary_shift(ui, false) });
+        app.pending.push(Cmd::FolderContextMenu { side, dir, at, extended: secondary_shift(ui, false) });
     }
     if resp.clicked() {
         app.active = side;
@@ -3762,6 +3763,47 @@ mod tests {
             }
             assert!(!crate::text_edit::menu_open(&ctx, id));
             assert!(app.dialog.is_some() && app.jobs.is_empty());
+        }
+    }
+
+    #[test]
+    fn path_header_context_menu_targets_the_clicked_directory() {
+        use egui::{Event, Modifiers, PointerButton};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, ctx) = test_app(dir.path(), ViewMode::Brief);
+        for side in [Side::Left, Side::Right] {
+            let current = Location::fs(r"D:\GitHub\MCommander");
+            app.tab_mut(side).loc = current.clone();
+            let render = |app: &mut App, events| {
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(400.0, HEADER_H));
+                let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| path_header(app, ui, rect, side));
+                frame.textures_delta.clear();
+                frame
+            };
+            let frame = render(&mut app, vec![]);
+            let text_rect = ctx.read_response(egui::Id::unique(("hdrpath", side.index()))).unwrap().rect;
+
+            for (at, path, modifiers) in [
+                (dialog_label(&frame, r"D:\"), r"D:\", Modifiers::NONE),
+                (dialog_label(&frame, r"GitHub\"), r"D:\GitHub", Modifiers::SHIFT),
+                (dialog_label(&frame, r"MCommander\"), r"D:\GitHub\MCommander", Modifiers::NONE),
+                (dialog_label(&frame, "*.*"), r"D:\GitHub\MCommander", Modifiers::NONE),
+                (text_rect.right_center() - vec2(8.0, 0.0), r"D:\GitHub\MCommander", Modifiers::NONE),
+            ] {
+                app.active = side.other();
+                for pressed in [true, false] {
+                    render(&mut app, vec![Event::PointerMoved(at), Event::PointerButton {
+                        pos: at, button: PointerButton::Secondary, pressed, modifiers,
+                    }]);
+                }
+                assert_eq!(std::mem::take(&mut app.pending), [Cmd::FolderContextMenu {
+                    side, dir: path.into(), at, extended: modifiers.shift,
+                }]);
+                assert_eq!(app.active, side);
+                assert_eq!(app.tab(side).loc, current);
+                assert!(app.path_edit.is_none());
+            }
         }
     }
 

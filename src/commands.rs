@@ -140,6 +140,7 @@ pub enum Cmd {
     ClipPaste,
     ContextMenu { extended: bool },
     PointerContextMenu { at: egui::Pos2, background: bool, extended: bool },
+    FolderContextMenu { side: Side, dir: std::path::PathBuf, at: egui::Pos2, extended: bool },
     OpenTerminal,
     OpenExplorer,
     OpenDesktop,
